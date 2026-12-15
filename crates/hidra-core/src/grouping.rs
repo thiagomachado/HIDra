@@ -92,11 +92,43 @@ pub fn select_hidpp_interface(
     best.map(|(iface, _)| iface)
 }
 
+/// Resolves the canonical USB device parent path from a canonical sysfs HID device path.
+///
+/// Walks upward through at most two USB HID bus ancestors (`0003:...`, covering both direct
+/// USB HID nodes and nested `hid-logitech-dj` receiver children) to locate the USB interface
+/// directory (`<bus>-<port>:<cfg>.<iface>` containing `bInterfaceNumber`), then verifies and
+/// returns its parent USB device directory (containing `idVendor` and `idProduct`).
+#[cfg(any(target_os = "linux", test))]
+fn resolve_usb_parent_from_device_path(device_path: &std::path::Path) -> Option<String> {
+    let mut current = device_path;
+    for _ in 0..2 {
+        let name = current.file_name()?.to_str()?;
+        if !name.starts_with("0003:") {
+            return None;
+        }
+
+        let parent = current.parent()?;
+        let parent_name = parent.file_name()?.to_str()?;
+        if parent_name.contains(':') && parent.join("bInterfaceNumber").exists() {
+            let usb_device = parent.parent()?;
+            if usb_device.join("idVendor").exists() && usb_device.join("idProduct").exists() {
+                return usb_device.to_str().map(str::to_string);
+            }
+            return None;
+        }
+
+        current = parent;
+    }
+
+    None
+}
+
 /// Resolves the canonical Linux sysfs USB device path for a `/dev/hidrawN` node.
 ///
-/// Canonicalizes `/sys/class/hidraw/hidrawN/device` and walks up past the USB interface
-/// directory (e.g. `3-2.3:1.0`) to the parent USB device directory (`3-2.3`) so all
-/// interfaces of the same physical USB device share a key while separate ports remain distinct.
+/// Canonicalizes `/sys/class/hidraw/hidrawN/device` and walks up past up to two USB HID
+/// device nodes and the USB interface directory (e.g. `3-2.3:1.0`) to the parent USB device
+/// directory (`3-2.3`) so all interfaces and `hid-logitech-dj` child nodes of the same
+/// physical USB device share a key while separate ports remain distinct.
 #[cfg(target_os = "linux")]
 pub fn resolve_linux_usb_parent_path(hidraw_path: &str) -> Option<String> {
     use std::path::Path;
@@ -108,22 +140,7 @@ pub fn resolve_linux_usb_parent_path(hidraw_path: &str) -> Option<String> {
 
     let sysfs_device = Path::new("/sys/class/hidraw").join(name).join("device");
     let canonical = std::fs::canonicalize(sysfs_device).ok()?;
-
-    // A USB HID device sits directly under a USB interface (`<bus>-<port>:<cfg>.<iface>`),
-    // which exposes `bInterfaceNumber`. Checking this avoids walking past non-USB buses such as
-    // Bluetooth (`hci0:...`) up to a shared internal USB host controller.
-    let usb_iface = canonical.parent()?;
-    let iface_name = usb_iface.file_name()?.to_str()?;
-    if !iface_name.contains(':') || !usb_iface.join("bInterfaceNumber").exists() {
-        return None;
-    }
-
-    let usb_device = usb_iface.parent()?;
-    if usb_device.join("idVendor").exists() && usb_device.join("idProduct").exists() {
-        usb_device.to_str().map(str::to_string)
-    } else {
-        None
-    }
+    resolve_usb_parent_from_device_path(&canonical)
 }
 
 /// Returns `None` on non-Linux targets where `/sys/class/hidraw` is unavailable.
@@ -247,5 +264,66 @@ mod tests {
             make_iface("/dev/hidraw2", 0x046d, 0xc547, None, None, None, 0x0001, 0x0002, 0),
         ];
         assert!(select_hidpp_interface(0x046d, &none_ff00).is_none());
+    }
+
+    struct TempSysfsRoot(std::path::PathBuf);
+
+    impl TempSysfsRoot {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "hidra-grouping-test-{}-{label}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempSysfsRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolves_direct_usb_hid_and_nested_dj_child_to_same_usb_parent() {
+        let root = TempSysfsRoot::new("usb-and-dj");
+        let usb_dev = root.0.join("3-2.3");
+        let usb_iface = usb_dev.join("3-2.3:1.2");
+        let direct_hid = usb_iface.join("0003:046D:C547.0001");
+        let dj_receiver_hid = usb_iface.join("0003:046D:C52B.0001");
+        let dj_child_hid = dj_receiver_hid.join("0003:046D:4082.0002");
+
+        std::fs::create_dir_all(&direct_hid).unwrap();
+        std::fs::create_dir_all(&dj_child_hid).unwrap();
+        std::fs::write(usb_dev.join("idVendor"), "046d\n").unwrap();
+        std::fs::write(usb_dev.join("idProduct"), "c52b\n").unwrap();
+        std::fs::write(usb_iface.join("bInterfaceNumber"), "02\n").unwrap();
+
+        let expected = usb_dev.to_str().unwrap().to_string();
+        assert_eq!(
+            resolve_usb_parent_from_device_path(&direct_hid).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            resolve_usb_parent_from_device_path(&dj_child_hid).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn returns_none_for_bluetooth_hid_even_under_usb_bluetooth_adapter() {
+        let root = TempSysfsRoot::new("bluetooth");
+        let usb_bt_adapter = root.0.join("3-1");
+        let usb_iface = usb_bt_adapter.join("3-1:1.0");
+        let bt_hid = usb_iface.join("bluetooth/hci0/hci0:1/0005:046D:B023.0003");
+
+        std::fs::create_dir_all(&bt_hid).unwrap();
+        std::fs::write(usb_bt_adapter.join("idVendor"), "8087\n").unwrap();
+        std::fs::write(usb_bt_adapter.join("idProduct"), "0029\n").unwrap();
+        std::fs::write(usb_iface.join("bInterfaceNumber"), "00\n").unwrap();
+
+        assert_eq!(resolve_usb_parent_from_device_path(&bt_hid), None);
     }
 }

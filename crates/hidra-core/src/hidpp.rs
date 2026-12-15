@@ -78,11 +78,27 @@ fn send_and_receive(
             continue;
         }
 
-        if buf[2] == 0x8F || buf[2] == 0xFF {
-            return Ok(None);
+        if buf[2] == 0xFF {
+            if buf[3] == feature_index
+                && (buf[4] >> 4) == (function_id & 0x0F)
+                && (buf[4] & 0x0F) == SW_ID
+            {
+                return Ok(None);
+            }
+            continue;
         }
 
-        if buf[2] == feature_index && (buf[3] & 0x0F) == SW_ID {
+        if buf[2] == 0x8F {
+            if buf[3] == feature_index {
+                return Ok(None);
+            }
+            continue;
+        }
+
+        if buf[2] == feature_index
+            && (buf[3] >> 4) == (function_id & 0x0F)
+            && (buf[3] & 0x0F) == SW_ID
+        {
             return Ok(Some(buf));
         }
     }
@@ -444,5 +460,44 @@ mod tests {
         let devices = probe_hidpp_devices(&mut transport, false).unwrap();
         assert_eq!(devices[0].name, "MX");
         assert_eq!(devices[0].device_type, Some(HidppDeviceType::Unknown(99)));
+    }
+
+    #[test]
+    fn skips_reply_with_wrong_function_id_on_same_feature_and_sw_id() {
+        let mut wrong_func = vec![0u8; 20];
+        wrong_func[0..5].copy_from_slice(&[0x11, 0xff, 0x03, 0x2a, 0x99]);
+
+        let mut real_reply = vec![0u8; 20];
+        real_reply[0..6].copy_from_slice(&[0x11, 0xff, 0x03, 0x1a, b'O', b'K']);
+
+        let mut transport = MockTransport::new(vec![Ok(wrong_func), Ok(real_reply)]);
+        let reply = send_and_receive(&mut transport, 0xff, 0x03, 0x01, &[0x00])
+            .unwrap()
+            .expect("expected real reply after skipping wrong function_id");
+        assert_eq!(&reply[4..6], b"OK");
+    }
+
+    #[test]
+    fn skips_foreign_hidpp2_error_with_different_sw_id_before_real_reply() {
+        // Foreign HID++ 2.0 0xFF error for same device/feature/function, but sw_id=0x05 != SW_ID (0x0A)
+        let mut foreign_err = vec![0u8; 20];
+        foreign_err[0..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x03, 0x15, 0x02]);
+
+        // Also skip a foreign HID++ 1.0 0x8F error on a different feature index (0x01 != 0x03)
+        let mut foreign_hidpp1_err = vec![0u8; 7];
+        foreign_hidpp1_err[0..5].copy_from_slice(&[0x10, 0xff, 0x8f, 0x01, 0x08]);
+
+        let mut real_reply = vec![0u8; 20];
+        real_reply[0..6].copy_from_slice(&[0x11, 0xff, 0x03, 0x1a, b'O', b'K']);
+
+        let mut transport = MockTransport::new(vec![
+            Ok(foreign_err),
+            Ok(foreign_hidpp1_err),
+            Ok(real_reply),
+        ]);
+        let reply = send_and_receive(&mut transport, 0xff, 0x03, 0x01, &[0x00])
+            .unwrap()
+            .expect("expected real reply after skipping foreign errors");
+        assert_eq!(&reply[4..6], b"OK");
     }
 }

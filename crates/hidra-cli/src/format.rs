@@ -1,6 +1,6 @@
 use hidra_core::model::{DeviceProtocol, HidDevice, HidppWarning};
 
-const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying HID++ on one or more devices. Install contrib/99-hidra.rules (or run with elevated privileges) to resolve Logitech receiver model names.";
+const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying HID++ on one or more devices. Install contrib/70-hidra.rules (or run with elevated privileges) to resolve Logitech HID++ model names.";
 
 fn format_protocol(protocol: &DeviceProtocol, verbose: bool) -> String {
     match protocol {
@@ -200,9 +200,10 @@ mod tests {
             warning: Some(HidppWarning::PermissionDenied),
         }];
         let out = format_table(&devices, false);
-        assert!(out.contains("contrib/99-hidra.rules"));
+        assert!(out.contains("contrib/70-hidra.rules"));
         assert!(out.contains("Permission denied"));
-        assert_eq!(out.matches("contrib/99-hidra.rules").count(), 1);
+        assert!(out.contains("Logitech HID++ model names"));
+        assert_eq!(out.matches("contrib/70-hidra.rules").count(), 1);
     }
 
     #[test]
