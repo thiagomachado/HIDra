@@ -1,0 +1,10 @@
+# HIDra udev rules for non-root access to supported HID devices.
+#
+# Installation:
+#   sudo cp contrib/99-hidra.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Logitech
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"
+
+# ASTRO Gaming
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="9886", TAG+="uaccess"

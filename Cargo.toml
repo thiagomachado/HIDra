@@ -1,0 +1,6 @@
+[workspace]
+members = ["crates/hidra-core"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
