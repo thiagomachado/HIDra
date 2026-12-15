@@ -1,0 +1,13 @@
+[package]
+name = "hidra-cli"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "hidra"
+path = "src/main.rs"
+
+[dependencies]
+hidra-core = { path = "../hidra-core" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
