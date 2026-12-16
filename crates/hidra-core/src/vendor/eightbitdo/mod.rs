@@ -167,7 +167,7 @@ impl VendorDriver for EightBitDoDriver {
     }
 
     fn resolve_non_hid(&self, info: &UsbNonHidInfo) -> Option<NonHidDevice> {
-        if info.vendor_id != EIGHTBITDO_VENDOR_ID {
+        if info.vendor_id != EIGHTBITDO_VENDOR_ID || info.protocol != DeviceProtocol::XInput {
             return None;
         }
 
@@ -652,5 +652,10 @@ mod tests {
                 ))
                 .is_none()
         );
+
+        let mut uvc_same_vid =
+            make_non_hid_info(EIGHTBITDO_VENDOR_ID, 0x3106, Some("8BitDo"), Some("Webcam"));
+        uvc_same_vid.protocol = DeviceProtocol::UsbVideo;
+        assert!(driver.resolve_non_hid(&uvc_same_vid).is_none());
     }
 }

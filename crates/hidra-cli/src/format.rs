@@ -13,6 +13,7 @@ fn format_protocol(protocol: &DeviceProtocol, verbose: bool) -> String {
         }
         DeviceProtocol::UsbHid => "USB/HID".to_string(),
         DeviceProtocol::XInput => "XInput".to_string(),
+        DeviceProtocol::UsbVideo => "USB/Video".to_string(),
     }
 }
 
@@ -436,6 +437,36 @@ mod tests {
         assert!(!out.contains("HID Devices:"));
         assert!(out.contains("8BitDo"));
         assert!(out.contains("Not configurable via HID"));
+    }
+
+    #[test]
+    fn renders_usb_video_protocol_in_table_and_json() {
+        let result = DiscoveryResult {
+            hid: vec![],
+            non_hid: vec![NonHidDevice {
+                manufacturer: "HX  210107".into(),
+                model: "FHD Camera Microphone".into(),
+                vendor_id: 0x1bcf,
+                product_id: 0x28c4,
+                bcd_device: Some("0111".into()),
+                serial_number: None,
+                protocol: DeviceProtocol::UsbVideo,
+                device_type: Some(DeviceType::Webcam),
+                path: "/sys/bus/usb/devices/1-2".into(),
+                status: "Not configurable via HID".into(),
+            }],
+        };
+
+        let table = format_table(&result, false);
+        assert!(table.contains("Non-HID Devices (Read-Only):"));
+        assert!(table.contains("FHD Camera Microphone"));
+        assert!(table.contains("USB/Video"));
+        assert!(table.contains("1bcf:28c4"));
+
+        let json = format_json(&result).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["non_hid"][0]["protocol"], "UsbVideo");
+        assert_eq!(parsed["non_hid"][0]["device_type"], "Webcam");
     }
 
     #[test]

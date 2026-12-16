@@ -54,6 +54,7 @@ fn fallback_non_hid_device(info: &UsbNonHidInfo, registry: &VendorRegistry) -> N
         non_empty_trimmed(info.product.as_deref()).unwrap_or_else(|| "Unknown Device".to_string());
     let device_type = match info.protocol {
         DeviceProtocol::XInput => Some(DeviceType::Gamepad),
+        DeviceProtocol::UsbVideo => Some(DeviceType::Webcam),
         _ => None,
     };
 
@@ -985,5 +986,58 @@ mod tests {
             discover_devices_with_backends(&hid_backend, &failing_non_hid),
             Err(DiscoveryError::EnumerationFailed("sysfs error".into()))
         );
+    }
+
+    #[test]
+    fn discovers_uvc_webcam_as_non_hid_and_deduplicates_against_hid() {
+        let hid_backend = StubBackend {
+            interfaces: vec![HidInterfaceInfo {
+                path: "/dev/hidraw0".into(),
+                vendor_id: 0x046d,
+                product_id: 0x085c,
+                serial_number: None,
+                manufacturer: Some("Logitech".into()),
+                product: Some("C922 Pro Stream Webcam".into()),
+                usage_page: 0x0001,
+                usage: 0x0000,
+                interface_number: 4,
+            }],
+            keys: HashMap::from([("/dev/hidraw0".into(), "/sys/devices/pci/1-5".into())]),
+            opens: HashMap::new(),
+        };
+
+        let non_hid_backend = StubNonHidBackend(Ok(vec![
+            UsbNonHidInfo {
+                physical_key: "/sys/devices/pci/1-2".into(),
+                path: "/sys/bus/usb/devices/1-2".into(),
+                vendor_id: 0x1bcf,
+                product_id: 0x28c4,
+                bcd_device: Some("0111".into()),
+                serial_number: None,
+                manufacturer: Some("HX  210107".into()),
+                product: Some("FHD Camera Microphone".into()),
+                protocol: DeviceProtocol::UsbVideo,
+            },
+            UsbNonHidInfo {
+                physical_key: "/sys/devices/pci/1-5".into(),
+                path: "/sys/bus/usb/devices/1-5".into(),
+                vendor_id: 0x046d,
+                product_id: 0x085c,
+                bcd_device: Some("0016".into()),
+                serial_number: None,
+                manufacturer: Some("Logitech".into()),
+                product: Some("C922 Pro Stream Webcam".into()),
+                protocol: DeviceProtocol::UsbVideo,
+            },
+        ]));
+
+        let result = discover_devices_with_backends(&hid_backend, &non_hid_backend).unwrap();
+        assert_eq!(result.hid.len(), 1);
+        assert_eq!(result.non_hid.len(), 1);
+        assert_eq!(result.non_hid[0].manufacturer, "HX  210107");
+        assert_eq!(result.non_hid[0].model, "FHD Camera Microphone");
+        assert_eq!(result.non_hid[0].protocol, DeviceProtocol::UsbVideo);
+        assert_eq!(result.non_hid[0].device_type, Some(DeviceType::Webcam));
+        assert_eq!(result.non_hid[0].status, GENERIC_NON_HID_STATUS);
     }
 }

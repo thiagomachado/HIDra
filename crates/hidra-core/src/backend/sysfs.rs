@@ -19,6 +19,10 @@ const XINPUT_INTERFACE_CLASS: u8 = 0xFF;
 const XINPUT_INTERFACE_SUBCLASS: u8 = 0x5D;
 #[cfg(any(target_os = "linux", test))]
 const XINPUT_INTERFACE_PROTOCOL: u8 = 0x01;
+#[cfg(any(target_os = "linux", test))]
+const USB_VIDEO_INTERFACE_CLASS: u8 = 0x0E;
+#[cfg(any(target_os = "linux", test))]
+const USB_VIDEO_CONTROL_SUBCLASS: u8 = 0x01;
 
 /// No-op non-HID backend used on non-Linux platforms and tests that do not exercise sysfs.
 #[derive(Debug, Default, Clone, Copy)]
@@ -129,22 +133,20 @@ fn resolve_usb_device_dir(root: &Path, entry_path: &Path, dev_name: &str) -> Opt
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn is_xinput_interface(iface_dir: &Path) -> bool {
-    let Some(class) = read_hex_u8(&iface_dir.join("bInterfaceClass")) else {
-        return false;
-    };
-    let Some(subclass) = read_hex_u8(&iface_dir.join("bInterfaceSubClass")) else {
-        return false;
-    };
-    let Some(protocol) = read_hex_u8(&iface_dir.join("bInterfaceProtocol")) else {
-        return false;
-    };
-    (class, subclass, protocol)
-        == (
-            XINPUT_INTERFACE_CLASS,
-            XINPUT_INTERFACE_SUBCLASS,
-            XINPUT_INTERFACE_PROTOCOL,
-        )
+fn classify_non_hid_interface(iface_dir: &Path) -> Option<DeviceProtocol> {
+    let class = read_hex_u8(&iface_dir.join("bInterfaceClass"))?;
+    let subclass = read_hex_u8(&iface_dir.join("bInterfaceSubClass"))?;
+    let protocol = read_hex_u8(&iface_dir.join("bInterfaceProtocol"))?;
+
+    match (class, subclass, protocol) {
+        (XINPUT_INTERFACE_CLASS, XINPUT_INTERFACE_SUBCLASS, XINPUT_INTERFACE_PROTOCOL) => {
+            Some(DeviceProtocol::XInput)
+        }
+        (USB_VIDEO_INTERFACE_CLASS, USB_VIDEO_CONTROL_SUBCLASS, _) => {
+            Some(DeviceProtocol::UsbVideo)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -178,9 +180,9 @@ fn scan_sysfs_usb_root(root: &Path) -> Result<Vec<UsbNonHidInfo>, DiscoveryError
         }
 
         let entry_path = root.join(&name);
-        if !is_xinput_interface(&entry_path) {
+        let Some(protocol) = classify_non_hid_interface(&entry_path) else {
             continue;
-        }
+        };
 
         let Some(usb_dev_canonical) = resolve_usb_device_dir(root, &entry_path, dev_name) else {
             continue;
@@ -210,7 +212,7 @@ fn scan_sysfs_usb_root(root: &Path) -> Result<Vec<UsbNonHidInfo>, DiscoveryError
             serial_number: read_trimmed_non_empty(&usb_dev_canonical.join("serial")),
             manufacturer: read_trimmed_non_empty(&usb_dev_canonical.join("manufacturer")),
             product: read_trimmed_non_empty(&usb_dev_canonical.join("product")),
-            protocol: DeviceProtocol::XInput,
+            protocol,
         });
     }
 
@@ -427,6 +429,50 @@ mod tests {
         assert_eq!(devices[1].vendor_id, 0x045e);
         assert_eq!(devices[1].product_id, 0x02ea);
         assert_eq!(devices[1].protocol, DeviceProtocol::XInput);
+    }
+
+    #[test]
+    fn scans_uvc_webcam_interface_and_ignores_video_streaming_and_audio() {
+        let root = TempDir::new("uvc-webcam");
+        let bus = root.path().join("bus");
+        std::fs::create_dir_all(&bus).unwrap();
+
+        let dev = bus.join("1-2");
+        let uvc_control = bus.join("1-2:1.0");
+        let uvc_stream = bus.join("1-2:1.1");
+        let uac_control = bus.join("1-2:1.2");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::create_dir_all(&uvc_control).unwrap();
+        std::fs::create_dir_all(&uvc_stream).unwrap();
+        std::fs::create_dir_all(&uac_control).unwrap();
+
+        std::fs::write(dev.join("idVendor"), "1bcf\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "28c4\n").unwrap();
+        std::fs::write(dev.join("bcdDevice"), "0111\n").unwrap();
+        std::fs::write(dev.join("manufacturer"), "HX  210107\n").unwrap();
+        std::fs::write(dev.join("product"), "FHD Camera Microphone\n").unwrap();
+
+        // UVC Video Control (0e/01/00) -> discovered
+        std::fs::write(uvc_control.join("bInterfaceClass"), "0e\n").unwrap();
+        std::fs::write(uvc_control.join("bInterfaceSubClass"), "01\n").unwrap();
+        std::fs::write(uvc_control.join("bInterfaceProtocol"), "00\n").unwrap();
+
+        // UVC Video Streaming (0e/02/00) and USB Audio (01/01/00) -> ignored
+        std::fs::write(uvc_stream.join("bInterfaceClass"), "0e\n").unwrap();
+        std::fs::write(uvc_stream.join("bInterfaceSubClass"), "02\n").unwrap();
+        std::fs::write(uvc_stream.join("bInterfaceProtocol"), "00\n").unwrap();
+        std::fs::write(uac_control.join("bInterfaceClass"), "01\n").unwrap();
+        std::fs::write(uac_control.join("bInterfaceSubClass"), "01\n").unwrap();
+        std::fs::write(uac_control.join("bInterfaceProtocol"), "00\n").unwrap();
+
+        let devices = SysfsUsbBackend::from_root(&bus).enumerate().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].vendor_id, 0x1bcf);
+        assert_eq!(devices[0].product_id, 0x28c4);
+        assert_eq!(devices[0].bcd_device.as_deref(), Some("0111"));
+        assert_eq!(devices[0].manufacturer.as_deref(), Some("HX  210107"));
+        assert_eq!(devices[0].product.as_deref(), Some("FHD Camera Microphone"));
+        assert_eq!(devices[0].protocol, DeviceProtocol::UsbVideo);
     }
 
     #[test]

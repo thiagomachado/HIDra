@@ -22,6 +22,7 @@ pub const GENERIC_NON_HID_STATUS: &str = "Not configurable via HID";
 pub enum DeviceProtocol {
     UsbHid,
     XInput,
+    UsbVideo,
     Vendor {
         name: String,
         version: Option<String>,
