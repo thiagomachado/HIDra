@@ -221,6 +221,9 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.as_array().unwrap().len(), 2);
         assert_eq!(parsed[0]["model"], "PRO X SUPERLIGHT");
+        assert_eq!(parsed[0]["slot"], 1);
+        assert_eq!(parsed[0]["protocol"]["Vendor"]["name"], "HID++ 2.0");
+        assert_eq!(parsed[1]["protocol"], "UsbHid");
     }
 
     #[test]
