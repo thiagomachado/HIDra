@@ -1,71 +1,9 @@
-use std::ffi::CString;
-
-use crate::grouping::{group_interfaces, resolve_linux_usb_parent_path, select_hidpp_interface};
+use crate::backend::{DiscoveryError, HidBackend, HidapiBackend, TransportError};
+use crate::grouping::{group_interfaces, select_hidpp_interface};
 use crate::hidpp::{is_known_receiver_pid, probe_hidpp_devices};
 use crate::model::{
-    known_vendor_name, DeviceProtocol, HidDevice, HidInterfaceInfo, HidppWarning,
-    PhysicalDeviceGroup,
+    DeviceProtocol, HidDevice, HidppWarning, PhysicalDeviceGroup, known_vendor_name,
 };
-use crate::transport::{HidapiTransport, HidppTransport, TransportError};
-
-/// Errors returned while enumerating HID devices from the operating system.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DiscoveryError {
-    #[error("HID enumeration failed: {0}")]
-    EnumerationFailed(String),
-}
-
-/// Platform abstraction for HID interface enumeration, grouping key resolution, and transport opening.
-pub trait HidBackend {
-    fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError>;
-    fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String>;
-    fn open(&self, path: &str) -> Result<Box<dyn HidppTransport>, TransportError>;
-}
-
-/// Default [`HidBackend`] implementation backed by `hidapi`.
-pub struct HidapiBackend {
-    api: hidapi::HidApi,
-}
-
-impl HidapiBackend {
-    /// Initializes a `hidapi` context and enumerates currently attached HID interfaces.
-    pub fn new() -> Result<Self, DiscoveryError> {
-        let api = hidapi::HidApi::new()
-            .map_err(|err| DiscoveryError::EnumerationFailed(err.to_string()))?;
-        Ok(Self { api })
-    }
-}
-
-impl HidBackend for HidapiBackend {
-    fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
-        Ok(self
-            .api
-            .device_list()
-            .map(|info| HidInterfaceInfo {
-                path: info.path().to_string_lossy().into_owned(),
-                vendor_id: info.vendor_id(),
-                product_id: info.product_id(),
-                serial_number: info.serial_number().map(str::to_string),
-                manufacturer: info.manufacturer_string().map(str::to_string),
-                product: info.product_string().map(str::to_string),
-                usage_page: info.usage_page(),
-                usage: info.usage(),
-                interface_number: info.interface_number(),
-            })
-            .collect())
-    }
-
-    fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String> {
-        resolve_linux_usb_parent_path(&iface.path)
-    }
-
-    fn open(&self, path: &str) -> Result<Box<dyn HidppTransport>, TransportError> {
-        let c_path = CString::new(path)
-            .map_err(|err| TransportError::Io(format!("invalid device path: {err}")))?;
-        let device = self.api.open_path(&c_path).map_err(TransportError::from)?;
-        Ok(Box::new(HidapiTransport::new(device)))
-    }
-}
 
 fn fallback_device(
     group: &PhysicalDeviceGroup,
@@ -187,13 +125,13 @@ pub fn discover_devices() -> Result<Vec<HidDevice>, DiscoveryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{DiscoveryError, HidBackend, HidTransport, TransportError};
     use crate::model::{DeviceProtocol, HidInterfaceInfo, HidppDeviceType, HidppWarning};
-    use crate::transport::{HidppTransport, TransportError};
     use std::collections::{HashMap, VecDeque};
 
     struct StubTransport(VecDeque<Result<Vec<u8>, TransportError>>);
 
-    impl HidppTransport for StubTransport {
+    impl HidTransport for StubTransport {
         fn write(&mut self, data: &[u8]) -> Result<usize, TransportError> {
             Ok(data.len())
         }
@@ -229,7 +167,7 @@ mod tests {
         fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String> {
             self.keys.get(&iface.path).cloned()
         }
-        fn open(&self, path: &str) -> Result<Box<dyn HidppTransport>, TransportError> {
+        fn open(&self, path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
             match self.opens.get(path) {
                 Some(Ok(pkts)) => Ok(Box::new(StubTransport(pkts.clone().into()))),
                 Some(Err(TransportError::PermissionDenied)) => {
@@ -502,7 +440,7 @@ mod tests {
             fn physical_key(&self, _iface: &HidInterfaceInfo) -> Option<String> {
                 None
             }
-            fn open(&self, _path: &str) -> Result<Box<dyn HidppTransport>, TransportError> {
+            fn open(&self, _path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
                 unreachable!()
             }
         }

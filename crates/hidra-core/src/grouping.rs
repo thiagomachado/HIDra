@@ -152,7 +152,7 @@ pub fn resolve_linux_usb_parent_path(_hidraw_path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{known_vendor_name, HidInterfaceInfo};
+    use crate::model::{HidInterfaceInfo, known_vendor_name};
 
     #[allow(clippy::too_many_arguments)]
     fn make_iface(
@@ -182,11 +182,61 @@ mod tests {
     #[test]
     fn groups_multiple_interfaces_of_same_receiver_and_keeps_two_identical_receivers_separate() {
         let ifaces = vec![
-            make_iface("/dev/hidraw2", 0x046d, 0xc547, None, Some("Logitech"), Some("USB Receiver"), 0x0001, 0x0002, 0),
-            make_iface("/dev/hidraw3", 0x046d, 0xc547, None, Some("Logitech"), Some("USB Receiver"), 0x0001, 0x0006, 1),
-            make_iface("/dev/hidraw4", 0x046d, 0xc547, None, Some("Logitech"), Some("USB Receiver"), 0xff00, 0x0002, 2),
-            make_iface("/dev/hidraw5", 0x046d, 0xc547, None, Some("Logitech"), Some("USB Receiver"), 0x0001, 0x0002, 0),
-            make_iface("/dev/hidraw6", 0x046d, 0xc547, None, Some("Logitech"), Some("USB Receiver"), 0xff00, 0x0001, 2),
+            make_iface(
+                "/dev/hidraw2",
+                0x046d,
+                0xc547,
+                None,
+                Some("Logitech"),
+                Some("USB Receiver"),
+                0x0001,
+                0x0002,
+                0,
+            ),
+            make_iface(
+                "/dev/hidraw3",
+                0x046d,
+                0xc547,
+                None,
+                Some("Logitech"),
+                Some("USB Receiver"),
+                0x0001,
+                0x0006,
+                1,
+            ),
+            make_iface(
+                "/dev/hidraw4",
+                0x046d,
+                0xc547,
+                None,
+                Some("Logitech"),
+                Some("USB Receiver"),
+                0xff00,
+                0x0002,
+                2,
+            ),
+            make_iface(
+                "/dev/hidraw5",
+                0x046d,
+                0xc547,
+                None,
+                Some("Logitech"),
+                Some("USB Receiver"),
+                0x0001,
+                0x0002,
+                0,
+            ),
+            make_iface(
+                "/dev/hidraw6",
+                0x046d,
+                0xc547,
+                None,
+                Some("Logitech"),
+                Some("USB Receiver"),
+                0xff00,
+                0x0001,
+                2,
+            ),
         ];
 
         let groups = group_interfaces(ifaces, |iface| match iface.path.as_str() {
@@ -203,9 +253,39 @@ mod tests {
     #[test]
     fn selects_long_hidpp_interface_over_short_on_vendor_page_ff00() {
         let ifaces = vec![
-            make_iface("/dev/hidraw2", 0x046d, 0xc547, None, None, None, 0x0001, 0x0002, 0),
-            make_iface("/dev/hidraw3", 0x046d, 0xc547, None, None, None, 0xff00, 0x0001, 2),
-            make_iface("/dev/hidraw4", 0x046d, 0xc547, None, None, None, 0xff00, 0x0002, 2),
+            make_iface(
+                "/dev/hidraw2",
+                0x046d,
+                0xc547,
+                None,
+                None,
+                None,
+                0x0001,
+                0x0002,
+                0,
+            ),
+            make_iface(
+                "/dev/hidraw3",
+                0x046d,
+                0xc547,
+                None,
+                None,
+                None,
+                0xff00,
+                0x0001,
+                2,
+            ),
+            make_iface(
+                "/dev/hidraw4",
+                0x046d,
+                0xc547,
+                None,
+                None,
+                None,
+                0xff00,
+                0x0002,
+                2,
+            ),
         ];
         let selected = select_hidpp_interface(0x046d, &ifaces).expect("expected HID++ interface");
         assert_eq!(selected.path, "/dev/hidraw4");
@@ -214,9 +294,17 @@ mod tests {
 
     #[test]
     fn returns_none_for_non_logitech_vendor_hidpp_selection() {
-        let ifaces = vec![
-            make_iface("/dev/hidraw1", 0x9886, 0x004f, None, Some("ASTRO Gaming"), Some("ASTRO A30"), 0xff00, 0x0002, 0),
-        ];
+        let ifaces = vec![make_iface(
+            "/dev/hidraw1",
+            0x9886,
+            0x004f,
+            None,
+            Some("ASTRO Gaming"),
+            Some("ASTRO A30"),
+            0xff00,
+            0x0002,
+            0,
+        )];
         assert!(select_hidpp_interface(0x9886, &ifaces).is_none());
     }
 
@@ -230,10 +318,50 @@ mod tests {
     #[test]
     fn fallback_key_groups_by_serial_and_falls_back_to_path() {
         let ifaces = vec![
-            make_iface("/dev/hidraw0", 0x046d, 0xc092, Some("SER123"), Some("  "), None, 0x0001, 0x0002, 0),
-            make_iface("/dev/hidraw1", 0x046d, 0xc092, Some("SER123"), Some(" Logitech "), Some(" G203 "), 0xff00, 0x0001, 1),
-            make_iface("/dev/hidraw2", 0x046d, 0xc092, Some("   "), None, None, 0x0001, 0x0002, 0),
-            make_iface("/dev/hidraw3", 0x046d, 0xc092, None, None, None, 0x0001, 0x0002, 0),
+            make_iface(
+                "/dev/hidraw0",
+                0x046d,
+                0xc092,
+                Some("SER123"),
+                Some("  "),
+                None,
+                0x0001,
+                0x0002,
+                0,
+            ),
+            make_iface(
+                "/dev/hidraw1",
+                0x046d,
+                0xc092,
+                Some("SER123"),
+                Some(" Logitech "),
+                Some(" G203 "),
+                0xff00,
+                0x0001,
+                1,
+            ),
+            make_iface(
+                "/dev/hidraw2",
+                0x046d,
+                0xc092,
+                Some("   "),
+                None,
+                None,
+                0x0001,
+                0x0002,
+                0,
+            ),
+            make_iface(
+                "/dev/hidraw3",
+                0x046d,
+                0xc092,
+                None,
+                None,
+                None,
+                0x0001,
+                0x0002,
+                0,
+            ),
         ];
 
         let groups = group_interfaces(ifaces, |_| None);
@@ -249,20 +377,72 @@ mod tests {
     #[test]
     fn select_hidpp_interface_falls_back_from_short_to_other_ff00() {
         let short_only = vec![
-            make_iface("/dev/hidraw2", 0x046d, 0xc547, None, None, None, 0x0001, 0x0002, 0),
-            make_iface("/dev/hidraw3", 0x046d, 0xc547, None, None, None, 0xff00, 0x0001, 2),
-            make_iface("/dev/hidraw4", 0x046d, 0xc547, None, None, None, 0xff00, 0x0004, 2),
+            make_iface(
+                "/dev/hidraw2",
+                0x046d,
+                0xc547,
+                None,
+                None,
+                None,
+                0x0001,
+                0x0002,
+                0,
+            ),
+            make_iface(
+                "/dev/hidraw3",
+                0x046d,
+                0xc547,
+                None,
+                None,
+                None,
+                0xff00,
+                0x0001,
+                2,
+            ),
+            make_iface(
+                "/dev/hidraw4",
+                0x046d,
+                0xc547,
+                None,
+                None,
+                None,
+                0xff00,
+                0x0004,
+                2,
+            ),
         ];
-        assert_eq!(select_hidpp_interface(0x046d, &short_only).unwrap().path, "/dev/hidraw3");
+        assert_eq!(
+            select_hidpp_interface(0x046d, &short_only).unwrap().path,
+            "/dev/hidraw3"
+        );
 
-        let other_only = vec![
-            make_iface("/dev/hidraw4", 0x046d, 0xc547, None, None, None, 0xff00, 0x0004, 2),
-        ];
-        assert_eq!(select_hidpp_interface(0x046d, &other_only).unwrap().path, "/dev/hidraw4");
+        let other_only = vec![make_iface(
+            "/dev/hidraw4",
+            0x046d,
+            0xc547,
+            None,
+            None,
+            None,
+            0xff00,
+            0x0004,
+            2,
+        )];
+        assert_eq!(
+            select_hidpp_interface(0x046d, &other_only).unwrap().path,
+            "/dev/hidraw4"
+        );
 
-        let none_ff00 = vec![
-            make_iface("/dev/hidraw2", 0x046d, 0xc547, None, None, None, 0x0001, 0x0002, 0),
-        ];
+        let none_ff00 = vec![make_iface(
+            "/dev/hidraw2",
+            0x046d,
+            0xc547,
+            None,
+            None,
+            None,
+            0x0001,
+            0x0002,
+            0,
+        )];
         assert!(select_hidpp_interface(0x046d, &none_ff00).is_none());
     }
 
