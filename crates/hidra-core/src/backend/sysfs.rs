@@ -1,14 +1,23 @@
+#[cfg(any(target_os = "linux", test))]
 use std::fs;
+#[cfg(any(target_os = "linux", test))]
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::backend::{DiscoveryError, NonHidBackend};
-use crate::model::{DeviceProtocol, UsbNonHidInfo};
+#[cfg(any(target_os = "linux", test))]
+use crate::model::DeviceProtocol;
+use crate::model::UsbNonHidInfo;
 
 const DEFAULT_SYSFS_USB_DEVICES: &str = "/sys/bus/usb/devices";
 
+#[cfg(any(target_os = "linux", test))]
 const XINPUT_INTERFACE_CLASS: u8 = 0xFF;
+#[cfg(any(target_os = "linux", test))]
 const XINPUT_INTERFACE_SUBCLASS: u8 = 0x5D;
+#[cfg(any(target_os = "linux", test))]
 const XINPUT_INTERFACE_PROTOCOL: u8 = 0x01;
 
 /// No-op non-HID backend used on non-Linux platforms and tests that do not exercise sysfs.
