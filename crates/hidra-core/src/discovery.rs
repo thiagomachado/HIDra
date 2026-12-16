@@ -1,7 +1,21 @@
-use crate::backend::{DiscoveryError, HidBackend, HidapiBackend};
+use std::collections::HashSet;
+
+use crate::backend::{
+    DiscoveryError, HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend,
+};
 use crate::grouping::group_interfaces;
-use crate::model::{DeviceProtocol, HidDevice, PhysicalDeviceGroup};
+use crate::model::{
+    DeviceProtocol, DeviceType, DiscoveryResult, GENERIC_NON_HID_STATUS, HidDevice, NonHidDevice,
+    PhysicalDeviceGroup, UsbNonHidInfo,
+};
 use crate::vendor::VendorRegistry;
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 
 fn fallback_device(group: &PhysicalDeviceGroup, registry: &VendorRegistry) -> HidDevice {
     let manufacturer = group
@@ -32,46 +46,100 @@ fn fallback_device(group: &PhysicalDeviceGroup, registry: &VendorRegistry) -> Hi
     }
 }
 
-/// Discovers physical HID devices using `backend` and enriches them via `registry`.
+fn fallback_non_hid_device(info: &UsbNonHidInfo, registry: &VendorRegistry) -> NonHidDevice {
+    let manufacturer = non_empty_trimmed(info.manufacturer.as_deref())
+        .or_else(|| registry.vendor_name(info.vendor_id).map(str::to_string))
+        .unwrap_or_else(|| "Unknown".to_string());
+    let model =
+        non_empty_trimmed(info.product.as_deref()).unwrap_or_else(|| "Unknown Device".to_string());
+    let device_type = match info.protocol {
+        DeviceProtocol::XInput => Some(DeviceType::Gamepad),
+        DeviceProtocol::UsbVideo => Some(DeviceType::Webcam),
+        _ => None,
+    };
+
+    NonHidDevice {
+        manufacturer,
+        model,
+        vendor_id: info.vendor_id,
+        product_id: info.product_id,
+        bcd_device: info.bcd_device.clone(),
+        serial_number: info.serial_number.clone(),
+        protocol: info.protocol.clone(),
+        device_type,
+        path: info.path.clone(),
+        status: GENERIC_NON_HID_STATUS.to_string(),
+    }
+}
+
+/// Discovers physical HID and read-only non-HID devices using the supplied backends and `registry`.
 pub fn discover_devices_with(
-    backend: &dyn HidBackend,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
     registry: &VendorRegistry,
-) -> Result<Vec<HidDevice>, DiscoveryError> {
-    let interfaces = backend.enumerate()?;
-    let groups = group_interfaces(interfaces, |iface| backend.physical_key(iface));
-    let mut devices = Vec::with_capacity(groups.len());
+) -> Result<DiscoveryResult, DiscoveryError> {
+    let interfaces = hid_backend.enumerate()?;
+    let groups = group_interfaces(interfaces, |iface| hid_backend.physical_key(iface));
+    let mut hid_physical_keys = HashSet::with_capacity(groups.len());
+    let mut hid = Vec::with_capacity(groups.len());
 
     for group in groups {
-        if let Some(resolved) = registry.probe(&group, backend) {
-            devices.extend(resolved);
+        hid_physical_keys.insert(group.physical_key.clone());
+        if let Some(resolved) = registry.probe(&group, hid_backend) {
+            hid.extend(resolved);
         } else {
-            devices.push(fallback_device(&group, registry));
+            hid.push(fallback_device(&group, registry));
         }
     }
 
-    Ok(devices)
+    let mut seen_non_hid_keys = HashSet::new();
+    let mut non_hid = Vec::new();
+    for info in non_hid_backend.enumerate()? {
+        if hid_physical_keys.contains(&info.physical_key)
+            || !seen_non_hid_keys.insert(info.physical_key.clone())
+        {
+            continue;
+        }
+        let device = registry
+            .resolve_non_hid(&info)
+            .unwrap_or_else(|| fallback_non_hid_device(&info, registry));
+        non_hid.push(device);
+    }
+
+    Ok(DiscoveryResult { hid, non_hid })
 }
 
-/// Discovers physical HID devices using `backend` and the default vendor driver registry.
-pub fn discover_devices_with_backend(
-    backend: &dyn HidBackend,
-) -> Result<Vec<HidDevice>, DiscoveryError> {
-    discover_devices_with(backend, &VendorRegistry::default())
+/// Discovers physical HID and read-only non-HID devices using the supplied backends and the
+/// default vendor driver registry.
+pub fn discover_devices_with_backends(
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+) -> Result<DiscoveryResult, DiscoveryError> {
+    discover_devices_with(hid_backend, non_hid_backend, &VendorRegistry::default())
 }
 
-/// Discovers connected HID devices via `hidapi` and the default vendor driver registry.
-pub fn discover_devices() -> Result<Vec<HidDevice>, DiscoveryError> {
-    let backend = HidapiBackend::new()?;
-    discover_devices_with_backend(&backend)
+/// Discovers connected HID and read-only non-HID devices via the platform backends and the
+/// default vendor driver registry.
+pub fn discover_devices() -> Result<DiscoveryResult, DiscoveryError> {
+    let hid_backend = HidapiBackend::new()?;
+    let non_hid_backend = default_non_hid_backend();
+    discover_devices_with_backends(&hid_backend, non_hid_backend.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{DiscoveryError, HidBackend, HidTransport, TransportError};
-    use crate::model::{DeviceProtocol, DeviceType, HidInterfaceInfo, ProbeWarning};
+    use crate::backend::{
+        DiscoveryError, HidBackend, HidTransport, NonHidBackend, NoopNonHidBackend,
+        SysfsUsbBackend, TransportError,
+    };
+    use crate::model::{
+        DeviceProtocol, DeviceType, GENERIC_NON_HID_STATUS, HidInterfaceInfo, ProbeWarning,
+        UsbNonHidInfo,
+    };
     use crate::vendor::VendorDriver;
     use std::collections::{HashMap, VecDeque};
+    use std::path::{Path, PathBuf};
 
     struct StubTransport(VecDeque<Result<Vec<u8>, TransportError>>);
 
@@ -124,6 +192,67 @@ mod tests {
         }
     }
 
+    struct StubNonHidBackend(Result<Vec<UsbNonHidInfo>, DiscoveryError>);
+
+    impl NonHidBackend for StubNonHidBackend {
+        fn enumerate(&self) -> Result<Vec<UsbNonHidInfo>, DiscoveryError> {
+            self.0.clone()
+        }
+    }
+
+    struct TempSysfsRoot(PathBuf);
+
+    impl TempSysfsRoot {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "hidra-discovery-test-{}-{label}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempSysfsRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_xinput_sysfs_device(
+        bus: &Path,
+        dev_name: &str,
+        vid: &str,
+        pid: &str,
+        bcd_device: Option<&str>,
+        manufacturer: Option<&str>,
+        product: Option<&str>,
+    ) {
+        let dev_dir = bus.join(dev_name);
+        let iface_dir = bus.join(format!("{dev_name}:1.0"));
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::create_dir_all(&iface_dir).unwrap();
+        std::fs::write(dev_dir.join("idVendor"), format!("{vid}\n")).unwrap();
+        std::fs::write(dev_dir.join("idProduct"), format!("{pid}\n")).unwrap();
+        if let Some(bcd) = bcd_device {
+            std::fs::write(dev_dir.join("bcdDevice"), format!("{bcd}\n")).unwrap();
+        }
+        if let Some(mfg) = manufacturer {
+            std::fs::write(dev_dir.join("manufacturer"), format!("{mfg}\n")).unwrap();
+        }
+        if let Some(prod) = product {
+            std::fs::write(dev_dir.join("product"), format!("{prod}\n")).unwrap();
+        }
+        std::fs::write(iface_dir.join("bInterfaceClass"), "ff\n").unwrap();
+        std::fs::write(iface_dir.join("bInterfaceSubClass"), "5d\n").unwrap();
+        std::fs::write(iface_dir.join("bInterfaceProtocol"), "01\n").unwrap();
+    }
+
     fn hidpp_device_packets(
         slot: u8,
         major: u8,
@@ -172,7 +301,9 @@ mod tests {
             opens: HashMap::from([("/dev/hidraw4".into(), Err(TransportError::PermissionDenied))]),
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].manufacturer, "Logitech");
         assert_eq!(devices[0].model, "USB Receiver");
@@ -198,7 +329,9 @@ mod tests {
             opens: HashMap::from([("/dev/hidraw4".into(), Ok(vec![]))]), // all slots timeout
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].model, "USB Receiver");
         assert_eq!(devices[0].protocol, DeviceProtocol::UsbHid);
@@ -259,7 +392,9 @@ mod tests {
             ]),
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 3);
 
         assert_eq!(devices[0].manufacturer, "Logitech");
@@ -317,7 +452,9 @@ mod tests {
             opens: HashMap::new(),
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 2);
 
         assert_eq!(devices[0].manufacturer, "ASTRO Gaming");
@@ -371,7 +508,9 @@ mod tests {
             ]),
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].warning, Some(ProbeWarning::ProbeTimeout));
         assert_eq!(
@@ -393,7 +532,7 @@ mod tests {
         }
 
         assert_eq!(
-            discover_devices_with_backend(&FailingBackend),
+            discover_devices_with_backends(&FailingBackend, &NoopNonHidBackend),
             Err(DiscoveryError::EnumerationFailed("udev down".into()))
         );
     }
@@ -487,7 +626,9 @@ mod tests {
             opens: HashMap::new(),
         };
 
-        let devices = discover_devices_with(&backend, &registry).unwrap();
+        let result = discover_devices_with(&backend, &NoopNonHidBackend, &registry).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 2);
 
         assert_eq!(devices[0].manufacturer, "FeedCorp");
@@ -531,7 +672,9 @@ mod tests {
             opens: HashMap::new(),
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].manufacturer, "Blue Microphones");
         assert_eq!(devices[0].model, "Yeti Nano");
@@ -610,7 +753,9 @@ mod tests {
             ]),
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 4);
         assert_eq!(devices[0].model, "Ultimate 2.4G Receiver (Idle)");
         assert_eq!(
@@ -657,7 +802,9 @@ mod tests {
             opens: HashMap::new(),
         };
 
-        let devices = discover_devices_with_backend(&backend).unwrap();
+        let result = discover_devices_with_backends(&backend, &NoopNonHidBackend).unwrap();
+        assert!(result.non_hid.is_empty());
+        let devices = result.hid;
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].manufacturer, "8BitDo");
         assert_eq!(devices[0].protocol, DeviceProtocol::UsbHid);
@@ -665,5 +812,232 @@ mod tests {
         assert_eq!(devices[1].manufacturer, "Unknown");
         assert_eq!(devices[1].protocol, DeviceProtocol::UsbHid);
         assert_eq!(devices[1].warning, None);
+    }
+
+    #[test]
+    fn discovers_hid_and_sysfs_xinput_devices_alongside_generic_xinput() {
+        let hid_backend = StubBackend {
+            interfaces: vec![HidInterfaceInfo {
+                path: "/dev/hidraw0".into(),
+                vendor_id: 0x046d,
+                product_id: 0xc08b,
+                serial_number: Some("ABC".into()),
+                manufacturer: Some("Logitech".into()),
+                product: Some("G502 HERO".into()),
+                usage_page: 0xff00,
+                usage: 0x0001,
+                interface_number: 1,
+            }],
+            keys: HashMap::from([("/dev/hidraw0".into(), "/sys/devices/pci/1-1".into())]),
+            opens: HashMap::from([(
+                "/dev/hidraw0".into(),
+                Ok(hidpp_device_packets(0xff, 4, 2, "G502 HERO", 3)),
+            )]),
+        };
+
+        let tmp = TempSysfsRoot::new("sysfs-and-generic-xinput");
+        let bus = tmp.path().join("bus");
+        write_xinput_sysfs_device(
+            &bus,
+            "3-2.1",
+            "2dc8",
+            "3106",
+            Some("0200"),
+            Some("8BitDo"),
+            Some("8BitDo Ultimate wireless Controller"),
+        );
+        write_xinput_sysfs_device(
+            &bus,
+            "3-2.2",
+            "045e",
+            "028e",
+            Some("0114"),
+            Some("Microsoft"),
+            Some("Controller"),
+        );
+
+        let sysfs_backend = SysfsUsbBackend::from_root(&bus);
+        let result = discover_devices_with_backends(&hid_backend, &sysfs_backend).unwrap();
+
+        assert_eq!(result.hid.len(), 1);
+        assert_eq!(result.hid[0].manufacturer, "Logitech");
+        assert_eq!(result.hid[0].model, "G502 HERO");
+
+        assert_eq!(result.non_hid.len(), 2);
+
+        assert_eq!(result.non_hid[0].manufacturer, "8BitDo");
+        assert_eq!(result.non_hid[0].model, "Ultimate 2.4G");
+        assert_eq!(result.non_hid[0].vendor_id, 0x2dc8);
+        assert_eq!(result.non_hid[0].product_id, 0x3106);
+        assert_eq!(result.non_hid[0].bcd_device.as_deref(), Some("0200"));
+        assert_eq!(result.non_hid[0].protocol, DeviceProtocol::XInput);
+        assert_eq!(result.non_hid[0].device_type, Some(DeviceType::Gamepad));
+        assert_eq!(result.non_hid[0].status, GENERIC_NON_HID_STATUS);
+
+        assert_eq!(result.non_hid[1].manufacturer, "Microsoft");
+        assert_eq!(result.non_hid[1].model, "Controller");
+        assert_eq!(result.non_hid[1].vendor_id, 0x045e);
+        assert_eq!(result.non_hid[1].product_id, 0x028e);
+        assert_eq!(result.non_hid[1].bcd_device.as_deref(), Some("0114"));
+        assert_eq!(result.non_hid[1].protocol, DeviceProtocol::XInput);
+        assert_eq!(result.non_hid[1].device_type, Some(DeviceType::Gamepad));
+        assert_eq!(result.non_hid[1].status, GENERIC_NON_HID_STATUS);
+    }
+
+    #[test]
+    fn deduplicates_hybrid_device_giving_precedence_to_hid_and_collapses_duplicate_xinput_interfaces()
+     {
+        let hid_backend = StubBackend {
+            interfaces: vec![HidInterfaceInfo {
+                path: "/dev/hidraw1".into(),
+                vendor_id: 0x2dc8,
+                product_id: 0x3012,
+                serial_number: None,
+                manufacturer: Some("8BitDo".into()),
+                product: Some("Ultimate 2.4G".into()),
+                usage_page: 0x0001,
+                usage: 0x0005,
+                interface_number: 0,
+            }],
+            keys: HashMap::from([("/dev/hidraw1".into(), "/sys/devices/pci/3-2.1".into())]),
+            opens: HashMap::new(),
+        };
+
+        let non_hid_backend = StubNonHidBackend(Ok(vec![
+            UsbNonHidInfo {
+                physical_key: "/sys/devices/pci/3-2.1".into(),
+                path: "/sys/bus/usb/devices/3-2.1".into(),
+                vendor_id: 0x2dc8,
+                product_id: 0x3106,
+                bcd_device: Some("0200".into()),
+                serial_number: None,
+                manufacturer: Some("8BitDo".into()),
+                product: Some("Controller".into()),
+                protocol: DeviceProtocol::XInput,
+            },
+            UsbNonHidInfo {
+                physical_key: "/sys/devices/pci/3-2.2".into(),
+                path: "/sys/bus/usb/devices/3-2.2".into(),
+                vendor_id: 0x045e,
+                product_id: 0x028e,
+                bcd_device: Some("0114".into()),
+                serial_number: Some("PAD1".into()),
+                manufacturer: Some("Microsoft".into()),
+                product: Some("Controller".into()),
+                protocol: DeviceProtocol::XInput,
+            },
+            UsbNonHidInfo {
+                physical_key: "/sys/devices/pci/3-2.2".into(),
+                path: "/sys/bus/usb/devices/3-2.2".into(),
+                vendor_id: 0x045e,
+                product_id: 0x028e,
+                bcd_device: Some("0114".into()),
+                serial_number: Some("PAD1".into()),
+                manufacturer: Some("Microsoft".into()),
+                product: Some("Controller".into()),
+                protocol: DeviceProtocol::XInput,
+            },
+        ]));
+
+        let result = discover_devices_with_backends(&hid_backend, &non_hid_backend).unwrap();
+        assert_eq!(result.hid.len(), 1);
+        assert_eq!(result.hid[0].path, "/dev/hidraw1");
+
+        assert_eq!(result.non_hid.len(), 1);
+        assert_eq!(result.non_hid[0].manufacturer, "Microsoft");
+        assert_eq!(result.non_hid[0].model, "Controller");
+        assert_eq!(result.non_hid[0].path, "/sys/bus/usb/devices/3-2.2");
+        assert_eq!(result.non_hid[0].status, GENERIC_NON_HID_STATUS);
+    }
+
+    #[test]
+    fn falls_back_to_unknown_and_propagates_non_hid_enumeration_error() {
+        let hid_backend = StubBackend {
+            interfaces: Vec::new(),
+            keys: HashMap::new(),
+            opens: HashMap::new(),
+        };
+        let unknown_non_hid = StubNonHidBackend(Ok(vec![UsbNonHidInfo {
+            physical_key: "/sys/devices/pci/4-1".into(),
+            path: "/sys/bus/usb/devices/4-1".into(),
+            vendor_id: 0x1234,
+            product_id: 0x5678,
+            bcd_device: None,
+            serial_number: None,
+            manufacturer: None,
+            product: None,
+            protocol: DeviceProtocol::XInput,
+        }]));
+
+        let result = discover_devices_with_backends(&hid_backend, &unknown_non_hid).unwrap();
+        assert!(result.hid.is_empty());
+        assert_eq!(result.non_hid.len(), 1);
+        assert_eq!(result.non_hid[0].manufacturer, "Unknown");
+        assert_eq!(result.non_hid[0].model, "Unknown Device");
+        assert_eq!(result.non_hid[0].vendor_id, 0x1234);
+        assert_eq!(result.non_hid[0].product_id, 0x5678);
+        assert_eq!(result.non_hid[0].protocol, DeviceProtocol::XInput);
+        assert_eq!(result.non_hid[0].device_type, Some(DeviceType::Gamepad));
+        assert_eq!(result.non_hid[0].status, "Not configurable via HID");
+
+        let failing_non_hid =
+            StubNonHidBackend(Err(DiscoveryError::EnumerationFailed("sysfs error".into())));
+        assert_eq!(
+            discover_devices_with_backends(&hid_backend, &failing_non_hid),
+            Err(DiscoveryError::EnumerationFailed("sysfs error".into()))
+        );
+    }
+
+    #[test]
+    fn discovers_uvc_webcam_as_non_hid_and_deduplicates_against_hid() {
+        let hid_backend = StubBackend {
+            interfaces: vec![HidInterfaceInfo {
+                path: "/dev/hidraw0".into(),
+                vendor_id: 0x046d,
+                product_id: 0x085c,
+                serial_number: None,
+                manufacturer: Some("Logitech".into()),
+                product: Some("C922 Pro Stream Webcam".into()),
+                usage_page: 0x0001,
+                usage: 0x0000,
+                interface_number: 4,
+            }],
+            keys: HashMap::from([("/dev/hidraw0".into(), "/sys/devices/pci/1-5".into())]),
+            opens: HashMap::new(),
+        };
+
+        let non_hid_backend = StubNonHidBackend(Ok(vec![
+            UsbNonHidInfo {
+                physical_key: "/sys/devices/pci/1-2".into(),
+                path: "/sys/bus/usb/devices/1-2".into(),
+                vendor_id: 0x1bcf,
+                product_id: 0x28c4,
+                bcd_device: Some("0111".into()),
+                serial_number: None,
+                manufacturer: Some("HX  210107".into()),
+                product: Some("FHD Camera Microphone".into()),
+                protocol: DeviceProtocol::UsbVideo,
+            },
+            UsbNonHidInfo {
+                physical_key: "/sys/devices/pci/1-5".into(),
+                path: "/sys/bus/usb/devices/1-5".into(),
+                vendor_id: 0x046d,
+                product_id: 0x085c,
+                bcd_device: Some("0016".into()),
+                serial_number: None,
+                manufacturer: Some("Logitech".into()),
+                product: Some("C922 Pro Stream Webcam".into()),
+                protocol: DeviceProtocol::UsbVideo,
+            },
+        ]));
+
+        let result = discover_devices_with_backends(&hid_backend, &non_hid_backend).unwrap();
+        assert_eq!(result.hid.len(), 1);
+        assert_eq!(result.non_hid.len(), 1);
+        assert_eq!(result.non_hid[0].manufacturer, "HX  210107");
+        assert_eq!(result.non_hid[0].model, "FHD Camera Microphone");
+        assert_eq!(result.non_hid[0].protocol, DeviceProtocol::UsbVideo);
+        assert_eq!(result.non_hid[0].device_type, Some(DeviceType::Webcam));
+        assert_eq!(result.non_hid[0].status, GENERIC_NON_HID_STATUS);
     }
 }

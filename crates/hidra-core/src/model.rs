@@ -14,10 +14,15 @@ pub struct HidInterfaceInfo {
     pub interface_number: i32,
 }
 
+/// Default status message shown for read-only non-HID devices.
+pub const GENERIC_NON_HID_STATUS: &str = "Not configurable via HID";
+
 /// Communication protocol supported by a discovered physical device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DeviceProtocol {
     UsbHid,
+    XInput,
+    UsbVideo,
     Vendor {
         name: String,
         version: Option<String>,
@@ -82,4 +87,40 @@ pub struct PhysicalDeviceGroup {
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub interfaces: Vec<HidInterfaceInfo>,
+}
+
+/// Raw non-HID USB device metadata discovered from OS sysfs enumeration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsbNonHidInfo {
+    pub physical_key: String,
+    pub path: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub bcd_device: Option<String>,
+    pub serial_number: Option<String>,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub protocol: DeviceProtocol,
+}
+
+/// User-facing representation of a read-only non-HID device (such as an XInput controller).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NonHidDevice {
+    pub manufacturer: String,
+    pub model: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub bcd_device: Option<String>,
+    pub serial_number: Option<String>,
+    pub protocol: DeviceProtocol,
+    pub device_type: Option<DeviceType>,
+    pub path: String,
+    pub status: String,
+}
+
+/// Combined discovery output separated into HID and read-only non-HID devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveryResult {
+    pub hid: Vec<HidDevice>,
+    pub non_hid: Vec<NonHidDevice>,
 }

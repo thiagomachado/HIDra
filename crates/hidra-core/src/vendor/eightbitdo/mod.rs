@@ -3,10 +3,11 @@ pub mod protocol;
 
 use crate::backend::{HidBackend, TransportError};
 use crate::model::{
-    DeviceProtocol, DeviceType, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
+    DeviceProtocol, DeviceType, GENERIC_NON_HID_STATUS, HidDevice, HidInterfaceInfo, NonHidDevice,
+    PhysicalDeviceGroup, ProbeWarning, UsbNonHidInfo,
 };
 use crate::vendor::VendorDriver;
-use pids::{PID_IDLE, lookup_pid};
+use pids::{PID_IDLE, lookup_pid, lookup_xinput_pid};
 use protocol::probe_eightbitdo_device;
 
 /// USB Vendor ID for 8BitDo devices.
@@ -164,6 +165,36 @@ impl VendorDriver for EightBitDoDriver {
             )]),
         }
     }
+
+    fn resolve_non_hid(&self, info: &UsbNonHidInfo) -> Option<NonHidDevice> {
+        if info.vendor_id != EIGHTBITDO_VENDOR_ID || info.protocol != DeviceProtocol::XInput {
+            return None;
+        }
+
+        let (model, device_type) =
+            match lookup_xinput_pid(info.product_id).or_else(|| lookup_pid(info.product_id)) {
+                Some(entry) => (entry.name.to_string(), entry.device_type),
+                None => (
+                    info.product
+                        .clone()
+                        .unwrap_or_else(|| "Unknown Device".to_string()),
+                    DeviceType::Gamepad,
+                ),
+            };
+
+        Some(NonHidDevice {
+            manufacturer: "8BitDo".to_string(),
+            model,
+            vendor_id: info.vendor_id,
+            product_id: info.product_id,
+            bcd_device: info.bcd_device.clone(),
+            serial_number: info.serial_number.clone(),
+            protocol: info.protocol.clone(),
+            device_type: Some(device_type),
+            path: info.path.clone(),
+            status: GENERIC_NON_HID_STATUS.to_string(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +203,7 @@ mod tests {
     use crate::backend::{DiscoveryError, HidTransport, TransportError};
     use crate::model::{
         DeviceProtocol, DeviceType, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
+        UsbNonHidInfo,
     };
     use crate::vendor::VendorDriver;
     use std::collections::VecDeque;
@@ -532,5 +564,98 @@ mod tests {
                 .probe(&keyboard_group, &StubSingleBackend(Ok(vec![])))
                 .is_none()
         );
+    }
+
+    fn make_non_hid_info(
+        vid: u16,
+        pid: u16,
+        manufacturer: Option<&str>,
+        product: Option<&str>,
+    ) -> UsbNonHidInfo {
+        UsbNonHidInfo {
+            physical_key: "1-2".into(),
+            path: "/sys/bus/usb/devices/1-2".into(),
+            vendor_id: vid,
+            product_id: pid,
+            bcd_device: Some("0114".into()),
+            serial_number: Some("ABC123".into()),
+            manufacturer: manufacturer.map(str::to_string),
+            product: product.map(str::to_string),
+            protocol: DeviceProtocol::XInput,
+        }
+    }
+
+    #[test]
+    fn resolves_eightbitdo_xinput_devices_with_uniform_status_and_fallbacks() {
+        let driver = EightBitDoDriver;
+
+        let spoofed_ultimate = driver
+            .resolve_non_hid(&make_non_hid_info(
+                EIGHTBITDO_VENDOR_ID,
+                0x3106,
+                Some("Microsoft"),
+                Some("Controller"),
+            ))
+            .expect("expected 8BitDo XInput device to resolve");
+        assert_eq!(spoofed_ultimate.manufacturer, "8BitDo");
+        assert_eq!(spoofed_ultimate.model, "Ultimate 2.4G");
+        assert_eq!(spoofed_ultimate.vendor_id, EIGHTBITDO_VENDOR_ID);
+        assert_eq!(spoofed_ultimate.product_id, 0x3106);
+        assert_eq!(spoofed_ultimate.bcd_device, Some("0114".into()));
+        assert_eq!(spoofed_ultimate.serial_number, Some("ABC123".into()));
+        assert_eq!(spoofed_ultimate.protocol, DeviceProtocol::XInput);
+        assert_eq!(spoofed_ultimate.device_type, Some(DeviceType::Gamepad));
+        assert_eq!(spoofed_ultimate.path, "/sys/bus/usb/devices/1-2");
+        assert_eq!(spoofed_ultimate.status, "Not configurable via HID");
+
+        let receiver = driver
+            .resolve_non_hid(&make_non_hid_info(EIGHTBITDO_VENDOR_ID, 0x310b, None, None))
+            .expect("expected 8BitDo XInput receiver to resolve");
+        assert_eq!(receiver.manufacturer, "8BitDo");
+        assert_eq!(receiver.model, "XInput Wireless Receiver");
+        assert_eq!(receiver.device_type, Some(DeviceType::Receiver));
+        assert_eq!(receiver.status, "Not configurable via HID");
+
+        let fallback_hid_pid = driver
+            .resolve_non_hid(&make_non_hid_info(EIGHTBITDO_VENDOR_ID, 0x3012, None, None))
+            .expect("expected fallback to lookup_pid");
+        assert_eq!(fallback_hid_pid.model, "Ultimate 2.4G");
+        assert_eq!(fallback_hid_pid.device_type, Some(DeviceType::Gamepad));
+        assert_eq!(fallback_hid_pid.status, "Not configurable via HID");
+
+        let fallback_product = driver
+            .resolve_non_hid(&make_non_hid_info(
+                EIGHTBITDO_VENDOR_ID,
+                0x9999,
+                None,
+                Some("8BitDo Custom XInput"),
+            ))
+            .expect("expected fallback to USB product name");
+        assert_eq!(fallback_product.model, "8BitDo Custom XInput");
+        assert_eq!(fallback_product.device_type, Some(DeviceType::Gamepad));
+        assert_eq!(fallback_product.status, "Not configurable via HID");
+
+        let fallback_unknown = driver
+            .resolve_non_hid(&make_non_hid_info(EIGHTBITDO_VENDOR_ID, 0x9999, None, None))
+            .expect("expected fallback to Unknown Device");
+        assert_eq!(fallback_unknown.model, "Unknown Device");
+        assert_eq!(fallback_unknown.device_type, Some(DeviceType::Gamepad));
+        assert_eq!(fallback_unknown.status, "Not configurable via HID");
+
+        assert!(
+            driver
+                .resolve_non_hid(&make_non_hid_info(
+                    0x045e,
+                    0x028e,
+                    Some("Microsoft"),
+                    Some("Xbox 360 Controller"),
+                ))
+                .is_none()
+        );
+
+        let mut uvc_same_vid =
+            make_non_hid_info(EIGHTBITDO_VENDOR_ID, 0x3106, Some("8BitDo"), Some("Webcam"));
+        uvc_same_vid.protocol = DeviceProtocol::UsbVideo;
+        assert!(driver.resolve_non_hid(&uvc_same_vid).is_none());
     }
 }

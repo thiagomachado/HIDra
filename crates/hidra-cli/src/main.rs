@@ -3,6 +3,7 @@ mod format;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,7 +17,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    #[command(about = "List connected HID devices")]
+    #[command(about = "List connected HID and read-only non-HID devices")]
     List {
         #[arg(long, help = "Output devices as JSON")]
         json: bool,
@@ -29,27 +30,30 @@ enum Commands {
     },
 }
 
-fn run_with_backend(
+fn run_with_backends(
     cli: Cli,
-    backend: &dyn hidra_core::backend::HidBackend,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
 ) -> Result<String, String> {
     match cli.command {
         Commands::List { json, verbose } => {
-            let devices = hidra_core::discovery::discover_devices_with_backend(backend)
-                .map_err(|err| err.to_string())?;
+            let result =
+                hidra_core::discovery::discover_devices_with_backends(hid_backend, non_hid_backend)
+                    .map_err(|err| err.to_string())?;
             if json {
-                format::format_json(&devices)
+                format::format_json(&result)
                     .map_err(|err| format!("Failed to serialize device list as JSON: {err}"))
             } else {
-                Ok(format::format_table(&devices, verbose))
+                Ok(format::format_table(&result, verbose))
             }
         }
     }
 }
 
 fn run(cli: Cli) -> Result<String, String> {
-    let backend = hidra_core::backend::HidapiBackend::new().map_err(|err| err.to_string())?;
-    run_with_backend(cli, &backend)
+    let hid_backend = HidapiBackend::new().map_err(|err| err.to_string())?;
+    let non_hid_backend = default_non_hid_backend();
+    run_with_backends(cli, &hid_backend, non_hid_backend.as_ref())
 }
 
 fn main() -> ExitCode {
@@ -73,14 +77,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidra_core::backend::{DiscoveryError, HidBackend, HidTransport, TransportError};
-    use hidra_core::model::HidInterfaceInfo;
+    use hidra_core::backend::{
+        DiscoveryError, HidBackend, HidTransport, NonHidBackend, TransportError,
+    };
+    use hidra_core::model::{DeviceProtocol, HidInterfaceInfo, UsbNonHidInfo};
 
-    struct StubBackend {
+    struct StubHidBackend {
         result: Result<Vec<HidInterfaceInfo>, DiscoveryError>,
     }
 
-    impl HidBackend for StubBackend {
+    impl HidBackend for StubHidBackend {
         fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
             self.result.clone()
         }
@@ -94,8 +100,18 @@ mod tests {
         }
     }
 
-    fn sample_backend() -> StubBackend {
-        StubBackend {
+    struct StubNonHidBackend {
+        result: Result<Vec<UsbNonHidInfo>, DiscoveryError>,
+    }
+
+    impl NonHidBackend for StubNonHidBackend {
+        fn enumerate(&self) -> Result<Vec<UsbNonHidInfo>, DiscoveryError> {
+            self.result.clone()
+        }
+    }
+
+    fn sample_hid_backend() -> StubHidBackend {
+        StubHidBackend {
             result: Ok(vec![HidInterfaceInfo {
                 path: "/dev/hidraw0".into(),
                 vendor_id: 0x9886,
@@ -108,6 +124,26 @@ mod tests {
                 interface_number: 0,
             }]),
         }
+    }
+
+    fn sample_non_hid_backend() -> StubNonHidBackend {
+        StubNonHidBackend {
+            result: Ok(vec![UsbNonHidInfo {
+                physical_key: "/sys/devices/pci0000:00/usb3/3-2.1".into(),
+                path: "/sys/bus/usb/devices/3-2.1".into(),
+                vendor_id: 0x2dc8,
+                product_id: 0x3106,
+                bcd_device: Some("0200".into()),
+                serial_number: None,
+                manufacturer: Some("8BitDo".into()),
+                product: Some("8BitDo Ultimate wireless Controller".into()),
+                protocol: DeviceProtocol::XInput,
+            }]),
+        }
+    }
+
+    fn empty_non_hid_backend() -> StubNonHidBackend {
+        StubNonHidBackend { result: Ok(vec![]) }
     }
 
     #[test]
@@ -133,54 +169,84 @@ mod tests {
     }
 
     #[test]
-    fn run_with_backend_renders_table_for_list() {
+    fn run_with_backends_renders_mixed_table_for_list() {
         let cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
-        let out = run_with_backend(cli, &sample_backend()).unwrap();
+        let out = run_with_backends(cli, &sample_hid_backend(), &sample_non_hid_backend()).unwrap();
+        assert!(out.contains("HID Devices:"));
+        assert!(out.contains("Non-HID Devices (Read-Only):"));
         assert!(out.contains("MANUFACTURER"));
         assert!(out.contains("ASTRO Gaming"));
         assert!(out.contains("ASTRO A30"));
         assert!(out.contains("USB/HID"));
         assert!(out.contains("9886:004f"));
-        assert!(!out.contains("PATH"));
+        assert!(out.contains("8BitDo"));
+        assert!(out.contains("Ultimate 2.4G"));
+        assert!(out.contains("XInput"));
+        assert!(out.contains("2dc8:3106"));
+        assert!(out.contains("Not configurable via HID"));
+        assert!(!out.contains("/dev/hidraw0"));
+        assert!(!out.contains("/sys/bus/usb/devices"));
     }
 
     #[test]
-    fn run_with_backend_renders_verbose_table_for_list() {
+    fn run_with_backends_renders_verbose_table_for_list() {
         let cli = Cli::try_parse_from(["hidra", "list", "--verbose"]).unwrap();
-        let out = run_with_backend(cli, &sample_backend()).unwrap();
+        let out = run_with_backends(cli, &sample_hid_backend(), &sample_non_hid_backend()).unwrap();
         assert!(out.contains("SLOT"));
         assert!(out.contains("PATH"));
         assert!(out.contains("NOTE"));
+        assert!(out.contains("FIRMWARE"));
+        assert!(out.contains("02.00"));
         assert!(out.contains("/dev/hidraw0"));
+        assert!(out.contains("/sys/bus/usb/devices/3-2.1"));
     }
 
     #[test]
-    fn run_with_backend_renders_valid_json_for_list() {
+    fn run_with_backends_renders_valid_json_for_list() {
         let cli = Cli::try_parse_from(["hidra", "list", "--json"]).unwrap();
-        let out = run_with_backend(cli, &sample_backend()).unwrap();
+        let out = run_with_backends(cli, &sample_hid_backend(), &sample_non_hid_backend()).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        let items = parsed.as_array().unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["manufacturer"], "ASTRO Gaming");
-        assert_eq!(items[0]["model"], "ASTRO A30");
-        assert_eq!(items[0]["path"], "/dev/hidraw0");
+        let hid_items = parsed["hid"].as_array().unwrap();
+        let non_hid_items = parsed["non_hid"].as_array().unwrap();
+        assert_eq!(hid_items.len(), 1);
+        assert_eq!(hid_items[0]["manufacturer"], "ASTRO Gaming");
+        assert_eq!(hid_items[0]["model"], "ASTRO A30");
+        assert_eq!(hid_items[0]["path"], "/dev/hidraw0");
+        assert_eq!(non_hid_items.len(), 1);
+        assert_eq!(non_hid_items[0]["manufacturer"], "8BitDo");
+        assert_eq!(non_hid_items[0]["model"], "Ultimate 2.4G");
+        assert_eq!(non_hid_items[0]["protocol"], "XInput");
+        assert_eq!(non_hid_items[0]["status"], "Not configurable via HID");
+        assert_eq!(non_hid_items[0]["path"], "/sys/bus/usb/devices/3-2.1");
     }
 
     #[test]
-    fn run_with_backend_renders_empty_state_when_no_devices() {
+    fn run_with_backends_renders_empty_state_when_no_devices() {
         let cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
-        let backend = StubBackend { result: Ok(vec![]) };
-        let out = run_with_backend(cli, &backend).unwrap();
-        assert_eq!(out, "No HID devices found.\n");
+        let hid_backend = StubHidBackend { result: Ok(vec![]) };
+        let out = run_with_backends(cli, &hid_backend, &empty_non_hid_backend()).unwrap();
+        assert_eq!(out, "No devices found.\n");
     }
 
     #[test]
-    fn run_with_backend_propagates_enumeration_error() {
+    fn run_with_backends_propagates_hid_enumeration_error() {
         let cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
-        let backend = StubBackend {
+        let hid_backend = StubHidBackend {
             result: Err(DiscoveryError::EnumerationFailed("udev unavailable".into())),
         };
-        let err = run_with_backend(cli, &backend).unwrap_err();
+        let err = run_with_backends(cli, &hid_backend, &empty_non_hid_backend()).unwrap_err();
         assert!(err.contains("udev unavailable"));
+    }
+
+    #[test]
+    fn run_with_backends_propagates_non_hid_enumeration_error() {
+        let cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
+        let non_hid_backend = StubNonHidBackend {
+            result: Err(DiscoveryError::EnumerationFailed(
+                "sysfs scan failed".into(),
+            )),
+        };
+        let err = run_with_backends(cli, &sample_hid_backend(), &non_hid_backend).unwrap_err();
+        assert!(err.contains("sysfs scan failed"));
     }
 }

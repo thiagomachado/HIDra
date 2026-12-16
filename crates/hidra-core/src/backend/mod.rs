@@ -1,8 +1,10 @@
 pub mod hidapi;
+pub mod sysfs;
 
 pub use hidapi::{HidapiBackend, HidapiTransport};
+pub use sysfs::{NoopNonHidBackend, SysfsUsbBackend, default_non_hid_backend};
 
-use crate::model::HidInterfaceInfo;
+use crate::model::{HidInterfaceInfo, UsbNonHidInfo};
 
 /// Errors returned by a HID packet transport.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,4 +35,9 @@ pub trait HidBackend {
     fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError>;
     fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String>;
     fn open(&self, path: &str) -> Result<Box<dyn HidTransport>, TransportError>;
+}
+
+/// Platform abstraction for read-only non-HID USB device enumeration (e.g. XInput via sysfs).
+pub trait NonHidBackend {
+    fn enumerate(&self) -> Result<Vec<UsbNonHidInfo>, DiscoveryError>;
 }
