@@ -33,19 +33,18 @@ Output the device list as JSON:
 
 ## Development
 
-Run the workspace test suite, lint/format checks, or local coverage report:
+Install local Rust development tooling (`rustfmt`, `clippy`, `llvm-tools-preview`, `cargo-llvm-cov`, and verify Linux `pkg-config` / `libudev` headers) on first setup:
+
+```bash
+make setup
+```
+
+Run the workspace test suite, lint/format checks, or local coverage report (`make coverage` runs `make setup` automatically if coverage prerequisites are missing):
 
 ```bash
 make test
 make check
 make coverage
-```
-
-Running `make coverage` requires `llvm-tools-preview` and `cargo-llvm-cov` (one-time setup):
-
-```bash
-rustup component add llvm-tools-preview
-cargo install cargo-llvm-cov --locked
 ```
 
 ### Testing & Hardware Isolation
