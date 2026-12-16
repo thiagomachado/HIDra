@@ -541,4 +541,129 @@ mod tests {
         assert_eq!(devices[0].path, "/dev/hidraw10");
         assert_eq!(devices[0].warning, None);
     }
+
+    #[test]
+    fn discovers_eightbitdo_idle_and_direct_alongside_logitech_and_generic_usb_hid() {
+        let mut idle_rx = vec![0u8; 64];
+        idle_rx[0..21].copy_from_slice(&[
+            0x02, 0x05, 0x00, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x30,
+        ]);
+        let mut direct_rx = idle_rx.clone();
+        direct_rx[19..21].copy_from_slice(&0x3012u16.to_le_bytes());
+
+        let backend = StubBackend {
+            interfaces: vec![
+                HidInterfaceInfo {
+                    path: "/dev/hidraw1".into(),
+                    vendor_id: 0x2dc8,
+                    product_id: 0x3109,
+                    serial_number: None,
+                    manufacturer: Some("8BitDo".into()),
+                    product: Some("IDLE".into()),
+                    usage_page: 0xffa0,
+                    usage: 0x0001,
+                    interface_number: 0,
+                },
+                HidInterfaceInfo {
+                    path: "/dev/hidraw2".into(),
+                    vendor_id: 0x2dc8,
+                    product_id: 0x3012,
+                    serial_number: None,
+                    manufacturer: Some("8BitDo".into()),
+                    product: Some("8BitDo Ultimate wireless Controller for PC".into()),
+                    usage_page: 0x0001,
+                    usage: 0x0005,
+                    interface_number: 0,
+                },
+                HidInterfaceInfo {
+                    path: "/dev/hidraw3".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xc08b,
+                    serial_number: Some("ABC".into()),
+                    manufacturer: Some("Logitech".into()),
+                    product: Some("G502 HERO".into()),
+                    usage_page: 0xff00,
+                    usage: 0x0001,
+                    interface_number: 1,
+                },
+                HidInterfaceInfo {
+                    path: "/dev/hidraw0".into(),
+                    vendor_id: 0x9886,
+                    product_id: 0x004f,
+                    serial_number: None,
+                    manufacturer: Some("ASTRO Gaming".into()),
+                    product: Some("ASTRO A30".into()),
+                    usage_page: 0xff00,
+                    usage: 0x0002,
+                    interface_number: 0,
+                },
+            ],
+            keys: HashMap::new(),
+            opens: HashMap::from([
+                ("/dev/hidraw1".into(), Ok(vec![Ok(idle_rx)])),
+                ("/dev/hidraw2".into(), Ok(vec![Ok(direct_rx)])),
+                (
+                    "/dev/hidraw3".into(),
+                    Ok(hidpp_device_packets(0xff, 4, 2, "G502 HERO", 3)),
+                ),
+            ]),
+        };
+
+        let devices = discover_devices_with_backend(&backend).unwrap();
+        assert_eq!(devices.len(), 4);
+        assert_eq!(devices[0].model, "Ultimate 2.4G Receiver (Idle)");
+        assert_eq!(
+            devices[0].protocol,
+            DeviceProtocol::Vendor {
+                name: "8BitDo".into(),
+                version: None,
+            }
+        );
+        assert_eq!(devices[1].model, "Ultimate 2.4G");
+        assert_eq!(devices[1].device_type, Some(DeviceType::Gamepad));
+        assert_eq!(devices[2].model, "G502 HERO");
+        assert_eq!(devices[3].protocol, DeviceProtocol::UsbHid);
+    }
+
+    #[test]
+    fn declines_eightbitdo_device_without_supported_interface_preserving_vendor_name() {
+        let backend = StubBackend {
+            interfaces: vec![
+                HidInterfaceInfo {
+                    path: "/dev/hidraw7".into(),
+                    vendor_id: 0x2dc8,
+                    product_id: 0x5200,
+                    serial_number: None,
+                    manufacturer: None,
+                    product: Some("Retro Mechanical Keyboard".into()),
+                    usage_page: 0x0001,
+                    usage: 0x0006,
+                    interface_number: 0,
+                },
+                HidInterfaceInfo {
+                    path: "/dev/hidraw8".into(),
+                    vendor_id: 0x1234,
+                    product_id: 0x5678,
+                    serial_number: None,
+                    manufacturer: None,
+                    product: Some("Vendor Device".into()),
+                    usage_page: 0xffa0,
+                    usage: 0x0001,
+                    interface_number: 0,
+                },
+            ],
+            keys: HashMap::new(),
+            opens: HashMap::new(),
+        };
+
+        let devices = discover_devices_with_backend(&backend).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].manufacturer, "8BitDo");
+        assert_eq!(devices[0].protocol, DeviceProtocol::UsbHid);
+        assert_eq!(devices[0].warning, None);
+        assert_eq!(devices[1].manufacturer, "Unknown");
+        assert_eq!(devices[1].protocol, DeviceProtocol::UsbHid);
+        assert_eq!(devices[1].warning, None);
+    }
 }

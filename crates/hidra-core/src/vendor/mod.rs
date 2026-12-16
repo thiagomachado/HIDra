@@ -1,3 +1,4 @@
+pub mod eightbitdo;
 pub mod logitech;
 
 use crate::backend::HidBackend;
@@ -65,6 +66,9 @@ impl VendorRegistry {
 
 impl Default for VendorRegistry {
     fn default() -> Self {
-        Self::new(vec![Box::new(logitech::LogitechDriver)])
+        Self::new(vec![
+            Box::new(logitech::LogitechDriver),
+            Box::new(eightbitdo::EightBitDoDriver),
+        ])
     }
 }
