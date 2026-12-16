@@ -1,6 +1,6 @@
 use hidra_core::model::{DeviceProtocol, HidDevice, ProbeWarning};
 
-const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying HID++ on one or more devices. Install contrib/70-hidra.rules (or run with elevated privileges) to resolve Logitech HID++ model names.";
+const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Run `make release` (or grant capabilities via `sudo setcap cap_dac_override+ep <binary>`, or run with elevated privileges) to enable full device queries.";
 
 fn format_protocol(protocol: &DeviceProtocol, verbose: bool) -> String {
     match protocol {
@@ -190,9 +190,9 @@ mod tests {
     }
 
     #[test]
-    fn appends_english_udev_hint_when_permission_denied_present() {
+    fn appends_english_release_capability_hint_when_permission_denied_present() {
         let devices = vec![HidDevice {
-            manufacturer: "Logitech".into(),
+            manufacturer: "Acme".into(),
             model: "USB Receiver".into(),
             vendor_id: 0x046d,
             product_id: 0xc547,
@@ -203,10 +203,11 @@ mod tests {
             warning: Some(ProbeWarning::PermissionDenied),
         }];
         let out = format_table(&devices, false);
-        assert!(out.contains("contrib/70-hidra.rules"));
+        assert!(out.contains("make release"));
+        assert!(out.contains("setcap cap_dac_override+ep"));
         assert!(out.contains("Permission denied"));
-        assert!(out.contains("Logitech HID++ model names"));
-        assert_eq!(out.matches("contrib/70-hidra.rules").count(), 1);
+        assert!(!out.contains("70-hidra.rules"));
+        assert!(!out.contains("Logitech"));
     }
 
     #[test]
