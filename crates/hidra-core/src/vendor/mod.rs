@@ -1,3 +1,4 @@
+pub mod eightbitdo;
 pub mod logitech;
 
 use crate::backend::HidBackend;
