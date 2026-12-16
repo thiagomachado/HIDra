@@ -1,5 +1,5 @@
 use crate::backend::{HidTransport, TransportError};
-use crate::model::HidppDeviceType;
+use crate::model::DeviceType;
 
 const REPORT_SHORT: u8 = 0x10;
 const REPORT_LONG: u8 = 0x11;
@@ -20,7 +20,7 @@ pub struct HidppDeviceInfo {
     pub protocol_major: u8,
     pub protocol_minor: u8,
     pub name: String,
-    pub device_type: Option<HidppDeviceType>,
+    pub device_type: Option<DeviceType>,
 }
 
 /// Returns `true` if `pid` is a known Logitech wireless receiver USB Product ID
@@ -106,29 +106,29 @@ fn send_and_receive(
     Ok(None)
 }
 
-fn map_device_type(code: u8) -> HidppDeviceType {
+fn map_device_type(code: u8) -> DeviceType {
     match code {
-        0 => HidppDeviceType::Keyboard,
-        1 => HidppDeviceType::RemoteControl,
-        2 => HidppDeviceType::Numpad,
-        3 => HidppDeviceType::Mouse,
-        4 => HidppDeviceType::Touchpad,
-        5 => HidppDeviceType::Trackball,
-        6 => HidppDeviceType::Presenter,
-        7 => HidppDeviceType::Receiver,
-        8 => HidppDeviceType::Headset,
-        9 => HidppDeviceType::Webcam,
-        10 => HidppDeviceType::SteeringWheel,
-        11 => HidppDeviceType::Joystick,
-        12 => HidppDeviceType::Gamepad,
-        13 => HidppDeviceType::Dock,
-        14 => HidppDeviceType::Speaker,
-        15 => HidppDeviceType::Microphone,
-        16 => HidppDeviceType::IlluminationLight,
-        17 => HidppDeviceType::ProgrammableController,
-        18 => HidppDeviceType::CarSimPedals,
-        19 => HidppDeviceType::Adapter,
-        other => HidppDeviceType::Unknown(other),
+        0 => DeviceType::Keyboard,
+        1 => DeviceType::RemoteControl,
+        2 => DeviceType::Numpad,
+        3 => DeviceType::Mouse,
+        4 => DeviceType::Touchpad,
+        5 => DeviceType::Trackball,
+        6 => DeviceType::Presenter,
+        7 => DeviceType::Receiver,
+        8 => DeviceType::Headset,
+        9 => DeviceType::Webcam,
+        10 => DeviceType::SteeringWheel,
+        11 => DeviceType::Joystick,
+        12 => DeviceType::Gamepad,
+        13 => DeviceType::Dock,
+        14 => DeviceType::Speaker,
+        15 => DeviceType::Microphone,
+        16 => DeviceType::IlluminationLight,
+        17 => DeviceType::ProgrammableController,
+        18 => DeviceType::CarSimPedals,
+        19 => DeviceType::Adapter,
+        other => DeviceType::Unknown(other),
     }
 }
 
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(devices[0].protocol_major, 4);
         assert_eq!(devices[0].protocol_minor, 5);
         assert_eq!(devices[0].name, "PRO X SUPERLIGHT 2");
-        assert_eq!(devices[0].device_type, Some(HidppDeviceType::Mouse));
+        assert_eq!(devices[0].device_type, Some(DeviceType::Mouse));
     }
 
     #[test]
@@ -339,7 +339,7 @@ mod tests {
         let devices = probe_hidpp_devices(&mut transport, false).unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].name, "G915");
-        assert_eq!(devices[0].device_type, Some(HidppDeviceType::Keyboard));
+        assert_eq!(devices[0].device_type, Some(DeviceType::Keyboard));
     }
 
     #[test]
@@ -467,7 +467,7 @@ mod tests {
             MockTransport::new(vec![Ok(ver), Ok(feat), Ok(len), Ok(chunk), Ok(typ)]);
         let devices = probe_hidpp_devices(&mut transport, false).unwrap();
         assert_eq!(devices[0].name, "MX");
-        assert_eq!(devices[0].device_type, Some(HidppDeviceType::Unknown(99)));
+        assert_eq!(devices[0].device_type, Some(DeviceType::Unknown(99)));
     }
 
     #[test]

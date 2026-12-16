@@ -1,27 +1,27 @@
-use hidra_core::model::{DeviceProtocol, HidDevice, HidppWarning};
+use hidra_core::model::{DeviceProtocol, HidDevice, ProbeWarning};
 
 const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying HID++ on one or more devices. Install contrib/70-hidra.rules (or run with elevated privileges) to resolve Logitech HID++ model names.";
 
 fn format_protocol(protocol: &DeviceProtocol, verbose: bool) -> String {
     match protocol {
-        DeviceProtocol::Hidpp20 { major, minor } => {
+        DeviceProtocol::Vendor { name, version } => {
             if verbose {
-                format!("HID++ {major}.{minor}")
+                version.clone().unwrap_or_else(|| name.clone())
             } else {
-                "HID++ 2.0".to_string()
+                name.clone()
             }
         }
         DeviceProtocol::UsbHid => "USB/HID".to_string(),
     }
 }
 
-fn format_warning(warning: Option<&HidppWarning>) -> String {
+fn format_warning(warning: Option<&ProbeWarning>) -> String {
     match warning {
         None => "-".to_string(),
-        Some(HidppWarning::PermissionDenied) => "Permission denied".to_string(),
-        Some(HidppWarning::NoRespondingDevices) => "No responding devices".to_string(),
-        Some(HidppWarning::ProbeTimeout) => "Probe timed out".to_string(),
-        Some(HidppWarning::ProtocolError(msg)) => format!("Protocol error: {msg}"),
+        Some(ProbeWarning::PermissionDenied) => "Permission denied".to_string(),
+        Some(ProbeWarning::NoRespondingDevices) => "No responding devices".to_string(),
+        Some(ProbeWarning::ProbeTimeout) => "Probe timed out".to_string(),
+        Some(ProbeWarning::ProtocolError(msg)) => format!("Protocol error: {msg}"),
     }
 }
 
@@ -95,7 +95,7 @@ pub fn format_table(devices: &[HidDevice], verbose: bool) -> String {
 
         if verbose {
             let slot = device
-                .hidpp_slot
+                .slot
                 .map_or_else(|| "-".to_string(), |s| s.to_string());
             row.push(slot);
             row.push(device.path.clone());
@@ -108,7 +108,7 @@ pub fn format_table(devices: &[HidDevice], verbose: bool) -> String {
     let mut out = render_aligned_rows(&rows);
     let has_permission_denied = devices
         .iter()
-        .any(|d| matches!(d.warning, Some(HidppWarning::PermissionDenied)));
+        .any(|d| matches!(d.warning, Some(ProbeWarning::PermissionDenied)));
 
     if has_permission_denied {
         out.push('\n');
@@ -127,7 +127,7 @@ pub fn format_json(devices: &[HidDevice]) -> Result<String, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidra_core::model::{DeviceProtocol, HidDevice, HidppDeviceType, HidppWarning};
+    use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice, ProbeWarning};
 
     fn sample_devices() -> Vec<HidDevice> {
         vec![
@@ -136,9 +136,12 @@ mod tests {
                 model: "PRO X SUPERLIGHT".into(),
                 vendor_id: 0x046d,
                 product_id: 0xc547,
-                protocol: DeviceProtocol::Hidpp20 { major: 4, minor: 5 },
-                device_type: Some(HidppDeviceType::Mouse),
-                hidpp_slot: Some(1),
+                protocol: DeviceProtocol::Vendor {
+                    name: "HID++ 2.0".into(),
+                    version: Some("HID++ 4.5".into()),
+                },
+                device_type: Some(DeviceType::Mouse),
+                slot: Some(1),
                 path: "/dev/hidraw4".into(),
                 warning: None,
             },
@@ -149,7 +152,7 @@ mod tests {
                 product_id: 0x0ab1,
                 protocol: DeviceProtocol::UsbHid,
                 device_type: None,
-                hidpp_slot: None,
+                slot: None,
                 path: "/dev/hidraw10".into(),
                 warning: None,
             },
@@ -195,9 +198,9 @@ mod tests {
             product_id: 0xc547,
             protocol: DeviceProtocol::UsbHid,
             device_type: None,
-            hidpp_slot: None,
+            slot: None,
             path: "/dev/hidraw4".into(),
-            warning: Some(HidppWarning::PermissionDenied),
+            warning: Some(ProbeWarning::PermissionDenied),
         }];
         let out = format_table(&devices, false);
         assert!(out.contains("contrib/70-hidra.rules"));
@@ -217,5 +220,29 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.as_array().unwrap().len(), 2);
         assert_eq!(parsed[0]["model"], "PRO X SUPERLIGHT");
+    }
+
+    #[test]
+    fn renders_vendor_protocol_without_version_in_verbose_mode() {
+        let devices = vec![HidDevice {
+            manufacturer: "Acme".into(),
+            model: "Custom Pad".into(),
+            vendor_id: 0xfeed,
+            product_id: 0x0001,
+            protocol: DeviceProtocol::Vendor {
+                name: "CustomHID".into(),
+                version: None,
+            },
+            device_type: None,
+            slot: None,
+            path: "/dev/hidraw7".into(),
+            warning: None,
+        }];
+
+        let normal = format_table(&devices, false);
+        assert!(normal.contains("CustomHID"));
+
+        let verbose = format_table(&devices, true);
+        assert!(verbose.contains("CustomHID"));
     }
 }
