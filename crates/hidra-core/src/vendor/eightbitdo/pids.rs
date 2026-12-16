@@ -84,6 +84,16 @@ pub fn lookup_pid(pid: u16) -> Option<EightBitDoModelInfo> {
     Some(EightBitDoModelInfo { name, device_type })
 }
 
+/// Looks up model metadata for a known 8BitDo XInput Product ID.
+pub fn lookup_xinput_pid(pid: u16) -> Option<EightBitDoModelInfo> {
+    let (name, device_type) = match pid {
+        0x3106 => ("Ultimate 2.4G", DeviceType::Gamepad),
+        0x310b => ("XInput Wireless Receiver", DeviceType::Receiver),
+        _ => return None,
+    };
+    Some(EightBitDoModelInfo { name, device_type })
+}
+
 /// Returns `true` if channel `0x04` frames for `pid` carry a CRC-16/MODBUS payload checksum.
 pub fn uses_payload_crc(pid: u16) -> bool {
     matches!(
@@ -185,5 +195,24 @@ mod tests {
         }
         assert!(!omits_tx_length_byte(0x3109));
         assert!(!omits_tx_length_byte(0x3012));
+    }
+
+    #[test]
+    fn resolves_known_xinput_pids_and_returns_none_for_unknown() {
+        assert_eq!(
+            lookup_xinput_pid(0x3106),
+            Some(EightBitDoModelInfo {
+                name: "Ultimate 2.4G",
+                device_type: DeviceType::Gamepad,
+            })
+        );
+        assert_eq!(
+            lookup_xinput_pid(0x310b),
+            Some(EightBitDoModelInfo {
+                name: "XInput Wireless Receiver",
+                device_type: DeviceType::Receiver,
+            })
+        );
+        assert_eq!(lookup_xinput_pid(0x9999), None);
     }
 }
