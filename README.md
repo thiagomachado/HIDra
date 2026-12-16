@@ -33,9 +33,21 @@ Output the device list as JSON:
 
 ## Development
 
-Run the workspace test suite or lint/format checks:
+Run the workspace test suite, lint/format checks, or local coverage report:
 
 ```bash
 make test
 make check
+make coverage
 ```
+
+Running `make coverage` requires `llvm-tools-preview` and `cargo-llvm-cov` (one-time setup):
+
+```bash
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked
+```
+
+### Testing & Hardware Isolation
+
+Default unit tests (`make test` / `cargo test --workspace`) must never depend on locally attached HID devices, `/dev/hidraw*`, `/sys/class/hidraw`, or `HidapiBackend::new()`. Protocol, discovery, and CLI tests must use mocked `HidBackend` / `HidTransport` implementations, and any future live-hardware tests must be gated with `#[ignore]`.

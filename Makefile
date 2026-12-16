@@ -1,4 +1,4 @@
-.PHONY: release test check clean
+.PHONY: release test check coverage clean
 
 release:
 	cargo build --release
@@ -10,6 +10,9 @@ test:
 check:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
+
+coverage:
+	cargo llvm-cov --workspace --all-targets
 
 clean:
 	cargo clean
