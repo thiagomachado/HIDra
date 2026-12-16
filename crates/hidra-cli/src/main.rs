@@ -29,10 +29,14 @@ enum Commands {
     },
 }
 
-fn run(cli: Cli) -> Result<String, String> {
+fn run_with_backend(
+    cli: Cli,
+    backend: &dyn hidra_core::backend::HidBackend,
+) -> Result<String, String> {
     match cli.command {
         Commands::List { json, verbose } => {
-            let devices = hidra_core::discover_devices().map_err(|err| err.to_string())?;
+            let devices = hidra_core::discovery::discover_devices_with_backend(backend)
+                .map_err(|err| err.to_string())?;
             if json {
                 format::format_json(&devices)
                     .map_err(|err| format!("Failed to serialize device list as JSON: {err}"))
@@ -41,6 +45,11 @@ fn run(cli: Cli) -> Result<String, String> {
             }
         }
     }
+}
+
+fn run(cli: Cli) -> Result<String, String> {
+    let backend = hidra_core::backend::HidapiBackend::new().map_err(|err| err.to_string())?;
+    run_with_backend(cli, &backend)
 }
 
 fn main() -> ExitCode {
@@ -64,6 +73,42 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hidra_core::backend::{DiscoveryError, HidBackend, HidTransport, TransportError};
+    use hidra_core::model::HidInterfaceInfo;
+
+    struct StubBackend {
+        result: Result<Vec<HidInterfaceInfo>, DiscoveryError>,
+    }
+
+    impl HidBackend for StubBackend {
+        fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
+            self.result.clone()
+        }
+
+        fn physical_key(&self, _iface: &HidInterfaceInfo) -> Option<String> {
+            None
+        }
+
+        fn open(&self, _path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
+            Err(TransportError::PermissionDenied)
+        }
+    }
+
+    fn sample_backend() -> StubBackend {
+        StubBackend {
+            result: Ok(vec![HidInterfaceInfo {
+                path: "/dev/hidraw0".into(),
+                vendor_id: 0x9886,
+                product_id: 0x004f,
+                serial_number: None,
+                manufacturer: Some("ASTRO Gaming".into()),
+                product: Some("ASTRO A30".into()),
+                usage_page: 0xff00,
+                usage: 0x0002,
+                interface_number: 0,
+            }]),
+        }
+    }
 
     #[test]
     fn parses_list_flags() {
@@ -85,5 +130,57 @@ mod tests {
                 assert!(verbose);
             }
         }
+    }
+
+    #[test]
+    fn run_with_backend_renders_table_for_list() {
+        let cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
+        let out = run_with_backend(cli, &sample_backend()).unwrap();
+        assert!(out.contains("MANUFACTURER"));
+        assert!(out.contains("ASTRO Gaming"));
+        assert!(out.contains("ASTRO A30"));
+        assert!(out.contains("USB/HID"));
+        assert!(out.contains("9886:004f"));
+        assert!(!out.contains("PATH"));
+    }
+
+    #[test]
+    fn run_with_backend_renders_verbose_table_for_list() {
+        let cli = Cli::try_parse_from(["hidra", "list", "--verbose"]).unwrap();
+        let out = run_with_backend(cli, &sample_backend()).unwrap();
+        assert!(out.contains("SLOT"));
+        assert!(out.contains("PATH"));
+        assert!(out.contains("NOTE"));
+        assert!(out.contains("/dev/hidraw0"));
+    }
+
+    #[test]
+    fn run_with_backend_renders_valid_json_for_list() {
+        let cli = Cli::try_parse_from(["hidra", "list", "--json"]).unwrap();
+        let out = run_with_backend(cli, &sample_backend()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let items = parsed.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["manufacturer"], "ASTRO Gaming");
+        assert_eq!(items[0]["model"], "ASTRO A30");
+        assert_eq!(items[0]["path"], "/dev/hidraw0");
+    }
+
+    #[test]
+    fn run_with_backend_renders_empty_state_when_no_devices() {
+        let cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
+        let backend = StubBackend { result: Ok(vec![]) };
+        let out = run_with_backend(cli, &backend).unwrap();
+        assert_eq!(out, "No HID devices found.\n");
+    }
+
+    #[test]
+    fn run_with_backend_propagates_enumeration_error() {
+        let cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
+        let backend = StubBackend {
+            result: Err(DiscoveryError::EnumerationFailed("udev unavailable".into())),
+        };
+        let err = run_with_backend(cli, &backend).unwrap_err();
+        assert!(err.contains("udev unavailable"));
     }
 }
