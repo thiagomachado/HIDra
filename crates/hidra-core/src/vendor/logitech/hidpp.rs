@@ -1,5 +1,5 @@
-use crate::model::HidppDeviceType;
-use crate::transport::{HidppTransport, TransportError};
+use crate::backend::{HidTransport, TransportError};
+use crate::model::DeviceType;
 
 const REPORT_SHORT: u8 = 0x10;
 const REPORT_LONG: u8 = 0x11;
@@ -20,7 +20,7 @@ pub struct HidppDeviceInfo {
     pub protocol_major: u8,
     pub protocol_minor: u8,
     pub name: String,
-    pub device_type: Option<HidppDeviceType>,
+    pub device_type: Option<DeviceType>,
 }
 
 /// Returns `true` if `pid` is a known Logitech wireless receiver USB Product ID
@@ -48,7 +48,7 @@ pub fn is_known_receiver_pid(pid: u16) -> bool {
 
 /// Sends a single HID++ 2.0 long request and waits for the matching reply, skipping unrelated packets.
 fn send_and_receive(
-    transport: &mut dyn HidppTransport,
+    transport: &mut dyn HidTransport,
     device_index: u8,
     feature_index: u8,
     function_id: u8,
@@ -106,34 +106,34 @@ fn send_and_receive(
     Ok(None)
 }
 
-fn map_device_type(code: u8) -> HidppDeviceType {
+fn map_device_type(code: u8) -> DeviceType {
     match code {
-        0 => HidppDeviceType::Keyboard,
-        1 => HidppDeviceType::RemoteControl,
-        2 => HidppDeviceType::Numpad,
-        3 => HidppDeviceType::Mouse,
-        4 => HidppDeviceType::Touchpad,
-        5 => HidppDeviceType::Trackball,
-        6 => HidppDeviceType::Presenter,
-        7 => HidppDeviceType::Receiver,
-        8 => HidppDeviceType::Headset,
-        9 => HidppDeviceType::Webcam,
-        10 => HidppDeviceType::SteeringWheel,
-        11 => HidppDeviceType::Joystick,
-        12 => HidppDeviceType::Gamepad,
-        13 => HidppDeviceType::Dock,
-        14 => HidppDeviceType::Speaker,
-        15 => HidppDeviceType::Microphone,
-        16 => HidppDeviceType::IlluminationLight,
-        17 => HidppDeviceType::ProgrammableController,
-        18 => HidppDeviceType::CarSimPedals,
-        19 => HidppDeviceType::Adapter,
-        other => HidppDeviceType::Unknown(other),
+        0 => DeviceType::Keyboard,
+        1 => DeviceType::RemoteControl,
+        2 => DeviceType::Numpad,
+        3 => DeviceType::Mouse,
+        4 => DeviceType::Touchpad,
+        5 => DeviceType::Trackball,
+        6 => DeviceType::Presenter,
+        7 => DeviceType::Receiver,
+        8 => DeviceType::Headset,
+        9 => DeviceType::Webcam,
+        10 => DeviceType::SteeringWheel,
+        11 => DeviceType::Joystick,
+        12 => DeviceType::Gamepad,
+        13 => DeviceType::Dock,
+        14 => DeviceType::Speaker,
+        15 => DeviceType::Microphone,
+        16 => DeviceType::IlluminationLight,
+        17 => DeviceType::ProgrammableController,
+        18 => DeviceType::CarSimPedals,
+        19 => DeviceType::Adapter,
+        other => DeviceType::Unknown(other),
     }
 }
 
 fn probe_slot(
-    transport: &mut dyn HidppTransport,
+    transport: &mut dyn HidTransport,
     slot: u8,
 ) -> Result<Option<HidppDeviceInfo>, TransportError> {
     let Some(ver_reply) = send_and_receive(
@@ -206,7 +206,7 @@ fn probe_slot(
 /// When `is_receiver` is `true`, probes paired wireless receiver slots `1..=6`;
 /// otherwise probes direct device index `0xFF`.
 pub fn probe_hidpp_devices(
-    transport: &mut dyn HidppTransport,
+    transport: &mut dyn HidTransport,
     is_receiver: bool,
 ) -> Result<Vec<HidppDeviceInfo>, TransportError> {
     let mut devices = Vec::new();
@@ -225,7 +225,7 @@ pub fn probe_hidpp_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{HidppTransport, TransportError};
+    use crate::backend::{HidTransport, TransportError};
     use std::collections::VecDeque;
 
     struct MockTransport {
@@ -242,7 +242,7 @@ mod tests {
         }
     }
 
-    impl HidppTransport for MockTransport {
+    impl HidTransport for MockTransport {
         fn write(&mut self, data: &[u8]) -> Result<usize, TransportError> {
             self.written.push(data.to_vec());
             Ok(data.len())
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(devices[0].protocol_major, 4);
         assert_eq!(devices[0].protocol_minor, 5);
         assert_eq!(devices[0].name, "PRO X SUPERLIGHT 2");
-        assert_eq!(devices[0].device_type, Some(HidppDeviceType::Mouse));
+        assert_eq!(devices[0].device_type, Some(DeviceType::Mouse));
     }
 
     #[test]
@@ -339,7 +339,7 @@ mod tests {
         let devices = probe_hidpp_devices(&mut transport, false).unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].name, "G915");
-        assert_eq!(devices[0].device_type, Some(HidppDeviceType::Keyboard));
+        assert_eq!(devices[0].device_type, Some(DeviceType::Keyboard));
     }
 
     #[test]
@@ -397,18 +397,22 @@ mod tests {
         let mut hidpp1_ver = vec![0u8; 20];
         hidpp1_ver[0..7].copy_from_slice(&[0x11, 0xff, 0x00, 0x1a, 0x01, 0x00, 0x55]);
         let mut transport = MockTransport::new(vec![Ok(hidpp1_ver)]);
-        assert!(probe_hidpp_devices(&mut transport, false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            probe_hidpp_devices(&mut transport, false)
+                .unwrap()
+                .is_empty()
+        );
 
         let mut hidpp2_ver = vec![0u8; 20];
         hidpp2_ver[0..7].copy_from_slice(&[0x11, 0xff, 0x00, 0x1a, 0x04, 0x05, 0x55]);
         let mut missing_feat = vec![0u8; 20];
         missing_feat[0..5].copy_from_slice(&[0x11, 0xff, 0x00, 0x0a, 0x00]);
         let mut transport = MockTransport::new(vec![Ok(hidpp2_ver), Ok(missing_feat)]);
-        assert!(probe_hidpp_devices(&mut transport, false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            probe_hidpp_devices(&mut transport, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -422,9 +426,11 @@ mod tests {
         let mut hidpp2_err = vec![0u8; 20];
         hidpp2_err[0..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x00, 0x1a, 0x02]);
         let mut transport = MockTransport::new(vec![Ok(hidpp2_err)]);
-        assert!(probe_hidpp_devices(&mut transport, false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            probe_hidpp_devices(&mut transport, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -438,9 +444,11 @@ mod tests {
             std::iter::repeat_n(Ok(notif), MAX_SKIPPED_PACKETS).collect();
         packets.push(Ok(resp_ver));
         let mut transport = MockTransport::new(packets);
-        assert!(probe_hidpp_devices(&mut transport, false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            probe_hidpp_devices(&mut transport, false)
+                .unwrap()
+                .is_empty()
+        );
 
         // Also verify trailing NULs within reported name_len are stripped and Unknown(99) maps.
         let mut ver = vec![0u8; 20];
@@ -459,7 +467,7 @@ mod tests {
             MockTransport::new(vec![Ok(ver), Ok(feat), Ok(len), Ok(chunk), Ok(typ)]);
         let devices = probe_hidpp_devices(&mut transport, false).unwrap();
         assert_eq!(devices[0].name, "MX");
-        assert_eq!(devices[0].device_type, Some(HidppDeviceType::Unknown(99)));
+        assert_eq!(devices[0].device_type, Some(DeviceType::Unknown(99)));
     }
 
     #[test]

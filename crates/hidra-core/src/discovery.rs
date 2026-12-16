@@ -1,79 +1,24 @@
-use std::ffi::CString;
+use crate::backend::{DiscoveryError, HidBackend, HidapiBackend};
+use crate::grouping::group_interfaces;
+use crate::model::{DeviceProtocol, HidDevice, PhysicalDeviceGroup};
+use crate::vendor::VendorRegistry;
 
-use crate::grouping::{group_interfaces, resolve_linux_usb_parent_path, select_hidpp_interface};
-use crate::hidpp::{is_known_receiver_pid, probe_hidpp_devices};
-use crate::model::{
-    known_vendor_name, DeviceProtocol, HidDevice, HidInterfaceInfo, HidppWarning,
-    PhysicalDeviceGroup,
-};
-use crate::transport::{HidapiTransport, HidppTransport, TransportError};
+fn fallback_device(group: &PhysicalDeviceGroup, registry: &VendorRegistry) -> HidDevice {
+    let manufacturer = group
+        .manufacturer
+        .clone()
+        .or_else(|| registry.vendor_name(group.vendor_id).map(str::to_string))
+        .unwrap_or_else(|| "Unknown".to_string());
+    let model = group
+        .product
+        .clone()
+        .unwrap_or_else(|| "Unknown Device".to_string());
+    let path = group
+        .interfaces
+        .first()
+        .map(|iface| iface.path.clone())
+        .unwrap_or_default();
 
-/// Errors returned while enumerating HID devices from the operating system.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DiscoveryError {
-    #[error("HID enumeration failed: {0}")]
-    EnumerationFailed(String),
-}
-
-/// Platform abstraction for HID interface enumeration, grouping key resolution, and transport opening.
-pub trait HidBackend {
-    fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError>;
-    fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String>;
-    fn open(&self, path: &str) -> Result<Box<dyn HidppTransport>, TransportError>;
-}
-
-/// Default [`HidBackend`] implementation backed by `hidapi`.
-pub struct HidapiBackend {
-    api: hidapi::HidApi,
-}
-
-impl HidapiBackend {
-    /// Initializes a `hidapi` context and enumerates currently attached HID interfaces.
-    pub fn new() -> Result<Self, DiscoveryError> {
-        let api = hidapi::HidApi::new()
-            .map_err(|err| DiscoveryError::EnumerationFailed(err.to_string()))?;
-        Ok(Self { api })
-    }
-}
-
-impl HidBackend for HidapiBackend {
-    fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
-        Ok(self
-            .api
-            .device_list()
-            .map(|info| HidInterfaceInfo {
-                path: info.path().to_string_lossy().into_owned(),
-                vendor_id: info.vendor_id(),
-                product_id: info.product_id(),
-                serial_number: info.serial_number().map(str::to_string),
-                manufacturer: info.manufacturer_string().map(str::to_string),
-                product: info.product_string().map(str::to_string),
-                usage_page: info.usage_page(),
-                usage: info.usage(),
-                interface_number: info.interface_number(),
-            })
-            .collect())
-    }
-
-    fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String> {
-        resolve_linux_usb_parent_path(&iface.path)
-    }
-
-    fn open(&self, path: &str) -> Result<Box<dyn HidppTransport>, TransportError> {
-        let c_path = CString::new(path)
-            .map_err(|err| TransportError::Io(format!("invalid device path: {err}")))?;
-        let device = self.api.open_path(&c_path).map_err(TransportError::from)?;
-        Ok(Box::new(HidapiTransport::new(device)))
-    }
-}
-
-fn fallback_device(
-    group: &PhysicalDeviceGroup,
-    manufacturer: String,
-    model: String,
-    path: String,
-    warning: Option<HidppWarning>,
-) -> HidDevice {
     HidDevice {
         manufacturer,
         model,
@@ -81,104 +26,40 @@ fn fallback_device(
         product_id: group.product_id,
         protocol: DeviceProtocol::UsbHid,
         device_type: None,
-        hidpp_slot: None,
+        slot: None,
         path,
-        warning,
+        warning: None,
     }
 }
 
-fn warning_from_transport_error(err: TransportError) -> HidppWarning {
-    match err {
-        TransportError::PermissionDenied => HidppWarning::PermissionDenied,
-        TransportError::Timeout => HidppWarning::ProbeTimeout,
-        TransportError::Io(msg) => HidppWarning::ProtocolError(msg),
-    }
-}
-
-/// Discovers physical HID devices using `backend` and enriches Logitech HID++ 2.0 endpoints.
-pub fn discover_devices_with_backend(
+/// Discovers physical HID devices using `backend` and enriches them via `registry`.
+pub fn discover_devices_with(
     backend: &dyn HidBackend,
+    registry: &VendorRegistry,
 ) -> Result<Vec<HidDevice>, DiscoveryError> {
     let interfaces = backend.enumerate()?;
     let groups = group_interfaces(interfaces, |iface| backend.physical_key(iface));
     let mut devices = Vec::with_capacity(groups.len());
 
     for group in groups {
-        let manufacturer = group
-            .manufacturer
-            .clone()
-            .or_else(|| known_vendor_name(group.vendor_id).map(str::to_string))
-            .unwrap_or_else(|| "Unknown".to_string());
-        let model = group
-            .product
-            .clone()
-            .unwrap_or_else(|| "Unknown Device".to_string());
-
-        let Some(hidpp_iface) = select_hidpp_interface(group.vendor_id, &group.interfaces) else {
-            let path = group
-                .interfaces
-                .first()
-                .map(|iface| iface.path.clone())
-                .unwrap_or_default();
-            devices.push(fallback_device(&group, manufacturer, model, path, None));
-            continue;
-        };
-
-        let hidpp_path = hidpp_iface.path.clone();
-        let is_receiver = is_known_receiver_pid(group.product_id);
-        let probe_result = backend
-            .open(&hidpp_path)
-            .and_then(|mut transport| probe_hidpp_devices(transport.as_mut(), is_receiver));
-
-        match probe_result {
-            Ok(hidpp_devices) if !hidpp_devices.is_empty() => {
-                for info in hidpp_devices {
-                    let resolved_model = if info.name.trim().is_empty() {
-                        model.clone()
-                    } else {
-                        info.name
-                    };
-                    devices.push(HidDevice {
-                        manufacturer: manufacturer.clone(),
-                        model: resolved_model,
-                        vendor_id: group.vendor_id,
-                        product_id: group.product_id,
-                        protocol: DeviceProtocol::Hidpp20 {
-                            major: info.protocol_major,
-                            minor: info.protocol_minor,
-                        },
-                        device_type: info.device_type,
-                        hidpp_slot: Some(info.slot),
-                        path: hidpp_path.clone(),
-                        warning: None,
-                    });
-                }
-            }
-            Ok(_) => {
-                devices.push(fallback_device(
-                    &group,
-                    manufacturer,
-                    model,
-                    hidpp_path,
-                    Some(HidppWarning::NoRespondingDevices),
-                ));
-            }
-            Err(err) => {
-                devices.push(fallback_device(
-                    &group,
-                    manufacturer,
-                    model,
-                    hidpp_path,
-                    Some(warning_from_transport_error(err)),
-                ));
-            }
+        if let Some(resolved) = registry.probe(&group, backend) {
+            devices.extend(resolved);
+        } else {
+            devices.push(fallback_device(&group, registry));
         }
     }
 
     Ok(devices)
 }
 
-/// Discovers connected HID devices via `hidapi` and enriches Logitech HID++ 2.0 endpoints.
+/// Discovers physical HID devices using `backend` and the default vendor driver registry.
+pub fn discover_devices_with_backend(
+    backend: &dyn HidBackend,
+) -> Result<Vec<HidDevice>, DiscoveryError> {
+    discover_devices_with(backend, &VendorRegistry::default())
+}
+
+/// Discovers connected HID devices via `hidapi` and the default vendor driver registry.
 pub fn discover_devices() -> Result<Vec<HidDevice>, DiscoveryError> {
     let backend = HidapiBackend::new()?;
     discover_devices_with_backend(&backend)
@@ -187,13 +68,14 @@ pub fn discover_devices() -> Result<Vec<HidDevice>, DiscoveryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DeviceProtocol, HidInterfaceInfo, HidppDeviceType, HidppWarning};
-    use crate::transport::{HidppTransport, TransportError};
+    use crate::backend::{DiscoveryError, HidBackend, HidTransport, TransportError};
+    use crate::model::{DeviceProtocol, DeviceType, HidInterfaceInfo, ProbeWarning};
+    use crate::vendor::VendorDriver;
     use std::collections::{HashMap, VecDeque};
 
     struct StubTransport(VecDeque<Result<Vec<u8>, TransportError>>);
 
-    impl HidppTransport for StubTransport {
+    impl HidTransport for StubTransport {
         fn write(&mut self, data: &[u8]) -> Result<usize, TransportError> {
             Ok(data.len())
         }
@@ -229,7 +111,7 @@ mod tests {
         fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String> {
             self.keys.get(&iface.path).cloned()
         }
-        fn open(&self, path: &str) -> Result<Box<dyn HidppTransport>, TransportError> {
+        fn open(&self, path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
             match self.opens.get(path) {
                 Some(Ok(pkts)) => Ok(Box::new(StubTransport(pkts.clone().into()))),
                 Some(Err(TransportError::PermissionDenied)) => {
@@ -295,7 +177,7 @@ mod tests {
         assert_eq!(devices[0].manufacturer, "Logitech");
         assert_eq!(devices[0].model, "USB Receiver");
         assert_eq!(devices[0].protocol, DeviceProtocol::UsbHid);
-        assert_eq!(devices[0].warning, Some(HidppWarning::PermissionDenied));
+        assert_eq!(devices[0].warning, Some(ProbeWarning::PermissionDenied));
     }
 
     #[test]
@@ -320,7 +202,7 @@ mod tests {
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].model, "USB Receiver");
         assert_eq!(devices[0].protocol, DeviceProtocol::UsbHid);
-        assert_eq!(devices[0].warning, Some(HidppWarning::NoRespondingDevices));
+        assert_eq!(devices[0].warning, Some(ProbeWarning::NoRespondingDevices));
     }
 
     #[test]
@@ -384,20 +266,23 @@ mod tests {
         assert_eq!(devices[0].model, "PRO X SUPERLIGHT 2");
         assert_eq!(
             devices[0].protocol,
-            DeviceProtocol::Hidpp20 { major: 4, minor: 5 }
+            DeviceProtocol::Vendor {
+                name: "HID++ 2.0".into(),
+                version: Some("HID++ 4.5".into()),
+            }
         );
-        assert_eq!(devices[0].device_type, Some(HidppDeviceType::Mouse));
-        assert_eq!(devices[0].hidpp_slot, Some(1));
+        assert_eq!(devices[0].device_type, Some(DeviceType::Mouse));
+        assert_eq!(devices[0].slot, Some(1));
         assert_eq!(devices[0].path, "/dev/hidraw2");
         assert_eq!(devices[0].warning, None);
 
         assert_eq!(devices[1].model, "G915");
-        assert_eq!(devices[1].device_type, Some(HidppDeviceType::Keyboard));
-        assert_eq!(devices[1].hidpp_slot, Some(2));
+        assert_eq!(devices[1].device_type, Some(DeviceType::Keyboard));
+        assert_eq!(devices[1].slot, Some(2));
         assert_eq!(devices[1].path, "/dev/hidraw2");
 
         assert_eq!(devices[2].model, "G502 HERO");
-        assert_eq!(devices[2].hidpp_slot, Some(0xff));
+        assert_eq!(devices[2].slot, Some(0xff));
         assert_eq!(devices[2].path, "/dev/hidraw3");
     }
 
@@ -410,7 +295,7 @@ mod tests {
                     vendor_id: 0x9886,
                     product_id: 0x004f,
                     serial_number: None,
-                    manufacturer: None,
+                    manufacturer: Some("ASTRO Gaming".into()),
                     product: Some("ASTRO A30".into()),
                     usage_page: 0xff00,
                     usage: 0x0002,
@@ -439,7 +324,7 @@ mod tests {
         assert_eq!(devices[0].model, "ASTRO A30");
         assert_eq!(devices[0].protocol, DeviceProtocol::UsbHid);
         assert_eq!(devices[0].device_type, None);
-        assert_eq!(devices[0].hidpp_slot, None);
+        assert_eq!(devices[0].slot, None);
         assert_eq!(devices[0].path, "/dev/hidraw0");
         assert_eq!(devices[0].warning, None);
 
@@ -488,10 +373,10 @@ mod tests {
 
         let devices = discover_devices_with_backend(&backend).unwrap();
         assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0].warning, Some(HidppWarning::ProbeTimeout));
+        assert_eq!(devices[0].warning, Some(ProbeWarning::ProbeTimeout));
         assert_eq!(
             devices[1].warning,
-            Some(HidppWarning::ProtocolError("device vanished".into()))
+            Some(ProbeWarning::ProtocolError("device vanished".into()))
         );
 
         struct FailingBackend;
@@ -502,7 +387,7 @@ mod tests {
             fn physical_key(&self, _iface: &HidInterfaceInfo) -> Option<String> {
                 None
             }
-            fn open(&self, _path: &str) -> Result<Box<dyn HidppTransport>, TransportError> {
+            fn open(&self, _path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
                 unreachable!()
             }
         }
@@ -511,5 +396,149 @@ mod tests {
             discover_devices_with_backend(&FailingBackend),
             Err(DiscoveryError::EnumerationFailed("udev down".into()))
         );
+    }
+
+    #[test]
+    fn supports_custom_vendor_driver_and_falls_back_when_probe_returns_none() {
+        struct FakeVendorDriver;
+        impl VendorDriver for FakeVendorDriver {
+            fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                group.vendor_id == 0xfeed
+            }
+            fn vendor_name(&self, vendor_id: u16) -> Option<&'static str> {
+                if vendor_id == 0xfeed {
+                    Some("FeedCorp")
+                } else {
+                    None
+                }
+            }
+            fn probe(
+                &self,
+                group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<Vec<HidDevice>> {
+                Some(vec![HidDevice {
+                    manufacturer: "FeedCorp".into(),
+                    model: "FeedPad Pro".into(),
+                    vendor_id: group.vendor_id,
+                    product_id: group.product_id,
+                    protocol: DeviceProtocol::Vendor {
+                        name: "FeedProto".into(),
+                        version: Some("FeedProto 1.2".into()),
+                    },
+                    device_type: Some(DeviceType::Gamepad),
+                    slot: Some(1),
+                    path: group.interfaces[0].path.clone(),
+                    warning: None,
+                }])
+            }
+        }
+
+        struct DecliningDriver;
+        impl VendorDriver for DecliningDriver {
+            fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                group.vendor_id == 0xbeef
+            }
+            fn vendor_name(&self, vendor_id: u16) -> Option<&'static str> {
+                if vendor_id == 0xbeef {
+                    Some("BeefWorks")
+                } else {
+                    None
+                }
+            }
+            fn probe(
+                &self,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<Vec<HidDevice>> {
+                None
+            }
+        }
+
+        let mut registry = VendorRegistry::new(vec![Box::new(FakeVendorDriver)]);
+        registry.register(Box::new(DecliningDriver));
+
+        let backend = StubBackend {
+            interfaces: vec![
+                HidInterfaceInfo {
+                    path: "/dev/hidraw10".into(),
+                    vendor_id: 0xfeed,
+                    product_id: 0x0001,
+                    serial_number: None,
+                    manufacturer: None,
+                    product: Some("Raw FeedPad".into()),
+                    usage_page: 0xff00,
+                    usage: 0x0001,
+                    interface_number: 0,
+                },
+                HidInterfaceInfo {
+                    path: "/dev/hidraw11".into(),
+                    vendor_id: 0xbeef,
+                    product_id: 0x0002,
+                    serial_number: None,
+                    manufacturer: None,
+                    product: Some("Beef Mouse".into()),
+                    usage_page: 0x0001,
+                    usage: 0x0002,
+                    interface_number: 0,
+                },
+            ],
+            keys: HashMap::new(),
+            opens: HashMap::new(),
+        };
+
+        let devices = discover_devices_with(&backend, &registry).unwrap();
+        assert_eq!(devices.len(), 2);
+
+        assert_eq!(devices[0].manufacturer, "FeedCorp");
+        assert_eq!(devices[0].model, "FeedPad Pro");
+        assert_eq!(
+            devices[0].protocol,
+            DeviceProtocol::Vendor {
+                name: "FeedProto".into(),
+                version: Some("FeedProto 1.2".into()),
+            }
+        );
+        assert_eq!(devices[0].device_type, Some(DeviceType::Gamepad));
+        assert_eq!(devices[0].slot, Some(1));
+        assert_eq!(devices[0].path, "/dev/hidraw10");
+        assert_eq!(devices[0].warning, None);
+
+        assert_eq!(devices[1].manufacturer, "BeefWorks");
+        assert_eq!(devices[1].model, "Beef Mouse");
+        assert_eq!(devices[1].protocol, DeviceProtocol::UsbHid);
+        assert_eq!(devices[1].device_type, None);
+        assert_eq!(devices[1].slot, None);
+        assert_eq!(devices[1].path, "/dev/hidraw11");
+        assert_eq!(devices[1].warning, None);
+    }
+
+    #[test]
+    fn preserves_usb_manufacturer_for_logitech_vid_without_hidpp_interface() {
+        let backend = StubBackend {
+            interfaces: vec![HidInterfaceInfo {
+                path: "/dev/hidraw10".into(),
+                vendor_id: 0x046d,
+                product_id: 0x0ab1,
+                serial_number: None,
+                manufacturer: Some("Blue Microphones".into()),
+                product: Some("Yeti Nano".into()),
+                usage_page: 0x0001,
+                usage: 0x0000,
+                interface_number: 0,
+            }],
+            keys: HashMap::new(),
+            opens: HashMap::new(),
+        };
+
+        let devices = discover_devices_with_backend(&backend).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].manufacturer, "Blue Microphones");
+        assert_eq!(devices[0].model, "Yeti Nano");
+        assert_eq!(devices[0].protocol, DeviceProtocol::UsbHid);
+        assert_eq!(devices[0].device_type, None);
+        assert_eq!(devices[0].slot, None);
+        assert_eq!(devices[0].path, "/dev/hidraw10");
+        assert_eq!(devices[0].warning, None);
     }
 }

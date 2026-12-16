@@ -1,7 +1,7 @@
+pub mod backend;
 pub mod discovery;
 pub mod grouping;
-pub mod hidpp;
 pub mod model;
-pub mod transport;
+pub mod vendor;
 
 pub use discovery::discover_devices;

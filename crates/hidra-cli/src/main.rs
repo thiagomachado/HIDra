@@ -23,7 +23,7 @@ enum Commands {
         #[arg(
             short,
             long,
-            help = "Show HID++ version, receiver slot, device path, and diagnostic notes"
+            help = "Show protocol version, slot, device path, and diagnostic notes"
         )]
         verbose: bool,
     },

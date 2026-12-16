@@ -1,11 +1,5 @@
 use serde::Serialize;
 
-/// USB Vendor ID for Logitech devices.
-pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
-
-/// USB Vendor ID for ASTRO Gaming devices.
-pub const ASTRO_VENDOR_ID: u16 = 0x9886;
-
 /// Raw HID interface metadata discovered from OS enumeration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HidInterfaceInfo {
@@ -23,13 +17,16 @@ pub struct HidInterfaceInfo {
 /// Communication protocol supported by a discovered physical device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DeviceProtocol {
-    Hidpp20 { major: u8, minor: u8 },
     UsbHid,
+    Vendor {
+        name: String,
+        version: Option<String>,
+    },
 }
 
-/// HID++ 2.0 device type reported by feature `0x0005` (`DeviceTypeAndName`).
+/// Logical device type reported by a vendor protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum HidppDeviceType {
+pub enum DeviceType {
     Keyboard,
     RemoteControl,
     Numpad,
@@ -53,9 +50,9 @@ pub enum HidppDeviceType {
     Unknown(u8),
 }
 
-/// Non-fatal warning encountered while probing a device for HID++ 2.0 details.
+/// Non-fatal warning encountered while probing a device via a vendor protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub enum HidppWarning {
+pub enum ProbeWarning {
     PermissionDenied,
     NoRespondingDevices,
     ProbeTimeout,
@@ -70,10 +67,10 @@ pub struct HidDevice {
     pub vendor_id: u16,
     pub product_id: u16,
     pub protocol: DeviceProtocol,
-    pub device_type: Option<HidppDeviceType>,
-    pub hidpp_slot: Option<u8>,
+    pub device_type: Option<DeviceType>,
+    pub slot: Option<u8>,
     pub path: String,
-    pub warning: Option<HidppWarning>,
+    pub warning: Option<ProbeWarning>,
 }
 
 /// Multiple OS HID interfaces belonging to the same physical hardware device.
@@ -85,13 +82,4 @@ pub struct PhysicalDeviceGroup {
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub interfaces: Vec<HidInterfaceInfo>,
-}
-
-/// Returns a canonical human-readable vendor name for known USB Vendor IDs.
-pub fn known_vendor_name(vid: u16) -> Option<&'static str> {
-    match vid {
-        LOGITECH_VENDOR_ID => Some("Logitech"),
-        ASTRO_VENDOR_ID => Some("ASTRO Gaming"),
-        _ => None,
-    }
 }
