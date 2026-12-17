@@ -28,6 +28,13 @@ enum Commands {
         )]
         verbose: bool,
     },
+    #[command(about = "Inspect capabilities and read-only telemetry for a device")]
+    Inspect {
+        #[arg(help = "Device ID, device path, or path:slot")]
+        target: String,
+        #[arg(long, help = "Output device inspection as JSON")]
+        json: bool,
+    },
 }
 
 fn run_with_backends(
@@ -45,6 +52,17 @@ fn run_with_backends(
                     .map_err(|err| format!("Failed to serialize device list as JSON: {err}"))
             } else {
                 Ok(format::format_table(&result, verbose))
+            }
+        }
+        Commands::Inspect { target, json } => {
+            let inspection =
+                hidra_core::inspect_device_with_backends(&target, hid_backend, non_hid_backend)
+                    .map_err(|err| err.to_string())?;
+            if json {
+                format::format_inspection_json(&inspection)
+                    .map_err(|err| format!("Failed to serialize device inspection as JSON: {err}"))
+            } else {
+                Ok(format::format_inspection(&inspection))
             }
         }
     }
@@ -154,6 +172,7 @@ mod tests {
                 assert!(json);
                 assert!(verbose);
             }
+            _ => panic!("expected list command"),
         }
     }
 
@@ -165,6 +184,7 @@ mod tests {
                 assert!(!json);
                 assert!(verbose);
             }
+            _ => panic!("expected list command"),
         }
     }
 
@@ -174,6 +194,9 @@ mod tests {
         let out = run_with_backends(cli, &sample_hid_backend(), &sample_non_hid_backend()).unwrap();
         assert!(out.contains("HID Devices:"));
         assert!(out.contains("Non-HID Devices (Read-Only):"));
+        assert!(out.contains("ID"));
+        assert!(out.contains("9886:004f@hidraw0"));
+        assert!(out.contains("2dc8:3106@3-2.1"));
         assert!(out.contains("MANUFACTURER"));
         assert!(out.contains("ASTRO Gaming"));
         assert!(out.contains("ASTRO A30"));
@@ -209,10 +232,12 @@ mod tests {
         let hid_items = parsed["hid"].as_array().unwrap();
         let non_hid_items = parsed["non_hid"].as_array().unwrap();
         assert_eq!(hid_items.len(), 1);
+        assert_eq!(hid_items[0]["id"], "9886:004f@hidraw0");
         assert_eq!(hid_items[0]["manufacturer"], "ASTRO Gaming");
         assert_eq!(hid_items[0]["model"], "ASTRO A30");
         assert_eq!(hid_items[0]["path"], "/dev/hidraw0");
         assert_eq!(non_hid_items.len(), 1);
+        assert_eq!(non_hid_items[0]["id"], "2dc8:3106@3-2.1");
         assert_eq!(non_hid_items[0]["manufacturer"], "8BitDo");
         assert_eq!(non_hid_items[0]["model"], "Ultimate 2.4G");
         assert_eq!(non_hid_items[0]["protocol"], "XInput");
@@ -248,5 +273,63 @@ mod tests {
         };
         let err = run_with_backends(cli, &sample_hid_backend(), &non_hid_backend).unwrap_err();
         assert!(err.contains("sysfs scan failed"));
+    }
+
+    #[test]
+    fn parses_inspect_command_with_and_without_json() {
+        let cli = Cli::try_parse_from(["hidra", "inspect", "046d:c547@3-2.3:1"]).unwrap();
+        match cli.command {
+            Commands::Inspect { target, json } => {
+                assert_eq!(target, "046d:c547@3-2.3:1");
+                assert!(!json);
+            }
+            _ => panic!("expected inspect command"),
+        }
+
+        let cli_json = Cli::try_parse_from(["hidra", "inspect", "/dev/hidraw2", "--json"]).unwrap();
+        match cli_json.command {
+            Commands::Inspect { target, json } => {
+                assert_eq!(target, "/dev/hidraw2");
+                assert!(json);
+            }
+            _ => panic!("expected inspect command"),
+        }
+    }
+
+    #[test]
+    fn run_with_backends_executes_inspect_text_json_and_errors() {
+        let cli_text = Cli::try_parse_from(["hidra", "inspect", "9886:004f@hidraw0"]).unwrap();
+        let text_out =
+            run_with_backends(cli_text, &sample_hid_backend(), &sample_non_hid_backend()).unwrap();
+        assert!(text_out.contains("Device:       ASTRO A30 (ASTRO Gaming)"));
+        assert!(text_out.contains("ID:           9886:004f@hidraw0"));
+        assert!(text_out.contains("Path:         /dev/hidraw0"));
+
+        let cli_json = Cli::try_parse_from(["hidra", "inspect", "/dev/hidraw0", "--json"]).unwrap();
+        let json_out =
+            run_with_backends(cli_json, &sample_hid_backend(), &sample_non_hid_backend()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["device"]["Hid"]["id"], "9886:004f@hidraw0");
+        assert_eq!(parsed["device"]["Hid"]["model"], "ASTRO A30");
+
+        let cli_non_hid = Cli::try_parse_from(["hidra", "inspect", "2dc8:3106@3-2.1"]).unwrap();
+        let non_hid_out = run_with_backends(
+            cli_non_hid,
+            &sample_hid_backend(),
+            &sample_non_hid_backend(),
+        )
+        .unwrap();
+        assert!(non_hid_out.contains("Device:       Ultimate 2.4G (8BitDo)"));
+        assert!(non_hid_out.contains("Status:       Not configurable via HID"));
+        assert!(non_hid_out.contains("USB 02.00"));
+
+        let cli_missing = Cli::try_parse_from(["hidra", "inspect", "missing-id"]).unwrap();
+        let err = run_with_backends(
+            cli_missing,
+            &sample_hid_backend(),
+            &sample_non_hid_backend(),
+        )
+        .unwrap_err();
+        assert!(err.contains("device not found"));
     }
 }
