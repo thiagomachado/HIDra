@@ -2,13 +2,14 @@ pub mod pids;
 pub mod protocol;
 
 use crate::backend::{HidBackend, TransportError};
+use crate::capabilities::InspectionDetails;
 use crate::model::{
     DeviceProtocol, DeviceType, GENERIC_NON_HID_STATUS, HidDevice, HidInterfaceInfo, NonHidDevice,
     PhysicalDeviceGroup, ProbeWarning, UsbNonHidInfo,
 };
 use crate::vendor::VendorDriver;
 use pids::{PID_IDLE, lookup_pid, lookup_xinput_pid};
-use protocol::probe_eightbitdo_device;
+use protocol::{inspect_eightbitdo_device, probe_eightbitdo_device, seed_inspection_details};
 
 /// USB Vendor ID for 8BitDo devices.
 pub const EIGHTBITDO_VENDOR_ID: u16 = 0x2dc8;
@@ -44,7 +45,7 @@ pub fn select_eightbitdo_interface(
     best.map(|(iface, _)| iface)
 }
 
-fn warning_from_transport_error(err: TransportError) -> ProbeWarning {
+pub(crate) fn warning_from_transport_error(err: TransportError) -> ProbeWarning {
     match err {
         TransportError::PermissionDenied => ProbeWarning::PermissionDenied,
         TransportError::Timeout => ProbeWarning::ProbeTimeout,
@@ -165,6 +166,30 @@ impl VendorDriver for EightBitDoDriver {
                 path,
                 warning_from_transport_error(err),
             )]),
+        }
+    }
+
+    fn inspect(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Option<InspectionDetails> {
+        let seed_firmware = match &device.protocol {
+            DeviceProtocol::Vendor { version, .. } => version.as_deref(),
+            _ => None,
+        };
+        match backend.open(&device.path) {
+            Ok(mut transport) => Some(inspect_eightbitdo_device(
+                transport.as_mut(),
+                device.product_id,
+                seed_firmware,
+            )),
+            Err(err) => {
+                let mut details = seed_inspection_details(seed_firmware);
+                details.warnings.push(warning_from_transport_error(err));
+                Some(details)
+            }
         }
     }
 
@@ -660,5 +685,97 @@ mod tests {
             make_non_hid_info(EIGHTBITDO_VENDOR_ID, 0x3106, Some("8BitDo"), Some("Webcam"));
         uvc_same_vid.protocol = DeviceProtocol::UsbVideo;
         assert!(driver.resolve_non_hid(&uvc_same_vid).is_none());
+    }
+
+    #[test]
+    fn inspect_seeds_firmware_from_protocol_and_reports_open_permission_denied() {
+        use crate::capabilities::{
+            DeviceCapability, FirmwareComponent, FirmwareEntityType, FirmwareInfo,
+        };
+
+        let driver = EightBitDoDriver;
+        let group = PhysicalDeviceGroup {
+            physical_key: "usb-1".into(),
+            vendor_id: EIGHTBITDO_VENDOR_ID,
+            product_id: 0x3012,
+            manufacturer: Some("8BitDo".into()),
+            product: Some("Ultimate 2.4G".into()),
+            interfaces: vec![make_iface(
+                "/dev/hidraw1",
+                EIGHTBITDO_VENDOR_ID,
+                0x3012,
+                0xffa0,
+                0x0001,
+            )],
+        };
+        let device = HidDevice {
+            id: "2dc8:3012@usb-1".into(),
+            manufacturer: "8BitDo".into(),
+            model: "Ultimate 2.4G".into(),
+            vendor_id: EIGHTBITDO_VENDOR_ID,
+            product_id: 0x3012,
+            protocol: DeviceProtocol::Vendor {
+                name: "8BitDo".into(),
+                version: Some("8BitDo FW 1.05".into()),
+            },
+            device_type: Some(DeviceType::Gamepad),
+            slot: None,
+            path: "/dev/hidraw1".into(),
+            warning: None,
+        };
+
+        let details = driver
+            .inspect(
+                &device,
+                &group,
+                &StubSingleBackend(Err(TransportError::PermissionDenied)),
+            )
+            .expect("expected EightBitDoDriver::inspect to return Some");
+
+        assert_eq!(details.capabilities, vec![DeviceCapability::Firmware]);
+        assert_eq!(
+            details.telemetry.firmware,
+            Some(FirmwareInfo {
+                components: vec![FirmwareComponent {
+                    entity_type: FirmwareEntityType::Main,
+                    prefix: None,
+                    version: "8BitDo FW 1.05".into(),
+                }],
+            })
+        );
+        assert_eq!(details.warnings, vec![ProbeWarning::PermissionDenied]);
+
+        // When open succeeds, seeded firmware is preserved and channel 0x04 slot is queried
+        let mut start_cfg_ack = vec![0u8; 64];
+        start_cfg_ack[0..6].copy_from_slice(&[0x02, 0x04, 0x04, 0x00, 0x13, 0x00]);
+        let mut slot_rx = vec![0u8; 64];
+        slot_rx[0..8].copy_from_slice(&[0x02, 0x04, 0x04, 0x00, 0x02, 0x00, 0x14, 0x00]);
+        slot_rx[18..20].copy_from_slice(&3u16.to_le_bytes());
+
+        let live_details = driver
+            .inspect(
+                &device,
+                &group,
+                &StubSingleBackend(Ok(vec![Ok(start_cfg_ack), Ok(slot_rx)])),
+            )
+            .expect("expected EightBitDoDriver::inspect to return Some");
+        assert_eq!(
+            live_details.capabilities,
+            vec![
+                DeviceCapability::Firmware,
+                DeviceCapability::OnboardProfiles {
+                    slot_count: Some(3)
+                },
+            ]
+        );
+        assert_eq!(
+            live_details
+                .telemetry
+                .profile
+                .as_ref()
+                .and_then(|p| p.active_slot),
+            Some(3)
+        );
+        assert!(live_details.warnings.is_empty());
     }
 }

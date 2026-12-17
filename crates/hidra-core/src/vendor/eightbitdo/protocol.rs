@@ -1,5 +1,10 @@
 use crate::backend::{HidTransport, TransportError};
-use crate::vendor::eightbitdo::pids::{omits_tx_length_byte, uses_payload_crc};
+use crate::capabilities::{
+    BatteryChargeState, BatteryStatus, DeviceCapability, FirmwareComponent, FirmwareEntityType,
+    FirmwareInfo, InspectionDetails, ProfileMode, ProfileSummary,
+};
+use crate::vendor::eightbitdo::pids::{PID_IDLE, omits_tx_length_byte, uses_payload_crc};
+use crate::vendor::eightbitdo::warning_from_transport_error;
 
 /// Fixed HID report length used by 8BitDo's vendor protocol.
 pub const REPORT_LEN: usize = 64;
@@ -23,11 +28,22 @@ pub const CMD_START_CONFIG: u16 = 0x0013;
 pub const SUBCMD_START_CONFIG: u16 = 0x0001;
 /// Channel `0x04` command to read the device boot/firmware version.
 pub const CMD_GET_BOOT_VERSION: u16 = 0x0014;
+/// Channel `0x04` command to read the currently active onboard profile slot.
+pub const CMD_GET_CURRENT_SLOT: u16 = 0x0002;
+/// HID report ID used by 8BitDo's legacy 34-byte telemetry protocol.
+pub const LEGACY_REPORT_ID: u8 = 0x52;
+/// Fixed frame length for legacy `0x52` commands (`1` report ID byte + `33` payload bytes).
+pub const LEGACY_FRAME_LEN: usize = 34;
+/// Legacy `0x52` opcode to query battery percentage and charging state.
+pub const CMD_LEGACY_GET_BATTERY: u8 = 0x06;
+/// Legacy `0x52` opcode to query the active onboard profile name across up to 3 chunks.
+pub const CMD_LEGACY_GET_PROFILE_NAME: u8 = 0x80;
 
 const MAX_SKIPPED_PACKETS: usize = 32;
 const TIMEOUT_INFO_MS: i32 = 200;
 const TIMEOUT_CONFIG_MS: i32 = 150;
 const MODBUS_POLY_REFLECTED: u16 = 0xA001;
+const LEGACY_PROFILE_CHUNK_ENDS: [usize; 3] = [32, 32, 6];
 
 /// Errors returned when constructing an 8BitDo vendor HID frame.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -164,14 +180,11 @@ enum PacketMatch<T> {
     Skip,
 }
 
-fn send_and_receive<T>(
+fn read_matching_packet<T>(
     transport: &mut dyn HidTransport,
-    frame: &[u8; REPORT_LEN],
     timeout_ms: i32,
     mut match_packet: impl FnMut(&[u8]) -> PacketMatch<T>,
 ) -> Result<Option<T>, TransportError> {
-    transport.write(frame)?;
-
     for _ in 0..MAX_SKIPPED_PACKETS {
         let mut buf = [0u8; REPORT_LEN];
         let n = match transport.read_timeout(&mut buf, timeout_ms) {
@@ -181,7 +194,7 @@ fn send_and_receive<T>(
         };
 
         let pkt = &buf[..n.min(REPORT_LEN)];
-        if pkt.is_empty() || pkt[0] != REPORT_ID_IN {
+        if pkt.is_empty() {
             continue;
         }
 
@@ -193,6 +206,22 @@ fn send_and_receive<T>(
     }
 
     Ok(None)
+}
+
+fn send_and_receive<T>(
+    transport: &mut dyn HidTransport,
+    frame: &[u8; REPORT_LEN],
+    timeout_ms: i32,
+    mut match_packet: impl FnMut(&[u8]) -> PacketMatch<T>,
+) -> Result<Option<T>, TransportError> {
+    transport.write(frame)?;
+    read_matching_packet(transport, timeout_ms, |pkt| {
+        if pkt[0] != REPORT_ID_IN {
+            PacketMatch::Skip
+        } else {
+            match_packet(pkt)
+        }
+    })
 }
 
 fn parse_pid_response(pkt: &[u8]) -> PacketMatch<Option<u16>> {
@@ -221,18 +250,23 @@ fn parse_start_config_response(pkt: &[u8]) -> PacketMatch<()> {
     }
 }
 
-fn parse_boot_version_response(pkt: &[u8], usb_pid: u16) -> PacketMatch<String> {
+fn parse_config_payload(
+    pkt: &[u8],
+    expected_cmd: u16,
+    min_payload_len: usize,
+    usb_pid: u16,
+) -> PacketMatch<&[u8]> {
     if pkt.len() < 18
         || pkt[1] != CHANNEL_CONFIG
         || u16_le(&pkt[2..4]) != 0x0004
-        || u16_le(&pkt[4..6]) != CMD_GET_BOOT_VERSION
+        || u16_le(&pkt[4..6]) != expected_cmd
     {
         return PacketMatch::Skip;
     }
 
     let data_len = usize::from(u16_le(&pkt[6..8]));
     let resp_crc = u16_le(&pkt[8..10]);
-    if !(2..=MAX_PAYLOAD_LEN).contains(&data_len) || 18 + data_len > pkt.len() {
+    if data_len < min_payload_len || data_len > MAX_PAYLOAD_LEN || 18 + data_len > pkt.len() {
         return PacketMatch::Reject;
     }
 
@@ -243,12 +277,145 @@ fn parse_boot_version_response(pkt: &[u8], usb_pid: u16) -> PacketMatch<String> 
         return PacketMatch::Reject;
     }
 
-    let raw_ver = u16_le(&pkt[18..20]);
+    PacketMatch::Matched(&pkt[18..18 + data_len])
+}
+
+fn parse_boot_version_response(pkt: &[u8], usb_pid: u16) -> PacketMatch<String> {
+    let payload = match parse_config_payload(pkt, CMD_GET_BOOT_VERSION, 2, usb_pid) {
+        PacketMatch::Matched(payload) => payload,
+        PacketMatch::Reject => return PacketMatch::Reject,
+        PacketMatch::Skip => return PacketMatch::Skip,
+    };
+
+    let raw_ver = u16_le(&payload[0..2]);
     if raw_ver == 0x0000 || raw_ver == 0xFFFF {
         return PacketMatch::Reject;
     }
 
     PacketMatch::Matched(format!("8BitDo FW {}.{:02}", raw_ver / 100, raw_ver % 100))
+}
+
+fn parse_current_slot_response(pkt: &[u8], usb_pid: u16) -> PacketMatch<u8> {
+    let payload = match parse_config_payload(pkt, CMD_GET_CURRENT_SLOT, 2, usb_pid) {
+        PacketMatch::Matched(payload) => payload,
+        PacketMatch::Reject => return PacketMatch::Reject,
+        PacketMatch::Skip => return PacketMatch::Skip,
+    };
+
+    let slot = u16_le(&payload[0..2]);
+    if slot == 0xFFFF || slot > u16::from(u8::MAX) {
+        return PacketMatch::Reject;
+    }
+
+    PacketMatch::Matched(slot as u8)
+}
+
+fn build_legacy_frame(opcode: u8) -> [u8; LEGACY_FRAME_LEN] {
+    let mut frame = [0u8; LEGACY_FRAME_LEN];
+    frame[0] = LEGACY_REPORT_ID;
+    frame[1] = opcode;
+    frame
+}
+
+fn legacy_payload(pkt: &[u8], opcode: u8, min_payload_len: usize) -> Option<&[u8]> {
+    if pkt.len() > min_payload_len && pkt[0] == LEGACY_REPORT_ID && pkt[1] == opcode {
+        Some(&pkt[1..])
+    } else if pkt.len() >= min_payload_len && pkt[0] == opcode {
+        Some(pkt)
+    } else {
+        None
+    }
+}
+
+fn parse_legacy_battery_response(pkt: &[u8]) -> PacketMatch<BatteryStatus> {
+    let Some(payload) = legacy_payload(pkt, CMD_LEGACY_GET_BATTERY, 16) else {
+        return PacketMatch::Skip;
+    };
+
+    let raw_pct = payload[1];
+    if raw_pct > 100 {
+        return PacketMatch::Reject;
+    }
+
+    let charging_state = match payload[2] {
+        0 => BatteryChargeState::Discharging,
+        1 => BatteryChargeState::Charging,
+        2 => BatteryChargeState::Full,
+        other => BatteryChargeState::Unknown(other),
+    };
+
+    PacketMatch::Matched(BatteryStatus {
+        percentage: Some(raw_pct),
+        level: None,
+        charging_state,
+    })
+}
+
+fn query_legacy_profile_name(
+    transport: &mut dyn HidTransport,
+) -> Result<Option<String>, TransportError> {
+    let frame = build_legacy_frame(CMD_LEGACY_GET_PROFILE_NAME);
+    transport.write(&frame)?;
+
+    let mut raw_name = Vec::with_capacity(61);
+    for end in LEGACY_PROFILE_CHUNK_ENDS {
+        let chunk = read_matching_packet(transport, TIMEOUT_CONFIG_MS, |pkt| {
+            let Some(payload) = legacy_payload(pkt, CMD_LEGACY_GET_PROFILE_NAME, end) else {
+                return PacketMatch::Skip;
+            };
+            PacketMatch::Matched((payload[2], payload[3..end].to_vec()))
+        })?;
+
+        let Some((continuation, bytes)) = chunk else {
+            break;
+        };
+        raw_name.extend_from_slice(&bytes);
+        if continuation != 0x01 {
+            break;
+        }
+    }
+
+    let end = raw_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_name.len());
+    let trimmed = std::str::from_utf8(&raw_name[..end])
+        .ok()
+        .map(|s| s.trim_end().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(trimmed)
+}
+
+fn record_firmware(details: &mut InspectionDetails, version: String) {
+    if !details.capabilities.contains(&DeviceCapability::Firmware) {
+        details.capabilities.push(DeviceCapability::Firmware);
+    }
+    details.telemetry.firmware = Some(FirmwareInfo {
+        components: vec![FirmwareComponent {
+            entity_type: FirmwareEntityType::Main,
+            prefix: None,
+            version,
+        }],
+    });
+}
+
+pub(crate) fn seed_inspection_details(seed_firmware: Option<&str>) -> InspectionDetails {
+    let mut details = InspectionDetails::default();
+    if let Some(version) = seed_firmware.filter(|v| !v.is_empty()) {
+        record_firmware(&mut details, version.to_string());
+    }
+    details
+}
+
+fn record_transport_error(details: &mut InspectionDetails, err: TransportError) -> bool {
+    match err {
+        TransportError::Timeout => false,
+        other => {
+            details.warnings.push(warning_from_transport_error(other));
+            true
+        }
+    }
 }
 
 /// Probes an 8BitDo HID interface with read-only `getDevicePID1`, `StartConfig`, and `getBootVersion`.
@@ -289,6 +456,125 @@ pub fn probe_eightbitdo_device(
         resolved_pid,
         firmware_version,
     }))
+}
+
+/// Inspects read-only capabilities and telemetry for an 8BitDo HID device.
+pub fn inspect_eightbitdo_device(
+    transport: &mut dyn HidTransport,
+    usb_pid: u16,
+    seed_firmware: Option<&str>,
+) -> InspectionDetails {
+    let mut details = seed_inspection_details(seed_firmware);
+
+    let Ok(start_frame) =
+        build_config_frame(usb_pid, CMD_START_CONFIG, SUBCMD_START_CONFIG, 0, 0, &[])
+    else {
+        return details;
+    };
+
+    let start_acked = match send_and_receive(
+        transport,
+        &start_frame,
+        TIMEOUT_CONFIG_MS,
+        parse_start_config_response,
+    ) {
+        Ok(acked) => acked.is_some(),
+        Err(err) => {
+            if record_transport_error(&mut details, err) {
+                return details;
+            }
+            false
+        }
+    };
+
+    if start_acked {
+        if details.telemetry.firmware.is_none()
+            && let Ok(ver_frame) = build_config_frame(usb_pid, CMD_GET_BOOT_VERSION, 0, 0, 0, &[])
+        {
+            match send_and_receive(transport, &ver_frame, TIMEOUT_CONFIG_MS, |pkt| {
+                parse_boot_version_response(pkt, usb_pid)
+            }) {
+                Ok(Some(version)) => record_firmware(&mut details, version),
+                Ok(None) => {}
+                Err(err) => {
+                    if record_transport_error(&mut details, err) {
+                        return details;
+                    }
+                }
+            }
+        }
+
+        if let Ok(slot_frame) =
+            build_config_frame(usb_pid, CMD_GET_CURRENT_SLOT, 0, 0x14, 0, &[0u8; 0x14])
+        {
+            match send_and_receive(transport, &slot_frame, TIMEOUT_CONFIG_MS, |pkt| {
+                parse_current_slot_response(pkt, usb_pid)
+            }) {
+                Ok(Some(slot)) => {
+                    details
+                        .capabilities
+                        .push(DeviceCapability::OnboardProfiles {
+                            slot_count: Some(3),
+                        });
+                    details.telemetry.profile = Some(ProfileSummary {
+                        active_slot: Some(slot),
+                        name: None,
+                        mode: Some(ProfileMode::Onboard),
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if record_transport_error(&mut details, err) {
+                        return details;
+                    }
+                }
+            }
+        }
+    }
+
+    if usb_pid != PID_IDLE {
+        let bat_frame = build_legacy_frame(CMD_LEGACY_GET_BATTERY);
+        match transport.write(&bat_frame).and_then(|_| {
+            read_matching_packet(transport, TIMEOUT_CONFIG_MS, parse_legacy_battery_response)
+        }) {
+            Ok(Some(battery)) => {
+                details.capabilities.push(DeviceCapability::Battery);
+                details.telemetry.battery = Some(battery);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if record_transport_error(&mut details, err) {
+                    return details;
+                }
+            }
+        }
+
+        match query_legacy_profile_name(transport) {
+            Ok(Some(name)) => {
+                if !details
+                    .capabilities
+                    .iter()
+                    .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. }))
+                {
+                    details
+                        .capabilities
+                        .push(DeviceCapability::OnboardProfiles { slot_count: None });
+                }
+                let profile = details.telemetry.profile.get_or_insert(ProfileSummary {
+                    active_slot: None,
+                    name: None,
+                    mode: None,
+                });
+                profile.name = Some(name);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = record_transport_error(&mut details, err);
+            }
+        }
+    }
+
+    details
 }
 
 #[cfg(test)]
@@ -572,5 +858,301 @@ mod tests {
             probe_eightbitdo_device(&mut t_io, 0x3109),
             Err(TransportError::Io("disconnected".into()))
         );
+    }
+
+    #[test]
+    fn inspects_channel_04_boot_version_and_current_slot_with_crc_and_tx_length_byte() {
+        use crate::capabilities::{
+            DeviceCapability, FirmwareComponent, FirmwareEntityType, FirmwareInfo, ProfileMode,
+            ProfileSummary,
+        };
+
+        let mut start_cfg_ack = vec![0u8; 64];
+        start_cfg_ack[0..6].copy_from_slice(&[0x02, 0x04, 0x04, 0x00, 0x13, 0x00]);
+
+        let mut slot_payload = [0u8; 0x14];
+        slot_payload[0..2].copy_from_slice(&2u16.to_le_bytes());
+
+        let mut transport = MockTransport::new(vec![
+            Ok(start_cfg_ack),
+            Ok(config_rx(CMD_GET_BOOT_VERSION, &105u16.to_le_bytes(), true)),
+            Ok(config_rx(CMD_GET_CURRENT_SLOT, &slot_payload, true)),
+        ]);
+
+        let details = inspect_eightbitdo_device(&mut transport, 0x3109, None);
+        assert_eq!(transport.written.len(), 3);
+
+        let slot_tx = &transport.written[2];
+        assert_eq!(slot_tx[0], REPORT_ID_OUT);
+        assert_eq!(slot_tx[1], 0x25);
+        assert_eq!(slot_tx[2], CHANNEL_CONFIG);
+        assert_eq!(u16_le(&slot_tx[3..5]), CMD_GET_CURRENT_SLOT);
+        assert_eq!(u16_le(&slot_tx[7..9]), 0x14);
+        assert_eq!(u16_le(&slot_tx[9..11]), crc16_modbus(&[0u8; 0x14]));
+        assert_eq!(
+            u32::from_le_bytes([slot_tx[11], slot_tx[12], slot_tx[13], slot_tx[14]]),
+            0x14
+        );
+
+        assert_eq!(
+            details.capabilities,
+            vec![
+                DeviceCapability::Firmware,
+                DeviceCapability::OnboardProfiles {
+                    slot_count: Some(3)
+                },
+            ]
+        );
+        assert_eq!(
+            details.telemetry.firmware,
+            Some(FirmwareInfo {
+                components: vec![FirmwareComponent {
+                    entity_type: FirmwareEntityType::Main,
+                    prefix: None,
+                    version: "8BitDo FW 1.05".to_string(),
+                }],
+            })
+        );
+        assert_eq!(
+            details.telemetry.profile,
+            Some(ProfileSummary {
+                active_slot: Some(2),
+                name: None,
+                mode: Some(ProfileMode::Onboard),
+            })
+        );
+        assert!(details.warnings.is_empty());
+    }
+
+    #[test]
+    fn inspects_legacy_0x52_battery_and_multichunk_profile_name_and_skips_async_reports() {
+        use crate::capabilities::{BatteryChargeState, BatteryStatus, DeviceCapability};
+
+        fn legacy_pkt(opcode: u8, continuation: u8, text: &[u8], with_report_id: bool) -> Vec<u8> {
+            let mut pkt = if with_report_id {
+                let mut buf = vec![0u8; LEGACY_FRAME_LEN];
+                buf[0] = LEGACY_REPORT_ID;
+                buf[1] = opcode;
+                buf[3] = continuation;
+                let end = (4 + text.len()).min(buf.len());
+                buf[4..end].copy_from_slice(&text[..end - 4]);
+                buf
+            } else {
+                let mut buf = vec![0u8; LEGACY_FRAME_LEN - 1];
+                buf[0] = opcode;
+                buf[2] = continuation;
+                let end = (3 + text.len()).min(buf.len());
+                buf[3..end].copy_from_slice(&text[..end - 3]);
+                buf
+            };
+            let _ = &mut pkt;
+            pkt
+        }
+
+        let mut battery_prefixed = vec![0u8; LEGACY_FRAME_LEN];
+        battery_prefixed[0] = LEGACY_REPORT_ID;
+        battery_prefixed[1] = CMD_LEGACY_GET_BATTERY;
+        battery_prefixed[2] = 75;
+        battery_prefixed[3] = 1; // Charging
+
+        let full_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ123abcdefghijklmnopqrstuvwxyz456789";
+        assert_eq!(full_name.len(), 61);
+        let chunk1 = legacy_pkt(
+            CMD_LEGACY_GET_PROFILE_NAME,
+            0x01,
+            &full_name.as_bytes()[0..29],
+            true,
+        );
+        let chunk2 = legacy_pkt(
+            CMD_LEGACY_GET_PROFILE_NAME,
+            0x01,
+            &full_name.as_bytes()[29..58],
+            false,
+        );
+        let chunk3 = legacy_pkt(
+            CMD_LEGACY_GET_PROFILE_NAME,
+            0x00,
+            &full_name.as_bytes()[58..61],
+            true,
+        );
+
+        let async_gamepad = vec![0x03u8; 16];
+        let mut transport = MockTransport::new(vec![
+            Err(TransportError::Timeout), // StartConfig times out
+            Ok(async_gamepad.clone()),
+            Ok(battery_prefixed),
+            Ok(async_gamepad),
+            Ok(chunk1),
+            Ok(chunk2),
+            Ok(chunk3),
+        ]);
+
+        let details = inspect_eightbitdo_device(&mut transport, 0x3012, None);
+        assert_eq!(transport.written.len(), 3);
+        assert_eq!(transport.written[1].len(), LEGACY_FRAME_LEN);
+        assert_eq!(
+            &transport.written[1][..2],
+            &[LEGACY_REPORT_ID, CMD_LEGACY_GET_BATTERY]
+        );
+        assert_eq!(transport.written[2].len(), LEGACY_FRAME_LEN);
+        assert_eq!(
+            &transport.written[2][..2],
+            &[LEGACY_REPORT_ID, CMD_LEGACY_GET_PROFILE_NAME]
+        );
+
+        assert_eq!(
+            details.capabilities,
+            vec![
+                DeviceCapability::Battery,
+                DeviceCapability::OnboardProfiles { slot_count: None },
+            ]
+        );
+        assert_eq!(
+            details.telemetry.battery,
+            Some(BatteryStatus {
+                percentage: Some(75),
+                level: None,
+                charging_state: BatteryChargeState::Charging,
+            })
+        );
+        assert_eq!(
+            details
+                .telemetry
+                .profile
+                .as_ref()
+                .and_then(|p| p.name.as_deref()),
+            Some(full_name)
+        );
+        assert!(details.warnings.is_empty());
+
+        // Also test Report-ID-stripped battery packet and NUL-trimmed 1-chunk profile name
+        let mut battery_stripped = vec![0u8; 16];
+        battery_stripped[0] = CMD_LEGACY_GET_BATTERY;
+        battery_stripped[1] = 75;
+        battery_stripped[2] = 1;
+
+        let short_name = legacy_pkt(CMD_LEGACY_GET_PROFILE_NAME, 0x00, b"FPS\0\0\0", false);
+        let mut t_stripped = MockTransport::new(vec![
+            Err(TransportError::Timeout), // StartConfig times out
+            Ok(battery_stripped),
+            Ok(short_name),
+        ]);
+        let d_stripped = inspect_eightbitdo_device(&mut t_stripped, 0x3012, None);
+        assert_eq!(
+            d_stripped.telemetry.battery,
+            Some(BatteryStatus {
+                percentage: Some(75),
+                level: None,
+                charging_state: BatteryChargeState::Charging,
+            })
+        );
+        assert_eq!(
+            d_stripped
+                .telemetry
+                .profile
+                .as_ref()
+                .and_then(|p| p.name.as_deref()),
+            Some("FPS")
+        );
+    }
+
+    #[test]
+    fn skips_legacy_0x52_on_pid_idle_rejects_invalid_battery_and_degrades_silently_on_timeouts() {
+        use crate::capabilities::{
+            BatteryChargeState, BatteryStatus, DeviceCapability, FirmwareComponent,
+            FirmwareEntityType, FirmwareInfo,
+        };
+        use crate::vendor::eightbitdo::pids::PID_IDLE;
+
+        let mut t_idle = MockTransport::new(vec![]);
+        let d_idle = inspect_eightbitdo_device(&mut t_idle, PID_IDLE, Some("8BitDo FW 1.02"));
+        assert_eq!(t_idle.written.len(), 1);
+        assert_eq!(d_idle.capabilities, vec![DeviceCapability::Firmware]);
+        assert_eq!(
+            d_idle.telemetry.firmware,
+            Some(FirmwareInfo {
+                components: vec![FirmwareComponent {
+                    entity_type: FirmwareEntityType::Main,
+                    prefix: None,
+                    version: "8BitDo FW 1.02".to_string(),
+                }],
+            })
+        );
+        assert!(d_idle.warnings.is_empty());
+
+        let mut invalid_pct = vec![0u8; LEGACY_FRAME_LEN];
+        invalid_pct[0] = LEGACY_REPORT_ID;
+        invalid_pct[1] = CMD_LEGACY_GET_BATTERY;
+        invalid_pct[2] = 150;
+        invalid_pct[3] = 1;
+        let mut t_invalid = MockTransport::new(vec![Err(TransportError::Timeout), Ok(invalid_pct)]);
+        let d_invalid = inspect_eightbitdo_device(&mut t_invalid, 0x3012, None);
+        assert_eq!(d_invalid.telemetry.battery, None);
+        assert!(!d_invalid.capabilities.contains(&DeviceCapability::Battery));
+        assert!(d_invalid.warnings.is_empty());
+
+        let mut unknown_state = vec![0u8; LEGACY_FRAME_LEN];
+        unknown_state[0] = LEGACY_REPORT_ID;
+        unknown_state[1] = CMD_LEGACY_GET_BATTERY;
+        unknown_state[2] = 50;
+        unknown_state[3] = 9;
+        let mut t_unknown =
+            MockTransport::new(vec![Err(TransportError::Timeout), Ok(unknown_state)]);
+        let d_unknown = inspect_eightbitdo_device(&mut t_unknown, 0x3012, None);
+        assert_eq!(
+            d_unknown.telemetry.battery,
+            Some(BatteryStatus {
+                percentage: Some(50),
+                level: None,
+                charging_state: BatteryChargeState::Unknown(9),
+            })
+        );
+        assert!(d_unknown.warnings.is_empty());
+
+        // Real transport errors halt further writes and record the corresponding ProbeWarning
+        let mut t_perm = MockTransport::new(vec![Err(TransportError::PermissionDenied)]);
+        let d_perm = inspect_eightbitdo_device(&mut t_perm, 0x3012, Some("8BitDo FW 1.01"));
+        assert_eq!(t_perm.written.len(), 1);
+        assert_eq!(
+            d_perm.warnings,
+            vec![crate::model::ProbeWarning::PermissionDenied]
+        );
+        assert!(d_perm.telemetry.firmware.is_some());
+
+        // Channel 0x04 slot + legacy 0x52 profile name merge without duplicating OnboardProfiles
+        let mut start_cfg_ack = vec![0u8; 64];
+        start_cfg_ack[0..6].copy_from_slice(&[0x02, 0x04, 0x04, 0x00, 0x13, 0x00]);
+        let mut slot_payload = [0u8; 0x14];
+        slot_payload[0..2].copy_from_slice(&1u16.to_le_bytes());
+        let mut name_pkt = vec![0u8; LEGACY_FRAME_LEN];
+        name_pkt[0] = LEGACY_REPORT_ID;
+        name_pkt[1] = CMD_LEGACY_GET_PROFILE_NAME;
+        name_pkt[3] = 0x00;
+        name_pkt[4..10].copy_from_slice(b"Custom");
+        let mut t_merged = MockTransport::new(vec![
+            Ok(start_cfg_ack),
+            Ok(config_rx(CMD_GET_CURRENT_SLOT, &slot_payload, false)),
+            Err(TransportError::Timeout), // battery times out
+            Ok(name_pkt),
+        ]);
+        let d_merged = inspect_eightbitdo_device(&mut t_merged, 0x3012, Some("8BitDo FW 1.05"));
+        assert_eq!(
+            d_merged.capabilities,
+            vec![
+                DeviceCapability::Firmware,
+                DeviceCapability::OnboardProfiles {
+                    slot_count: Some(3)
+                },
+            ]
+        );
+        assert_eq!(
+            d_merged.telemetry.profile,
+            Some(crate::capabilities::ProfileSummary {
+                active_slot: Some(1),
+                name: Some("Custom".to_string()),
+                mode: Some(crate::capabilities::ProfileMode::Onboard),
+            })
+        );
+        assert!(d_merged.warnings.is_empty());
     }
 }
