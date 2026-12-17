@@ -76,8 +76,6 @@ fn fallback_non_hid_device(info: &UsbNonHidInfo, registry: &VendorRegistry) -> N
 
 pub(crate) struct DiscoveredHidEntry {
     pub device: HidDevice,
-    // Consumed by `crate::inspect` in the next task.
-    #[allow(dead_code)]
     pub group: PhysicalDeviceGroup,
 }
 
