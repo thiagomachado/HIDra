@@ -202,6 +202,7 @@ mod tests {
     fn sample_hid_devices() -> Vec<HidDevice> {
         vec![
             HidDevice {
+                id: "046d:c547@3-2.3:1".into(),
                 manufacturer: "Logitech".into(),
                 model: "PRO X SUPERLIGHT".into(),
                 vendor_id: 0x046d,
@@ -216,6 +217,7 @@ mod tests {
                 warning: None,
             },
             HidDevice {
+                id: "046d:0ab1@3-2.4".into(),
                 manufacturer: "Blue Microphones".into(),
                 model: "Yeti Nano".into(),
                 vendor_id: 0x046d,
@@ -231,6 +233,7 @@ mod tests {
 
     fn sample_non_hid_device() -> NonHidDevice {
         NonHidDevice {
+            id: "2dc8:3106@3-2.1".into(),
             manufacturer: "8BitDo".into(),
             model: "Ultimate 2.4G".into(),
             vendor_id: 0x2dc8,
@@ -298,6 +301,7 @@ mod tests {
     fn appends_english_release_capability_hint_when_permission_denied_present() {
         let result = DiscoveryResult {
             hid: vec![HidDevice {
+                id: "046d:c547@hidraw4".into(),
                 manufacturer: "Acme".into(),
                 model: "USB Receiver".into(),
                 vendor_id: 0x046d,
@@ -351,6 +355,7 @@ mod tests {
     fn renders_vendor_protocol_without_version_in_verbose_mode() {
         let result = DiscoveryResult {
             hid: vec![HidDevice {
+                id: "feed:0001@hidraw7".into(),
                 manufacturer: "Acme".into(),
                 model: "Custom Pad".into(),
                 vendor_id: 0xfeed,
@@ -404,6 +409,7 @@ mod tests {
 
         let mixed_with_warning = DiscoveryResult {
             hid: vec![HidDevice {
+                id: "046d:c547@hidraw4".into(),
                 manufacturer: "Acme".into(),
                 model: "USB Receiver".into(),
                 vendor_id: 0x046d,
@@ -444,6 +450,7 @@ mod tests {
         let result = DiscoveryResult {
             hid: vec![],
             non_hid: vec![NonHidDevice {
+                id: "1bcf:28c4@1-2".into(),
                 manufacturer: "HX  210107".into(),
                 model: "FHD Camera Microphone".into(),
                 vendor_id: 0x1bcf,

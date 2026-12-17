@@ -63,6 +63,7 @@ fn fallback_device(
         .clone()
         .unwrap_or_else(|| "Unknown Device".to_string());
     HidDevice {
+        id: String::new(),
         manufacturer,
         model,
         vendor_id: group.vendor_id,
@@ -137,6 +138,7 @@ impl VendorDriver for EightBitDoDriver {
                 };
 
                 Some(vec![HidDevice {
+                    id: String::new(),
                     manufacturer,
                     model,
                     vendor_id: group.vendor_id,
@@ -183,6 +185,7 @@ impl VendorDriver for EightBitDoDriver {
             };
 
         Some(NonHidDevice {
+            id: String::new(),
             manufacturer: "8BitDo".to_string(),
             model,
             vendor_id: info.vendor_id,

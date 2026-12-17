@@ -34,6 +34,7 @@ fn fallback_device(group: &PhysicalDeviceGroup, registry: &VendorRegistry) -> Hi
         .unwrap_or_default();
 
     HidDevice {
+        id: String::new(),
         manufacturer,
         model,
         vendor_id: group.vendor_id,
@@ -59,6 +60,7 @@ fn fallback_non_hid_device(info: &UsbNonHidInfo, registry: &VendorRegistry) -> N
     };
 
     NonHidDevice {
+        id: String::new(),
         manufacturer,
         model,
         vendor_id: info.vendor_id,
@@ -72,23 +74,101 @@ fn fallback_non_hid_device(info: &UsbNonHidInfo, registry: &VendorRegistry) -> N
     }
 }
 
-/// Discovers physical HID and read-only non-HID devices using the supplied backends and `registry`.
-pub fn discover_devices_with(
+pub(crate) struct DiscoveredHidEntry {
+    pub device: HidDevice,
+    // Consumed by `crate::inspect` in the next task.
+    #[allow(dead_code)]
+    pub group: PhysicalDeviceGroup,
+}
+
+pub(crate) struct DiscoveryWithGroups {
+    pub hid: Vec<DiscoveredHidEntry>,
+    pub non_hid: Vec<NonHidDevice>,
+}
+
+fn extract_topology_token(vendor_id: u16, product_id: u16, physical_key: &str) -> &str {
+    let trimmed = physical_key.trim();
+    if trimmed.contains('/') {
+        return trimmed
+            .split('/')
+            .rev()
+            .map(str::trim)
+            .find(|segment| !segment.is_empty())
+            .unwrap_or("0");
+    }
+
+    let prefix = format!("{vendor_id:04x}:{product_id:04x}:");
+    if let Some(serial) = trimmed.strip_prefix(&prefix) {
+        let serial = serial.trim();
+        return if serial.is_empty() { "0" } else { serial };
+    }
+
+    if trimmed.is_empty() { "0" } else { trimmed }
+}
+
+pub(crate) fn build_device_id(
+    vendor_id: u16,
+    product_id: u16,
+    physical_key: &str,
+    slot: Option<u8>,
+) -> String {
+    let topo = extract_topology_token(vendor_id, product_id, physical_key);
+    let mut id = format!("{vendor_id:04x}:{product_id:04x}@{topo}");
+    if let Some(slot) = slot
+        && slot != 0xFF
+    {
+        use std::fmt::Write;
+        let _ = write!(id, ":{slot}");
+    }
+    id
+}
+
+fn assign_unique_id(seen: &mut HashSet<String>, base_id: String) -> String {
+    if seen.insert(base_id.clone()) {
+        return base_id;
+    }
+
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base_id}#{suffix}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Discovers physical HID devices (retaining their [`PhysicalDeviceGroup`]) and read-only non-HID
+/// devices, assigning unique deterministic IDs across both lists.
+pub(crate) fn discover_devices_with_groups(
     hid_backend: &dyn HidBackend,
     non_hid_backend: &dyn NonHidBackend,
     registry: &VendorRegistry,
-) -> Result<DiscoveryResult, DiscoveryError> {
+) -> Result<DiscoveryWithGroups, DiscoveryError> {
     let interfaces = hid_backend.enumerate()?;
     let groups = group_interfaces(interfaces, |iface| hid_backend.physical_key(iface));
     let mut hid_physical_keys = HashSet::with_capacity(groups.len());
+    let mut seen_ids = HashSet::new();
     let mut hid = Vec::with_capacity(groups.len());
 
     for group in groups {
         hid_physical_keys.insert(group.physical_key.clone());
-        if let Some(resolved) = registry.probe(&group, hid_backend) {
-            hid.extend(resolved);
-        } else {
-            hid.push(fallback_device(&group, registry));
+        let resolved = registry
+            .probe(&group, hid_backend)
+            .unwrap_or_else(|| vec![fallback_device(&group, registry)]);
+
+        for mut device in resolved {
+            let base_id = build_device_id(
+                device.vendor_id,
+                device.product_id,
+                &group.physical_key,
+                device.slot,
+            );
+            device.id = assign_unique_id(&mut seen_ids, base_id);
+            hid.push(DiscoveredHidEntry {
+                device,
+                group: group.clone(),
+            });
         }
     }
 
@@ -100,13 +180,37 @@ pub fn discover_devices_with(
         {
             continue;
         }
-        let device = registry
+        let mut device = registry
             .resolve_non_hid(&info)
             .unwrap_or_else(|| fallback_non_hid_device(&info, registry));
+        let base_id = build_device_id(
+            device.vendor_id,
+            device.product_id,
+            &info.physical_key,
+            None,
+        );
+        device.id = assign_unique_id(&mut seen_ids, base_id);
         non_hid.push(device);
     }
 
-    Ok(DiscoveryResult { hid, non_hid })
+    Ok(DiscoveryWithGroups { hid, non_hid })
+}
+
+/// Discovers physical HID and read-only non-HID devices using the supplied backends and `registry`.
+pub fn discover_devices_with(
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+) -> Result<DiscoveryResult, DiscoveryError> {
+    let discovered = discover_devices_with_groups(hid_backend, non_hid_backend, registry)?;
+    Ok(DiscoveryResult {
+        hid: discovered
+            .hid
+            .into_iter()
+            .map(|entry| entry.device)
+            .collect(),
+        non_hid: discovered.non_hid,
+    })
 }
 
 /// Discovers physical HID and read-only non-HID devices using the supplied backends and the
@@ -557,6 +661,7 @@ mod tests {
                 _backend: &dyn HidBackend,
             ) -> Option<Vec<HidDevice>> {
                 Some(vec![HidDevice {
+                    id: String::new(),
                     manufacturer: "FeedCorp".into(),
                     model: "FeedPad Pro".into(),
                     vendor_id: group.vendor_id,
@@ -1039,5 +1144,96 @@ mod tests {
         assert_eq!(result.non_hid[0].protocol, DeviceProtocol::UsbVideo);
         assert_eq!(result.non_hid[0].device_type, Some(DeviceType::Webcam));
         assert_eq!(result.non_hid[0].status, GENERIC_NON_HID_STATUS);
+    }
+
+    #[test]
+    fn builds_canonical_device_ids_for_sysfs_hidraw_serial_empty_and_slots() {
+        assert_eq!(
+            build_device_id(0x046d, 0xc547, "/sys/devices/pci0000:00/3-2.3", Some(1)),
+            "046d:c547@3-2.3:1"
+        );
+        assert_eq!(
+            build_device_id(0x046d, 0xc547, "/sys/devices/pci0000:00/3-2.3/", Some(2)),
+            "046d:c547@3-2.3:2"
+        );
+        assert_eq!(
+            build_device_id(0x046d, 0xc08b, "/dev/hidraw3", Some(0xff)),
+            "046d:c08b@hidraw3"
+        );
+        assert_eq!(
+            build_device_id(0x046d, 0xc092, "046d:c092:SER123", None),
+            "046d:c092@SER123"
+        );
+        assert_eq!(build_device_id(0x1234, 0x5678, "   ", None), "1234:5678@0");
+    }
+
+    #[test]
+    fn disambiguates_duplicate_canonical_ids_across_hid_and_non_hid() {
+        let mut seen = HashSet::new();
+        assert_eq!(
+            assign_unique_id(&mut seen, "1234:5678@tok".into()),
+            "1234:5678@tok"
+        );
+        assert_eq!(
+            assign_unique_id(&mut seen, "1234:5678@tok".into()),
+            "1234:5678@tok#2"
+        );
+        assert_eq!(
+            assign_unique_id(&mut seen, "1234:5678@tok".into()),
+            "1234:5678@tok#3"
+        );
+
+        let hid_backend = StubBackend {
+            interfaces: vec![
+                HidInterfaceInfo {
+                    path: "/dev/hidraw0".into(),
+                    vendor_id: 0x1234,
+                    product_id: 0x5678,
+                    serial_number: None,
+                    manufacturer: Some("Acme".into()),
+                    product: Some("Pad A".into()),
+                    usage_page: 0x0001,
+                    usage: 0x0005,
+                    interface_number: 0,
+                },
+                HidInterfaceInfo {
+                    path: "/dev/hidraw1".into(),
+                    vendor_id: 0x1234,
+                    product_id: 0x5678,
+                    serial_number: None,
+                    manufacturer: Some("Acme".into()),
+                    product: Some("Pad B".into()),
+                    usage_page: 0x0001,
+                    usage: 0x0005,
+                    interface_number: 0,
+                },
+            ],
+            keys: HashMap::from([
+                ("/dev/hidraw0".into(), "/sys/devices/a/tok".into()),
+                ("/dev/hidraw1".into(), "/sys/devices/b/tok".into()),
+            ]),
+            opens: HashMap::new(),
+        };
+
+        let non_hid_backend = StubNonHidBackend(Ok(vec![UsbNonHidInfo {
+            physical_key: "/sys/devices/c/tok".into(),
+            path: "/sys/bus/usb/devices/c".into(),
+            vendor_id: 0x1234,
+            product_id: 0x5678,
+            bcd_device: None,
+            serial_number: None,
+            manufacturer: Some("Acme".into()),
+            product: Some("Pad C".into()),
+            protocol: DeviceProtocol::XInput,
+        }]));
+
+        let registry = VendorRegistry::new(vec![]);
+        let result = discover_devices_with(&hid_backend, &non_hid_backend, &registry).unwrap();
+
+        assert_eq!(result.hid.len(), 2);
+        assert_eq!(result.non_hid.len(), 1);
+        assert_eq!(result.hid[0].id, "1234:5678@tok");
+        assert_eq!(result.hid[1].id, "1234:5678@tok#2");
+        assert_eq!(result.non_hid[0].id, "1234:5678@tok#3");
     }
 }

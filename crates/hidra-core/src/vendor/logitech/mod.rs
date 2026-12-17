@@ -55,6 +55,7 @@ fn fallback_device(
     warning: ProbeWarning,
 ) -> HidDevice {
     HidDevice {
+        id: String::new(),
         manufacturer,
         model,
         vendor_id: group.vendor_id,
@@ -117,6 +118,7 @@ impl VendorDriver for LogitechDriver {
                             info.name
                         };
                         HidDevice {
+                            id: String::new(),
                             manufacturer: manufacturer.clone(),
                             model: resolved_model,
                             vendor_id: group.vendor_id,

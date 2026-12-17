@@ -67,6 +67,7 @@ pub enum ProbeWarning {
 /// User-facing representation of a logical HID device or wireless receiver slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HidDevice {
+    pub id: String,
     pub manufacturer: String,
     pub model: String,
     pub vendor_id: u16,
@@ -106,6 +107,7 @@ pub struct UsbNonHidInfo {
 /// User-facing representation of a read-only non-HID device (such as an XInput controller).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NonHidDevice {
+    pub id: String,
     pub manufacturer: String,
     pub model: String,
     pub vendor_id: u16,
