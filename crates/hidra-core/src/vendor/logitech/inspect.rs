@@ -293,8 +293,8 @@ fn parse_dpi_list(
     reply: &[u8; LONG_REPORT_LEN],
 ) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u16>) {
     let mut words = Vec::with_capacity(7);
-    for chunk in reply[5..19].chunks_exact(2) {
-        let word = u16::from_be_bytes([chunk[0], chunk[1]]);
+    for chunk in reply[5..19].as_chunks::<2>().0 {
+        let word = u16::from_be_bytes(*chunk);
         if word == 0 {
             break;
         }
