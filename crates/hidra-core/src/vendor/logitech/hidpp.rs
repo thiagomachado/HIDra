@@ -4,14 +4,14 @@ use crate::model::DeviceType;
 const REPORT_SHORT: u8 = 0x10;
 const REPORT_LONG: u8 = 0x11;
 const SHORT_REPORT_LEN: usize = 7;
-const LONG_REPORT_LEN: usize = 20;
+pub(crate) const LONG_REPORT_LEN: usize = 20;
 const SW_ID: u8 = 0x0A;
-const FEATURE_IROOT: u8 = 0x00;
+pub(crate) const FEATURE_IROOT: u8 = 0x00;
 const FEATURE_ID_DEVICE_NAME: u16 = 0x0005;
 const PING_DATA: u8 = 0x55;
 const READ_TIMEOUT_MS: i32 = 200;
 const MAX_SKIPPED_PACKETS: usize = 32;
-const DIRECT_DEVICE_INDEX: u8 = 0xFF;
+pub(crate) const DIRECT_DEVICE_INDEX: u8 = 0xFF;
 
 /// Metadata extracted from a single responding HID++ 2.0 device or receiver slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,13 +46,13 @@ pub fn is_known_receiver_pid(pid: u16) -> bool {
     )
 }
 
-/// Sends a single HID++ 2.0 long request and waits for the matching reply, skipping unrelated packets.
-fn send_and_receive(
+fn send_and_receive_inner(
     transport: &mut dyn HidTransport,
     device_index: u8,
     feature_index: u8,
     function_id: u8,
     params: &[u8],
+    timeout_as_err: bool,
 ) -> Result<Option<[u8; LONG_REPORT_LEN]>, TransportError> {
     let mut frame = [0u8; LONG_REPORT_LEN];
     frame[0] = REPORT_LONG;
@@ -68,7 +68,13 @@ fn send_and_receive(
         let mut buf = [0u8; LONG_REPORT_LEN];
         let n = match transport.read_timeout(&mut buf, READ_TIMEOUT_MS) {
             Ok(n) => n,
-            Err(TransportError::Timeout) => return Ok(None),
+            Err(TransportError::Timeout) => {
+                return if timeout_as_err {
+                    Err(TransportError::Timeout)
+                } else {
+                    Ok(None)
+                };
+            }
             Err(err) => return Err(err),
         };
 
@@ -104,6 +110,42 @@ fn send_and_receive(
     }
 
     Ok(None)
+}
+
+/// Sends a single HID++ 2.0 long request and waits for the matching reply, returning `Ok(None)` on timeout.
+pub(crate) fn send_and_receive(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feature_index: u8,
+    function_id: u8,
+    params: &[u8],
+) -> Result<Option<[u8; LONG_REPORT_LEN]>, TransportError> {
+    send_and_receive_inner(
+        transport,
+        device_index,
+        feature_index,
+        function_id,
+        params,
+        false,
+    )
+}
+
+/// Sends a single HID++ 2.0 long request and waits for the matching reply, propagating timeouts as `Err`.
+pub(crate) fn send_and_receive_strict(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feature_index: u8,
+    function_id: u8,
+    params: &[u8],
+) -> Result<Option<[u8; LONG_REPORT_LEN]>, TransportError> {
+    send_and_receive_inner(
+        transport,
+        device_index,
+        feature_index,
+        function_id,
+        params,
+        true,
+    )
 }
 
 fn map_device_type(code: u8) -> DeviceType {
@@ -507,5 +549,30 @@ mod tests {
             .unwrap()
             .expect("expected real reply after skipping foreign errors");
         assert_eq!(&reply[4..6], b"OK");
+    }
+
+    #[test]
+    fn send_and_receive_strict_propagates_timeout_while_non_strict_returns_none() {
+        let mut transport = MockTransport::new(vec![]);
+        assert_eq!(
+            send_and_receive(
+                &mut transport,
+                DIRECT_DEVICE_INDEX,
+                FEATURE_IROOT,
+                0x00,
+                &[0x00, 0x01]
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            send_and_receive_strict(
+                &mut transport,
+                DIRECT_DEVICE_INDEX,
+                FEATURE_IROOT,
+                0x00,
+                &[0x00, 0x01]
+            ),
+            Err(TransportError::Timeout)
+        );
     }
 }

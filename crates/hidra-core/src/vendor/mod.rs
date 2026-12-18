@@ -2,6 +2,7 @@ pub mod eightbitdo;
 pub mod logitech;
 
 use crate::backend::HidBackend;
+use crate::capabilities::InspectionDetails;
 use crate::model::{HidDevice, NonHidDevice, PhysicalDeviceGroup, UsbNonHidInfo};
 
 /// Vendor-specific protocol driver that can enrich a physical HID device group.
@@ -27,6 +28,18 @@ pub trait VendorDriver: Send + Sync {
     ///
     /// Returning `None` declines handling and allows fallback to generic USB metadata.
     fn resolve_non_hid(&self, _info: &UsbNonHidInfo) -> Option<NonHidDevice> {
+        None
+    }
+
+    /// Inspects capabilities and read-only telemetry for a previously probed device.
+    ///
+    /// Returning `None` indicates this driver does not provide inspection details.
+    fn inspect(
+        &self,
+        _device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Option<InspectionDetails> {
         None
     }
 }
@@ -76,6 +89,23 @@ impl VendorRegistry {
             .iter()
             .find_map(|driver| driver.resolve_non_hid(info))
     }
+
+    /// Inspects `device` using the first supporting driver that returns inspection details.
+    pub fn inspect(
+        &self,
+        device: &HidDevice,
+        group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Option<InspectionDetails> {
+        for driver in &self.drivers {
+            if driver.supports(group)
+                && let Some(details) = driver.inspect(device, group, backend)
+            {
+                return Some(details);
+            }
+        }
+        None
+    }
 }
 
 impl Default for VendorRegistry {
@@ -120,5 +150,141 @@ mod tests {
             ..info
         };
         assert!(registry.resolve_non_hid(&microsoft_info).is_none());
+    }
+
+    #[test]
+    fn registry_inspect_delegates_to_first_supporting_driver_returning_some() {
+        use crate::backend::DiscoveryError;
+        use crate::backend::HidTransport;
+        use crate::backend::TransportError;
+        use crate::capabilities::{DeviceCapability, DeviceTelemetry, InspectionDetails};
+
+        struct DummyBackend;
+        impl HidBackend for DummyBackend {
+            fn enumerate(&self) -> Result<Vec<crate::model::HidInterfaceInfo>, DiscoveryError> {
+                unreachable!()
+            }
+            fn physical_key(&self, _iface: &crate::model::HidInterfaceInfo) -> Option<String> {
+                None
+            }
+            fn open(&self, _path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
+                unreachable!()
+            }
+        }
+
+        struct DefaultInspectDriver;
+        impl VendorDriver for DefaultInspectDriver {
+            fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                group.vendor_id == 0x1111
+            }
+            fn probe(
+                &self,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<Vec<HidDevice>> {
+                None
+            }
+        }
+
+        struct DecliningInspectDriver;
+        impl VendorDriver for DecliningInspectDriver {
+            fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                group.vendor_id == 0x2222
+            }
+            fn probe(
+                &self,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<Vec<HidDevice>> {
+                None
+            }
+            fn inspect(
+                &self,
+                _device: &HidDevice,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<InspectionDetails> {
+                None
+            }
+        }
+
+        struct SupportingInspectDriver;
+        impl VendorDriver for SupportingInspectDriver {
+            fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                group.vendor_id == 0x2222
+            }
+            fn probe(
+                &self,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<Vec<HidDevice>> {
+                None
+            }
+            fn inspect(
+                &self,
+                _device: &HidDevice,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<InspectionDetails> {
+                Some(InspectionDetails {
+                    capabilities: vec![DeviceCapability::Battery],
+                    telemetry: DeviceTelemetry::default(),
+                    warnings: vec![],
+                })
+            }
+        }
+
+        let group_default = PhysicalDeviceGroup {
+            physical_key: "usb-1".into(),
+            vendor_id: 0x1111,
+            product_id: 0x0001,
+            manufacturer: None,
+            product: None,
+            interfaces: vec![],
+        };
+        let device_default = HidDevice {
+            id: "1111:0001@usb-1".into(),
+            manufacturer: "Acme".into(),
+            model: "Default".into(),
+            vendor_id: 0x1111,
+            product_id: 0x0001,
+            protocol: DeviceProtocol::UsbHid,
+            device_type: None,
+            slot: None,
+            path: "/dev/hidraw0".into(),
+            warning: None,
+        };
+
+        assert!(
+            DefaultInspectDriver
+                .inspect(&device_default, &group_default, &DummyBackend)
+                .is_none()
+        );
+
+        let registry = VendorRegistry::new(vec![
+            Box::new(DefaultInspectDriver),
+            Box::new(DecliningInspectDriver),
+            Box::new(SupportingInspectDriver),
+        ]);
+
+        assert!(
+            registry
+                .inspect(&device_default, &group_default, &DummyBackend)
+                .is_none()
+        );
+
+        let group_supported = PhysicalDeviceGroup {
+            vendor_id: 0x2222,
+            ..group_default
+        };
+        let device_supported = HidDevice {
+            id: "2222:0001@usb-1".into(),
+            vendor_id: 0x2222,
+            ..device_default
+        };
+        let details = registry
+            .inspect(&device_supported, &group_supported, &DummyBackend)
+            .expect("expected supporting driver to return InspectionDetails");
+        assert_eq!(details.capabilities, vec![DeviceCapability::Battery]);
     }
 }
