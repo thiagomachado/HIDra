@@ -1,9 +1,14 @@
+use hidra_core::backend::TransportError;
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
     FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode, ProfileSummary,
 };
 use hidra_core::model::{
     DeviceProtocol, DeviceType, DiscoveryResult, HidDevice, NonHidDevice, ProbeWarning,
+};
+use hidra_core::session::{
+    BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, RestoreReport,
+    SessionError,
 };
 
 const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Run `make release` (or grant capabilities via `sudo setcap cap_dac_override+ep <binary>`, or run with elevated privileges) to enable full device queries.";
@@ -204,8 +209,12 @@ pub fn format_json(result: &DiscoveryResult) -> Result<String, serde_json::Error
     serde_json::to_string_pretty(result)
 }
 
+fn push_kv_width(out: &mut String, indent: &str, width: usize, label: &str, value: &str) {
+    out.push_str(&format!("{indent}{label:<width$}{value}\n"));
+}
+
 fn push_kv(out: &mut String, indent: &str, label: &str, value: &str) {
-    out.push_str(&format!("{indent}{label:<14}{value}\n"));
+    push_kv_width(out, indent, 14, label, value);
 }
 
 fn format_device_type(device_type: DeviceType) -> String {
@@ -498,6 +507,152 @@ pub fn format_inspection(inspection: &DeviceInspection) -> String {
 /// Formats a device inspection report as a pretty-printed JSON object.
 pub fn format_inspection_json(inspection: &DeviceInspection) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(inspection)
+}
+
+fn format_config_change(change: &ConfigChange) -> String {
+    match change {
+        ConfigChange::SetDpi { dpi } => format!("DPI -> {dpi}"),
+        ConfigChange::SetPollingRate { hz } => format!("Polling Rate -> {hz} Hz"),
+        ConfigChange::SwitchProfileSlot { slot } => format!("Profile Slot -> {slot}"),
+        ConfigChange::SetProfileMode { mode } => {
+            format!("Profile Mode -> {}", format_profile_mode(*mode))
+        }
+        ConfigChange::RemapButton {
+            source_cid,
+            target_cid,
+        } => format!("Button 0x{source_cid:04x} -> 0x{target_cid:04x}"),
+        ConfigChange::ResetButton { source_cid } => format!("Button 0x{source_cid:04x} -> default"),
+    }
+}
+
+/// Formats a configuration commit report as aligned English text.
+pub fn format_commit_report(report: &CommitReport) -> String {
+    let mut out = format!("Updated {}\n", report.device_id);
+    for change in &report.applied_changes {
+        push_kv_width(&mut out, "  ", 8, "Change:", &format_config_change(change));
+    }
+    let backup = report.backup_path.display().to_string();
+    push_kv_width(&mut out, "  ", 8, "Backup:", &backup);
+    for note in &report.notes {
+        push_kv_width(&mut out, "  ", 8, "Note:", note);
+    }
+    out
+}
+
+/// Formats a configuration commit report as a pretty-printed JSON object.
+pub fn format_commit_report_json(report: &CommitReport) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(report)
+}
+
+/// Formats a configuration restore report as aligned English text.
+pub fn format_restore_report(report: &RestoreReport) -> String {
+    let mut out = format!("Restored {}\n", report.device_id);
+    let restored_from = report.restored_from.display().to_string();
+    let safety_backup = report.safety_backup_path.display().to_string();
+    push_kv_width(&mut out, "  ", 15, "From:", &restored_from);
+    push_kv_width(&mut out, "  ", 15, "Safety Backup:", &safety_backup);
+    for note in &report.notes {
+        push_kv_width(&mut out, "  ", 15, "Note:", note);
+    }
+    out
+}
+
+/// Formats a configuration restore report as a pretty-printed JSON object.
+pub fn format_restore_report_json(report: &RestoreReport) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(report)
+}
+
+fn format_remapped_target(remapped_to: Option<u16>, buttons: &[ButtonInfo]) -> String {
+    let Some(target_cid) = remapped_to else {
+        return "-".to_string();
+    };
+    let target_name = buttons
+        .iter()
+        .find(|b| b.cid == target_cid)
+        .and_then(|b| b.name.as_deref());
+    match target_name {
+        Some(name) => format!("0x{target_cid:04x} ({name})"),
+        None => format!("0x{target_cid:04x}"),
+    }
+}
+
+/// Formats a device button listing as an aligned English text table.
+pub fn format_button_list(report: &ButtonListReport) -> String {
+    if report.buttons.is_empty() {
+        return format!("No buttons reported for {}.\n", report.device_id);
+    }
+
+    let mut rows = Vec::with_capacity(report.buttons.len() + 1);
+    rows.push(vec![
+        "CID".to_string(),
+        "NAME".to_string(),
+        "REMAPPABLE".to_string(),
+        "GROUP".to_string(),
+        "MASK".to_string(),
+        "REMAPPED TO".to_string(),
+    ]);
+
+    for button in &report.buttons {
+        rows.push(vec![
+            format!("0x{:04x}", button.cid),
+            button.name.clone().unwrap_or_else(|| "-".to_string()),
+            if button.remappable { "yes" } else { "no" }.to_string(),
+            button.group.to_string(),
+            format!("0x{:02x}", button.group_mask),
+            format_remapped_target(button.remapped_to, &report.buttons),
+        ]);
+    }
+
+    format!(
+        "Buttons for {}:\n{}",
+        report.device_id,
+        render_aligned_rows(&rows)
+    )
+}
+
+/// Formats a device button listing as a pretty-printed JSON object.
+pub fn format_button_list_json(report: &ButtonListReport) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(report)
+}
+
+/// Formats a device backup listing as an aligned English text table.
+pub fn format_backup_list(report: &BackupListReport) -> String {
+    if report.backups.is_empty() {
+        return format!("No backups found for {}.\n", report.device_id);
+    }
+
+    let mut rows = Vec::with_capacity(report.backups.len() + 1);
+    rows.push(vec!["CAPTURED AT".to_string(), "PATH".to_string()]);
+
+    for entry in &report.backups {
+        rows.push(vec![
+            entry.captured_at.clone(),
+            entry.path.display().to_string(),
+        ]);
+    }
+
+    format!(
+        "Backups for {}:\n{}",
+        report.device_id,
+        render_aligned_rows(&rows)
+    )
+}
+
+/// Formats a device backup listing as a pretty-printed JSON object.
+pub fn format_backup_list_json(report: &BackupListReport) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(report)
+}
+
+/// Formats a [`SessionError`] for CLI output, appending permission guidance when appropriate.
+pub fn format_session_error(err: &SessionError) -> String {
+    if matches!(
+        err,
+        SessionError::Transport(TransportError::PermissionDenied)
+    ) {
+        format!("{err}\n\n{PERMISSION_DENIED_HINT}")
+    } else {
+        err.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -979,5 +1134,210 @@ mod tests {
         assert!(non_hid_out.contains("ID:           2dc8:3106@3-2.1"));
         assert!(non_hid_out.contains("Status:       Not configurable via HID"));
         assert!(non_hid_out.contains("USB 02.00"));
+    }
+
+    #[test]
+    fn formats_commit_restore_buttons_and_backups_text_and_json() {
+        use hidra_core::session::{
+            BackupEntry, BackupListReport, ButtonInfo, ButtonListReport, CommitReport,
+            ConfigChange, RestoreReport, SNAPSHOT_SCHEMA_VERSION,
+        };
+        use std::path::PathBuf;
+
+        let commit = CommitReport {
+            device_id: "046d:c547@3-2.3:1".into(),
+            backup_path: PathBuf::from("/tmp/backups/20261219T134012481Z.json"),
+            applied_changes: vec![
+                ConfigChange::SetDpi { dpi: 1600 },
+                ConfigChange::SetPollingRate { hz: 1000 },
+                ConfigChange::SwitchProfileSlot { slot: 2 },
+                ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Host,
+                },
+                ConfigChange::RemapButton {
+                    source_cid: 0x0056,
+                    target_cid: 0x0053,
+                },
+                ConfigChange::ResetButton { source_cid: 0x0053 },
+            ],
+            notes: vec![
+                "Device is in Onboard mode; runtime DPI/polling-rate changes are volatile.".into(),
+            ],
+        };
+        let commit_text = format_commit_report(&commit);
+        assert!(commit_text.starts_with("Updated 046d:c547@3-2.3:1\n"));
+        assert!(commit_text.contains("  Change: DPI -> 1600\n"));
+        assert!(commit_text.contains("  Change: Polling Rate -> 1000 Hz\n"));
+        assert!(commit_text.contains("  Change: Profile Slot -> 2\n"));
+        assert!(commit_text.contains("  Change: Profile Mode -> Host\n"));
+        assert!(commit_text.contains("  Change: Button 0x0056 -> 0x0053\n"));
+        assert!(commit_text.contains("  Change: Button 0x0053 -> default\n"));
+        assert!(commit_text.contains("  Backup: /tmp/backups/20261219T134012481Z.json\n"));
+        assert!(commit_text.contains(
+            "  Note:   Device is in Onboard mode; runtime DPI/polling-rate changes are volatile.\n"
+        ));
+
+        let commit_json: serde_json::Value =
+            serde_json::from_str(&format_commit_report_json(&commit).unwrap()).unwrap();
+        assert_eq!(commit_json["device_id"], "046d:c547@3-2.3:1");
+        assert_eq!(
+            commit_json["backup_path"],
+            "/tmp/backups/20261219T134012481Z.json"
+        );
+        assert_eq!(commit_json["applied_changes"].as_array().unwrap().len(), 6);
+        assert_eq!(commit_json["notes"].as_array().unwrap().len(), 1);
+
+        let restore = RestoreReport {
+            device_id: "046d:c547@3-2.3:1".into(),
+            restored_from: PathBuf::from("/tmp/backups/20261219T120000000Z.json"),
+            safety_backup_path: PathBuf::from("/tmp/backups/20261219T134500000Z.json"),
+            notes: vec!["Skipped restoring polling rate 1000 Hz.".into()],
+        };
+        let restore_text = format_restore_report(&restore);
+        assert!(restore_text.starts_with("Restored 046d:c547@3-2.3:1\n"));
+        assert!(restore_text.contains("  From:          /tmp/backups/20261219T120000000Z.json\n"));
+        assert!(restore_text.contains("  Safety Backup: /tmp/backups/20261219T134500000Z.json\n"));
+        assert!(
+            restore_text.contains("  Note:          Skipped restoring polling rate 1000 Hz.\n")
+        );
+
+        let restore_json: serde_json::Value =
+            serde_json::from_str(&format_restore_report_json(&restore).unwrap()).unwrap();
+        assert_eq!(restore_json["device_id"], "046d:c547@3-2.3:1");
+        assert_eq!(
+            restore_json["restored_from"],
+            "/tmp/backups/20261219T120000000Z.json"
+        );
+        assert_eq!(
+            restore_json["safety_backup_path"],
+            "/tmp/backups/20261219T134500000Z.json"
+        );
+
+        let buttons = ButtonListReport {
+            device_id: "046d:c547@3-2.3:1".into(),
+            buttons: vec![
+                ButtonInfo {
+                    cid: 0x0050,
+                    name: Some("left-click".into()),
+                    task_id: Some(0x0038),
+                    remappable: false,
+                    group: 1,
+                    group_mask: 0x01,
+                    reporting_flags: 0,
+                    remapped_to: None,
+                },
+                ButtonInfo {
+                    cid: 0x0053,
+                    name: Some("back".into()),
+                    task_id: Some(0x003E),
+                    remappable: true,
+                    group: 2,
+                    group_mask: 0x03,
+                    reporting_flags: 0x01,
+                    remapped_to: None,
+                },
+                ButtonInfo {
+                    cid: 0x0056,
+                    name: Some("forward".into()),
+                    task_id: Some(0x003F),
+                    remappable: true,
+                    group: 2,
+                    group_mask: 0x03,
+                    reporting_flags: 0x01,
+                    remapped_to: Some(0x0053),
+                },
+                ButtonInfo {
+                    cid: 0x00c3,
+                    name: None,
+                    task_id: None,
+                    remappable: true,
+                    group: 3,
+                    group_mask: 0x07,
+                    reporting_flags: 0,
+                    remapped_to: Some(0x0099),
+                },
+            ],
+        };
+        let buttons_text = format_button_list(&buttons);
+        assert!(buttons_text.starts_with("Buttons for 046d:c547@3-2.3:1:\n"));
+        assert!(buttons_text.contains("CID"));
+        assert!(buttons_text.contains("NAME"));
+        assert!(buttons_text.contains("REMAPPABLE"));
+        assert!(buttons_text.contains("GROUP"));
+        assert!(buttons_text.contains("MASK"));
+        assert!(buttons_text.contains("REMAPPED TO"));
+        assert!(buttons_text.contains("0x0050"));
+        assert!(buttons_text.contains("left-click"));
+        assert!(buttons_text.contains("no"));
+        assert!(buttons_text.contains("0x0056"));
+        assert!(buttons_text.contains("forward"));
+        assert!(buttons_text.contains("0x0053 (back)"));
+        assert!(buttons_text.contains("0x0099"));
+
+        let empty_buttons = ButtonListReport {
+            device_id: "046d:c547@3-2.3:1".into(),
+            buttons: vec![],
+        };
+        let empty_buttons_text = format_button_list(&empty_buttons);
+        assert!(empty_buttons_text.contains("No buttons reported"));
+        assert_eq!(
+            empty_buttons_text,
+            "No buttons reported for 046d:c547@3-2.3:1.\n"
+        );
+
+        let buttons_json: serde_json::Value =
+            serde_json::from_str(&format_button_list_json(&buttons).unwrap()).unwrap();
+        assert_eq!(buttons_json["device_id"], "046d:c547@3-2.3:1");
+        assert_eq!(buttons_json["buttons"].as_array().unwrap().len(), 4);
+
+        let backups = BackupListReport {
+            device_id: "046d:c547@3-2.3:1".into(),
+            backups: vec![BackupEntry {
+                path: PathBuf::from("/path/to/backup.json"),
+                device_id: "046d:c547@3-2.3:1".into(),
+                captured_at: "2026-12-19T13:40:12.481Z".into(),
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+            }],
+        };
+        let backups_text = format_backup_list(&backups);
+        assert!(backups_text.starts_with("Backups for 046d:c547@3-2.3:1:\n"));
+        assert!(backups_text.contains("CAPTURED AT"));
+        assert!(backups_text.contains("PATH"));
+        assert!(backups_text.contains("2026-12-19T13:40:12.481Z"));
+        assert!(backups_text.contains("/path/to/backup.json"));
+
+        let empty_backups = BackupListReport {
+            device_id: "046d:c547@3-2.3:1".into(),
+            backups: vec![],
+        };
+        let empty_backups_text = format_backup_list(&empty_backups);
+        assert!(empty_backups_text.contains("No backups found"));
+        assert_eq!(
+            empty_backups_text,
+            "No backups found for 046d:c547@3-2.3:1.\n"
+        );
+
+        let backups_json: serde_json::Value =
+            serde_json::from_str(&format_backup_list_json(&backups).unwrap()).unwrap();
+        assert_eq!(backups_json["device_id"], "046d:c547@3-2.3:1");
+        assert_eq!(backups_json["backups"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn format_session_error_appends_permission_hint_for_permission_denied() {
+        use hidra_core::backend::TransportError;
+        use hidra_core::session::SessionError;
+
+        let perm_err = SessionError::Transport(TransportError::PermissionDenied);
+        let perm_msg = format_session_error(&perm_err);
+        assert!(perm_msg.contains(PERMISSION_DENIED_HINT));
+        assert!(perm_msg.contains(&perm_err.to_string()));
+
+        let val_err = SessionError::ValidationFailed {
+            reason: "DPI 99999 exceeds maximum 32000".into(),
+        };
+        let val_msg = format_session_error(&val_err);
+        assert!(!val_msg.contains(PERMISSION_DENIED_HINT));
+        assert!(val_msg.contains("DPI 99999 exceeds maximum 32000"));
     }
 }
