@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod grouping;
 pub mod inspect;
 pub mod model;
+pub mod session;
 pub mod vendor;
 
 pub use capabilities::{DeviceCapability, DeviceInspection, DeviceTelemetry, InspectError};
