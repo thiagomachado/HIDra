@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::backend::DiscoveryError;
 use crate::model::{HidDevice, NonHidDevice, ProbeWarning};
@@ -93,7 +93,7 @@ pub struct DpiTelemetry {
 }
 
 /// Active profile storage mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProfileMode {
     Onboard,
     Host,

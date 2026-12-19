@@ -7,12 +7,12 @@ use crate::discovery::{DiscoveredHidEntry, DiscoveryWithGroups, discover_devices
 use crate::model::{DeviceProtocol, NonHidDevice};
 use crate::vendor::VendorRegistry;
 
-enum ResolvedTarget {
+pub(crate) enum ResolvedTarget {
     Hid(DiscoveredHidEntry),
     NonHid(NonHidDevice),
 }
 
-fn resolve_target(
+pub(crate) fn resolve_target(
     target: &str,
     mut discovered: DiscoveryWithGroups,
 ) -> Result<ResolvedTarget, InspectError> {

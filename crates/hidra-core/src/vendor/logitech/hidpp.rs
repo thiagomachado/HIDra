@@ -46,14 +46,36 @@ pub fn is_known_receiver_pid(pid: u16) -> bool {
     )
 }
 
-fn send_and_receive_inner(
-    transport: &mut dyn HidTransport,
+/// Error returned by checked HID++ 2.0 request/reply exchanges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HidppCallError {
+    Transport(TransportError),
+    Hidpp2 { code: u8 },
+    Hidpp1 { code: u8 },
+}
+
+/// Formats a HID++ 2.0 error code (`0xFF` error frame) into a human-readable English message.
+pub(crate) fn format_hidpp2_error(code: u8) -> &'static str {
+    match code {
+        0x01 => "unknown error",
+        0x02 => "invalid argument",
+        0x03 => "out of range",
+        0x04 => "hardware error",
+        0x05 => "Logitech internal error",
+        0x06 => "invalid feature index",
+        0x07 => "invalid function ID",
+        0x08 => "device busy",
+        0x09 => "unsupported",
+        _ => "protocol error",
+    }
+}
+
+fn build_long_frame(
     device_index: u8,
     feature_index: u8,
     function_id: u8,
     params: &[u8],
-    timeout_as_err: bool,
-) -> Result<Option<[u8; LONG_REPORT_LEN]>, TransportError> {
+) -> [u8; LONG_REPORT_LEN] {
     let mut frame = [0u8; LONG_REPORT_LEN];
     frame[0] = REPORT_LONG;
     frame[1] = device_index;
@@ -61,22 +83,24 @@ fn send_and_receive_inner(
     frame[3] = ((function_id & 0x0F) << 4) | (SW_ID & 0x0F);
     let param_len = params.len().min(LONG_REPORT_LEN - 4);
     frame[4..4 + param_len].copy_from_slice(&params[..param_len]);
+    frame
+}
 
-    transport.write(&frame)?;
+fn send_and_receive_core(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feature_index: u8,
+    function_id: u8,
+    params: &[u8],
+) -> Result<Option<[u8; LONG_REPORT_LEN]>, HidppCallError> {
+    let frame = build_long_frame(device_index, feature_index, function_id, params);
+    transport.write(&frame).map_err(HidppCallError::Transport)?;
 
     for _ in 0..MAX_SKIPPED_PACKETS {
         let mut buf = [0u8; LONG_REPORT_LEN];
-        let n = match transport.read_timeout(&mut buf, READ_TIMEOUT_MS) {
-            Ok(n) => n,
-            Err(TransportError::Timeout) => {
-                return if timeout_as_err {
-                    Err(TransportError::Timeout)
-                } else {
-                    Ok(None)
-                };
-            }
-            Err(err) => return Err(err),
-        };
+        let n = transport
+            .read_timeout(&mut buf, READ_TIMEOUT_MS)
+            .map_err(HidppCallError::Transport)?;
 
         let valid_report = (buf[0] == REPORT_SHORT && n >= SHORT_REPORT_LEN)
             || (buf[0] == REPORT_LONG && n >= LONG_REPORT_LEN);
@@ -89,14 +113,14 @@ fn send_and_receive_inner(
                 && (buf[4] >> 4) == (function_id & 0x0F)
                 && (buf[4] & 0x0F) == SW_ID
             {
-                return Ok(None);
+                return Err(HidppCallError::Hidpp2 { code: buf[5] });
             }
             continue;
         }
 
         if buf[2] == 0x8F {
             if buf[3] == feature_index {
-                return Ok(None);
+                return Err(HidppCallError::Hidpp1 { code: buf[5] });
             }
             continue;
         }
@@ -110,6 +134,40 @@ fn send_and_receive_inner(
     }
 
     Ok(None)
+}
+
+fn send_and_receive_inner(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feature_index: u8,
+    function_id: u8,
+    params: &[u8],
+    timeout_as_err: bool,
+) -> Result<Option<[u8; LONG_REPORT_LEN]>, TransportError> {
+    match send_and_receive_core(transport, device_index, feature_index, function_id, params) {
+        Ok(reply) => Ok(reply),
+        Err(HidppCallError::Hidpp2 { .. } | HidppCallError::Hidpp1 { .. }) => Ok(None),
+        Err(HidppCallError::Transport(TransportError::Timeout)) => {
+            if timeout_as_err {
+                Err(TransportError::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
+        Err(HidppCallError::Transport(err)) => Err(err),
+    }
+}
+
+/// Sends a single HID++ 2.0 long request and returns the matching reply or a typed protocol/transport error.
+pub(crate) fn send_and_receive_checked(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feature_index: u8,
+    function_id: u8,
+    params: &[u8],
+) -> Result<[u8; LONG_REPORT_LEN], HidppCallError> {
+    send_and_receive_core(transport, device_index, feature_index, function_id, params)?
+        .ok_or(HidppCallError::Transport(TransportError::Timeout))
 }
 
 /// Sends a single HID++ 2.0 long request and waits for the matching reply, returning `Ok(None)` on timeout.
@@ -574,5 +632,63 @@ mod tests {
             ),
             Err(TransportError::Timeout)
         );
+    }
+
+    #[test]
+    fn send_and_receive_checked_reports_errors_and_skips_foreign_sw_id() {
+        // Normal reply -> Ok(frame)
+        let mut ok_reply = vec![0u8; LONG_REPORT_LEN];
+        ok_reply[0..6].copy_from_slice(&[0x11, 0xff, 0x03, 0x1a, 0x12, 0x34]);
+        let mut transport = MockTransport::new(vec![Ok(ok_reply.clone())]);
+        let reply = send_and_receive_checked(&mut transport, 0xff, 0x03, 0x01, &[0x00]).unwrap();
+        assert_eq!(reply.as_slice(), ok_reply.as_slice());
+
+        // Timeout -> Err(HidppCallError::Transport(TransportError::Timeout))
+        let mut transport = MockTransport::new(vec![]);
+        assert_eq!(
+            send_and_receive_checked(&mut transport, 0xff, 0x03, 0x01, &[]),
+            Err(HidppCallError::Transport(TransportError::Timeout))
+        );
+
+        // HID++ 2.0 errors 0x02, 0x03, 0x08 -> Err(HidppCallError::Hidpp2 { code })
+        for (code, expected_msg) in [
+            (0x02u8, "invalid argument"),
+            (0x03u8, "out of range"),
+            (0x08u8, "device busy"),
+        ] {
+            let mut err_frame = vec![0u8; LONG_REPORT_LEN];
+            err_frame[0..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x03, 0x1a, code]);
+            let mut transport = MockTransport::new(vec![Ok(err_frame)]);
+            assert_eq!(
+                send_and_receive_checked(&mut transport, 0xff, 0x03, 0x01, &[]),
+                Err(HidppCallError::Hidpp2 { code })
+            );
+            assert_eq!(format_hidpp2_error(code), expected_msg);
+        }
+
+        // Remaining format_hidpp2_error mappings
+        assert_eq!(format_hidpp2_error(0x01), "unknown error");
+        assert_eq!(format_hidpp2_error(0x04), "hardware error");
+        assert_eq!(format_hidpp2_error(0x05), "Logitech internal error");
+        assert_eq!(format_hidpp2_error(0x06), "invalid feature index");
+        assert_eq!(format_hidpp2_error(0x07), "invalid function ID");
+        assert_eq!(format_hidpp2_error(0x09), "unsupported");
+        assert_eq!(format_hidpp2_error(0x7F), "protocol error");
+
+        // HID++ 1.0 error 0x8F matching feature_index -> Err(HidppCallError::Hidpp1 { code: buf[5] })
+        let mut hidpp1_err = vec![0u8; SHORT_REPORT_LEN];
+        hidpp1_err.copy_from_slice(&[0x10, 0xff, 0x8f, 0x03, 0x1a, 0x09, 0x00]);
+        let mut transport = MockTransport::new(vec![Ok(hidpp1_err)]);
+        assert_eq!(
+            send_and_receive_checked(&mut transport, 0xff, 0x03, 0x01, &[]),
+            Err(HidppCallError::Hidpp1 { code: 0x09 })
+        );
+
+        // Foreign SW_ID error skipped before matching reply -> Ok(frame)
+        let mut foreign_err = vec![0u8; LONG_REPORT_LEN];
+        foreign_err[0..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x03, 0x15, 0x02]);
+        let mut transport = MockTransport::new(vec![Ok(foreign_err), Ok(ok_reply.clone())]);
+        let reply = send_and_receive_checked(&mut transport, 0xff, 0x03, 0x01, &[0x00]).unwrap();
+        assert_eq!(reply.as_slice(), ok_reply.as_slice());
     }
 }

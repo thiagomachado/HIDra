@@ -10,21 +10,21 @@ use crate::model::ProbeWarning;
 use crate::vendor::logitech::hidpp::{FEATURE_IROOT, LONG_REPORT_LEN, send_and_receive_strict};
 use crate::vendor::logitech::warning_from_transport_error;
 
-const FEATURE_ID_FEATURE_SET: u16 = 0x0001;
+pub(crate) const FEATURE_ID_FEATURE_SET: u16 = 0x0001;
 const FEATURE_ID_DEVICE_FW_VERSION: u16 = 0x0003;
 const FEATURE_ID_BATTERY_STATUS: u16 = 0x1000;
 const FEATURE_ID_UNIFIED_BATTERY: u16 = 0x1004;
-const FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS: u16 = 0x1B04;
-const FEATURE_ID_ADJUSTABLE_DPI: u16 = 0x2201;
-const FEATURE_ID_REPORT_RATE: u16 = 0x8060;
-const FEATURE_ID_EXT_REPORT_RATE: u16 = 0x8061;
+pub(crate) const FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS: u16 = 0x1B04;
+pub(crate) const FEATURE_ID_ADJUSTABLE_DPI: u16 = 0x2201;
+pub(crate) const FEATURE_ID_REPORT_RATE: u16 = 0x8060;
+pub(crate) const FEATURE_ID_EXT_REPORT_RATE: u16 = 0x8061;
 const FEATURE_ID_COLOR_LED_EFFECTS: u16 = 0x8070;
 const FEATURE_ID_RGB_EFFECTS: u16 = 0x8071;
-const FEATURE_ID_ONBOARD_PROFILES: u16 = 0x8100;
+pub(crate) const FEATURE_ID_ONBOARD_PROFILES: u16 = 0x8100;
 
-const MAX_FEATURE_SET_COUNT: u8 = 128;
+pub(crate) const MAX_FEATURE_SET_COUNT: u8 = 128;
 const MAX_FW_ENTITIES: usize = 16;
-const EXT_REPORT_RATES_HZ: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
+pub(crate) const EXT_REPORT_RATES_HZ: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 const FALLBACK_FEATURE_IDS: [u16; 10] = [
     FEATURE_ID_DEVICE_FW_VERSION,
     FEATURE_ID_UNIFIED_BATTERY,
@@ -289,7 +289,7 @@ fn inspect_firmware(session: &mut QuerySession<'_>, features: &HashMap<u16, u8>)
     }
 }
 
-fn parse_dpi_list(
+pub(crate) fn parse_dpi_list(
     reply: &[u8; LONG_REPORT_LEN],
 ) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u16>) {
     let mut words = Vec::with_capacity(7);
