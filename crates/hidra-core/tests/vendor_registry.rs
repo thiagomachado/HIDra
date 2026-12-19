@@ -1,13 +1,11 @@
 use hidra_core::backend::{DiscoveryError, HidBackend, HidTransport, TransportError};
+use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
 use hidra_core::capabilities::{DeviceCapability, DeviceTelemetry, InspectionDetails, ProfileMode};
 use hidra_core::model::{
     DeviceProtocol, DeviceType, GENERIC_NON_HID_STATUS, HidDevice, HidInterfaceInfo,
     PhysicalDeviceGroup, UsbNonHidInfo,
 };
-use hidra_core::session::{
-    ButtonInfo, ConfigChange, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, SessionError,
-    StructuredSnapshot,
-};
+use hidra_core::session::{ButtonInfo, ConfigChange, SessionError};
 use hidra_core::vendor::eightbitdo::EIGHTBITDO_VENDOR_ID;
 use hidra_core::vendor::{VendorDriver, VendorRegistry, VendorSessionSnapshot};
 

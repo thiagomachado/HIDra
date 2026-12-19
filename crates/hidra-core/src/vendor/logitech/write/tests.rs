@@ -2,9 +2,9 @@ use rstest::rstest;
 
 use super::*;
 use crate::backend::TransportError;
+use crate::backup::{ButtonMappingState, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
 use crate::capabilities::{DeviceCapability, DpiTelemetry, ProfileMode, ProfileSummary};
 use crate::model::{DeviceProtocol, DeviceType};
-use crate::session::{ButtonMappingState, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
 use crate::test_support::{MockTransport, hidpp_reply, hidpp2_error};
 use crate::vendor::logitech::hidpp::FEATURE_IROOT;
 use crate::vendor::logitech::inspect::{

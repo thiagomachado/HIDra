@@ -1,4 +1,5 @@
 use hidra_core::backend::TransportError;
+use hidra_core::backup::BackupKind;
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
     FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode, ProfileSummary,
@@ -7,8 +8,8 @@ use hidra_core::model::{
     DeviceProtocol, DeviceType, DiscoveryResult, HidDevice, NonHidDevice, ProbeWarning,
 };
 use hidra_core::session::{
-    BackupKind, BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange,
-    RestoreReport, SessionError,
+    BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, RestoreReport,
+    SessionError,
 };
 
 const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Run `make release` (or grant capabilities via `sudo setcap cap_dac_override+ep <binary>`, or run with elevated privileges) to enable full device queries.";

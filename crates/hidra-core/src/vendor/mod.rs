@@ -2,9 +2,10 @@ pub mod eightbitdo;
 pub mod logitech;
 
 use crate::backend::HidBackend;
+use crate::backup::DeviceSnapshot;
 use crate::capabilities::InspectionDetails;
 use crate::model::{HidDevice, NonHidDevice, PhysicalDeviceGroup, UsbNonHidInfo};
-use crate::session::{ButtonInfo, ConfigChange, DeviceSnapshot, SessionError};
+use crate::session::{ButtonInfo, ConfigChange, SessionError};
 
 /// Result returned by [`VendorDriver::capture_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]

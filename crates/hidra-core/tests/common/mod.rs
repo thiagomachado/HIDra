@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hidra_core::backend::{
     DiscoveryError, HidBackend, HidTransport, NonHidBackend, TransportError,
 };
-use hidra_core::capabilities::ProfileMode;
-use hidra_core::model::{HidInterfaceInfo, UsbNonHidInfo};
-use hidra_core::session::{
+use hidra_core::backup::{
     ButtonMappingState, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
 };
+use hidra_core::capabilities::ProfileMode;
+use hidra_core::model::{HidInterfaceInfo, UsbNonHidInfo};
 
 const LONG_REPORT_LEN: usize = 20;
 

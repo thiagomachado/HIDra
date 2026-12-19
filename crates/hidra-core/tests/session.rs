@@ -8,6 +8,10 @@ use rstest::{fixture, rstest};
 
 use common::{StubHidBackend, StubNonHidBackend, TempTestDir, sample_snapshot};
 use hidra_core::backend::{HidBackend, TransportError};
+use hidra_core::backup::{
+    BackupEntry, BackupError, BackupKind, BackupStore, ButtonMappingState, DeviceSnapshot,
+    FsBackupStore, RestoreSource, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot, VendorBlobSnapshot,
+};
 use hidra_core::capabilities::{
     DeviceCapability, DeviceTelemetry, InspectError, InspectionDetails, ProfileMode,
 };
@@ -16,9 +20,7 @@ use hidra_core::model::{
     UsbNonHidInfo,
 };
 use hidra_core::session::{
-    BackupEntry, BackupError, BackupKind, BackupStore, ButtonInfo, ButtonMappingState,
-    ConfigChange, ConfigSession, DeviceSnapshot, FsBackupStore, RestoreSource, RollbackOutcome,
-    SNAPSHOT_SCHEMA_VERSION, SessionError, StructuredSnapshot, VendorBlobSnapshot,
+    ButtonInfo, ConfigChange, ConfigSession, RollbackOutcome, SessionError,
     list_device_backups_with, list_device_buttons_with, resolve_button_spec,
     restore_device_config_with, run_device_changes_with,
 };

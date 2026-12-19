@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use hidra_core::backend::TransportError;
+use hidra_core::backup::{BackupEntry, BackupKind, SNAPSHOT_SCHEMA_VERSION};
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
     DeviceTelemetry, DpiTelemetry, FirmwareComponent, FirmwareEntityType, FirmwareInfo,
@@ -10,8 +11,8 @@ use hidra_core::model::{
     DeviceProtocol, DeviceType, DiscoveryResult, HidDevice, NonHidDevice, ProbeWarning,
 };
 use hidra_core::session::{
-    BackupEntry, BackupKind, BackupListReport, ButtonInfo, ButtonListReport, CommitReport,
-    ConfigChange, RestoreReport, SNAPSHOT_SCHEMA_VERSION, SessionError,
+    BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, RestoreReport,
+    SessionError,
 };
 use rstest::rstest;
 
