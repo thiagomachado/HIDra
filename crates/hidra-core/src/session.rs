@@ -1,17 +1,27 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::Write;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::TransportError;
-use crate::capabilities::{InspectError, ProfileMode};
+use crate::backend::{
+    HidBackend, HidapiBackend, NonHidBackend, TransportError, default_non_hid_backend,
+};
+use crate::capabilities::{DeviceCapability, InspectError, InspectionDetails, ProfileMode};
+use crate::discovery::{DiscoveredHidEntry, discover_devices_with_groups};
+use crate::inspect::{ResolvedTarget, resolve_target};
+use crate::model::{DeviceProtocol, HidDevice, ProbeWarning};
+use crate::vendor::VendorRegistry;
 
 /// Schema version written into every [`DeviceSnapshot`] JSON backup.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+const ONBOARD_RUNTIME_NOTE: &str = "Device is in Onboard mode; runtime DPI/polling-rate changes are volatile and may reset when switching profiles or power-cycling.";
+const ONBOARD_BUTTON_NOTE: &str = "Device is in Onboard mode; button remapping may be ignored until Host mode is active (run 'hidra profile mode <id> host').";
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -532,6 +542,668 @@ fn resolve_backup_root(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Result<Path
     Err(BackupError::UnavailableRoot)
 }
 
+enum RefOrOwned<'a, T: ?Sized> {
+    Borrowed(&'a T),
+    Owned(Box<T>),
+}
+
+impl<T: ?Sized> Deref for RefOrOwned<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
+/// Stateless transactional orchestrator for validating, backing up, applying, and rolling back
+/// device configuration changes without holding HID handles open between calls.
+pub struct ConfigSession<'a> {
+    entry: DiscoveredHidEntry,
+    details: InspectionDetails,
+    initial_snapshot: DeviceSnapshot,
+    buttons: Vec<ButtonInfo>,
+    pending: Vec<ConfigChange>,
+    committed: bool,
+    last_backup_path: Option<PathBuf>,
+    hid_backend: RefOrOwned<'a, dyn HidBackend + 'a>,
+    registry: RefOrOwned<'a, VendorRegistry>,
+    backup_store: RefOrOwned<'a, dyn BackupStore + 'a>,
+}
+
+impl std::fmt::Debug for ConfigSession<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigSession")
+            .field("device_id", &self.entry.device.id)
+            .field("pending", &self.pending)
+            .field("committed", &self.committed)
+            .field("last_backup_path", &self.last_backup_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfigSession<'static> {
+    /// Opens a configuration session for `target` using platform backends, the default vendor
+    /// driver registry, and the default [`FsBackupStore`].
+    pub fn begin(target: &str) -> Result<ConfigSession<'static>, SessionError> {
+        let hid_backend = HidapiBackend::new().map_err(InspectError::from)?;
+        let non_hid_backend = default_non_hid_backend();
+        let registry = VendorRegistry::default();
+        let backup_store = FsBackupStore::open_default()?;
+        Self::begin_inner(
+            target,
+            RefOrOwned::Owned(Box::new(hid_backend)),
+            non_hid_backend.as_ref(),
+            RefOrOwned::Owned(Box::new(registry)),
+            RefOrOwned::Owned(Box::new(backup_store)),
+        )
+    }
+}
+
+impl<'a> ConfigSession<'a> {
+    /// Opens a configuration session for `target` using the supplied backends, registry, and
+    /// backup store.
+    pub fn begin_with(
+        target: &str,
+        hid_backend: &'a dyn HidBackend,
+        non_hid_backend: &dyn NonHidBackend,
+        registry: &'a VendorRegistry,
+        backup_store: &'a dyn BackupStore,
+    ) -> Result<Self, SessionError> {
+        Self::begin_inner(
+            target,
+            RefOrOwned::Borrowed(hid_backend),
+            non_hid_backend,
+            RefOrOwned::Borrowed(registry),
+            RefOrOwned::Borrowed(backup_store),
+        )
+    }
+
+    fn begin_inner(
+        target: &str,
+        hid_backend: RefOrOwned<'a, dyn HidBackend + 'a>,
+        non_hid_backend: &dyn NonHidBackend,
+        registry: RefOrOwned<'a, VendorRegistry>,
+        backup_store: RefOrOwned<'a, dyn BackupStore + 'a>,
+    ) -> Result<Self, SessionError> {
+        let entry = resolve_writable_hid_entry(target, &*hid_backend, non_hid_backend, &registry)?;
+        let captured = registry.capture_snapshot(&entry.device, &entry.group, &*hid_backend)?;
+        Ok(Self {
+            entry,
+            details: captured.details,
+            initial_snapshot: captured.snapshot,
+            buttons: captured.buttons,
+            pending: Vec::new(),
+            committed: false,
+            last_backup_path: None,
+            hid_backend,
+            registry,
+            backup_store,
+        })
+    }
+
+    /// Returns the resolved logical HID device for this session.
+    pub fn device(&self) -> &HidDevice {
+        &self.entry.device
+    }
+
+    /// Returns the capabilities captured when this session began.
+    pub fn capabilities(&self) -> &[DeviceCapability] {
+        &self.details.capabilities
+    }
+
+    /// Returns the button descriptors captured when this session began.
+    pub fn buttons(&self) -> &[ButtonInfo] {
+        &self.buttons
+    }
+
+    /// Returns the initial device snapshot captured when this session began.
+    pub fn initial_snapshot(&self) -> &DeviceSnapshot {
+        &self.initial_snapshot
+    }
+
+    /// Returns the validated pending configuration changes queued for commit.
+    pub fn pending_changes(&self) -> &[ConfigChange] {
+        &self.pending
+    }
+
+    /// Validates `change` against captured capabilities/buttons and queues it, replacing any
+    /// earlier pending change with the same logical key.
+    pub fn apply(&mut self, change: ConfigChange) -> Result<(), SessionError> {
+        if self.committed {
+            return Err(SessionError::AlreadyCommitted);
+        }
+        validate_change(&change, &self.details.capabilities, &self.buttons)?;
+        if let Some(existing) = self
+            .pending
+            .iter_mut()
+            .find(|c| same_change_key(c, &change))
+        {
+            *existing = change;
+        } else {
+            self.pending.push(change);
+        }
+        Ok(())
+    }
+
+    /// Persists the initial snapshot to the backup store strictly before writing pending changes
+    /// to hardware, automatically rolling back on write errors.
+    pub fn commit(&mut self) -> Result<CommitReport, SessionError> {
+        if self.committed {
+            return Err(SessionError::AlreadyCommitted);
+        }
+        if self.pending.is_empty() {
+            return Err(SessionError::NoPendingChanges);
+        }
+
+        let backup_path = self.backup_store.save(&self.initial_snapshot)?;
+        match self.registry.apply_changes(
+            &self.entry.device,
+            &self.entry.group,
+            &self.pending,
+            &*self.hid_backend,
+        ) {
+            Ok(mut notes) => {
+                let applied_changes = std::mem::take(&mut self.pending);
+                self.committed = true;
+                self.last_backup_path = Some(backup_path.clone());
+                append_onboard_notes(
+                    &mut notes,
+                    self.initial_snapshot.structured.profile_mode,
+                    &applied_changes,
+                );
+                Ok(CommitReport {
+                    device_id: self.entry.device.id.clone(),
+                    backup_path,
+                    applied_changes,
+                    notes,
+                })
+            }
+            Err(err) => {
+                let rollback_res = self.registry.restore_snapshot(
+                    &self.entry.device,
+                    &self.entry.group,
+                    &self.initial_snapshot,
+                    &*self.hid_backend,
+                );
+                match rollback_res {
+                    Ok(_) => Err(SessionError::CommitRolledBack {
+                        cause: err.to_string(),
+                        backup_path,
+                    }),
+                    Err(rb_err) => Err(SessionError::CommitRollbackFailed {
+                        cause: err.to_string(),
+                        rollback_cause: rb_err.to_string(),
+                        backup_path,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Discards pending changes before commit, or restores the initial snapshot after commit.
+    pub fn rollback(&mut self) -> Result<RollbackOutcome, SessionError> {
+        if !self.committed {
+            let count = self.pending.len();
+            self.pending.clear();
+            return Ok(RollbackOutcome::DiscardedPending { count });
+        }
+
+        self.registry.restore_snapshot(
+            &self.entry.device,
+            &self.entry.group,
+            &self.initial_snapshot,
+            &*self.hid_backend,
+        )?;
+        self.committed = false;
+        Ok(RollbackOutcome::RestoredSnapshot {
+            backup_path: self.last_backup_path.clone(),
+        })
+    }
+}
+
+fn resolve_writable_hid_entry(
+    target: &str,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+) -> Result<DiscoveredHidEntry, SessionError> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(InspectError::NotFound {
+            target: String::new(),
+        }
+        .into());
+    }
+
+    let discovered = discover_devices_with_groups(hid_backend, non_hid_backend, registry)
+        .map_err(InspectError::from)?;
+    match resolve_target(target, discovered)? {
+        ResolvedTarget::NonHid(dev) => Err(SessionError::ReadOnlyDevice { id: dev.id }),
+        ResolvedTarget::Hid(entry) => {
+            if !matches!(entry.device.protocol, DeviceProtocol::Vendor { .. }) {
+                if entry.device.warning == Some(ProbeWarning::PermissionDenied) {
+                    return Err(SessionError::Transport(TransportError::PermissionDenied));
+                }
+                return Err(SessionError::UnsupportedDevice {
+                    id: entry.device.id,
+                });
+            }
+            Ok(entry)
+        }
+    }
+}
+
+fn validate_change(
+    change: &ConfigChange,
+    capabilities: &[DeviceCapability],
+    buttons: &[ButtonInfo],
+) -> Result<(), SessionError> {
+    match change {
+        ConfigChange::SetDpi { dpi } => {
+            let Some(DeviceCapability::Dpi {
+                min,
+                max,
+                step,
+                presets,
+            }) = capabilities
+                .iter()
+                .find(|cap| matches!(cap, DeviceCapability::Dpi { .. }))
+            else {
+                return Err(SessionError::ValidationFailed {
+                    reason: "device does not support DPI configuration".to_string(),
+                });
+            };
+            if *dpi == 0 {
+                return Err(SessionError::ValidationFailed {
+                    reason: "DPI value must be greater than 0".to_string(),
+                });
+            }
+            if !presets.is_empty() {
+                if !presets.contains(dpi) {
+                    return Err(SessionError::ValidationFailed {
+                        reason: format!("DPI {dpi} is not one of supported presets: {presets:?}"),
+                    });
+                }
+                return Ok(());
+            }
+            if let Some(min_dpi) = min
+                && dpi < min_dpi
+            {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!("DPI {dpi} is below minimum {min_dpi}"),
+                });
+            }
+            if let Some(max_dpi) = max
+                && dpi > max_dpi
+            {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!("DPI {dpi} exceeds maximum {max_dpi}"),
+                });
+            }
+            if let Some(step_dpi) = step
+                && *step_dpi > 0
+            {
+                let base = min.unwrap_or(0);
+                if !(dpi - base).is_multiple_of(*step_dpi) {
+                    return Err(SessionError::ValidationFailed {
+                        reason: format!(
+                            "DPI {dpi} is not aligned to step {step_dpi} from base {base}"
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        ConfigChange::SetPollingRate { hz } => {
+            let Some(DeviceCapability::PollingRate { supported_hz }) = capabilities
+                .iter()
+                .find(|cap| matches!(cap, DeviceCapability::PollingRate { .. }))
+            else {
+                return Err(SessionError::ValidationFailed {
+                    reason: "device does not support polling rate configuration".to_string(),
+                });
+            };
+            if supported_hz.is_empty() || !supported_hz.contains(hz) {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!(
+                        "polling rate {hz} Hz is not supported (available: {supported_hz:?})"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        ConfigChange::SwitchProfileSlot { slot } => {
+            let Some(DeviceCapability::OnboardProfiles { slot_count }) = capabilities
+                .iter()
+                .find(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. }))
+            else {
+                return Err(SessionError::ValidationFailed {
+                    reason: "device does not support onboard profile slots".to_string(),
+                });
+            };
+            if *slot == 0 {
+                return Err(SessionError::ValidationFailed {
+                    reason: "profile slot must be at least 1".to_string(),
+                });
+            }
+            if let Some(count) = slot_count
+                && slot > count
+            {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!("profile slot {slot} exceeds available slot count {count}"),
+                });
+            }
+            Ok(())
+        }
+        ConfigChange::SetProfileMode { mode } => {
+            if !capabilities
+                .iter()
+                .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. }))
+            {
+                return Err(SessionError::ValidationFailed {
+                    reason: "device does not support onboard profile mode switching".to_string(),
+                });
+            }
+            match mode {
+                ProfileMode::Onboard | ProfileMode::Host => Ok(()),
+                ProfileMode::Unknown(raw) => Err(SessionError::ValidationFailed {
+                    reason: format!("unsupported profile mode: Unknown({raw})"),
+                }),
+            }
+        }
+        ConfigChange::RemapButton {
+            source_cid,
+            target_cid,
+        } => {
+            ensure_button_mapping_capability(capabilities)?;
+            if *target_cid == 0 {
+                return Err(SessionError::ValidationFailed {
+                    reason: "target button CID cannot be 0".to_string(),
+                });
+            }
+            let source = find_remappable_source(*source_cid, buttons)?;
+            let Some(target) = buttons.iter().find(|b| b.cid == *target_cid) else {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!("target button 0x{target_cid:04x} was not found on device"),
+                });
+            };
+            if source.group_mask != 0 && target.group != 0 {
+                let allowed =
+                    target.group <= 8 && (source.group_mask & (1u8 << (target.group - 1))) != 0;
+                if !allowed {
+                    return Err(SessionError::ValidationFailed {
+                        reason: format!(
+                            "button 0x{source_cid:04x} (group_mask=0x{:02x}) cannot be remapped to target 0x{target_cid:04x} (group={})",
+                            source.group_mask, target.group
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        ConfigChange::ResetButton { source_cid } => {
+            ensure_button_mapping_capability(capabilities)?;
+            find_remappable_source(*source_cid, buttons)?;
+            Ok(())
+        }
+    }
+}
+
+fn ensure_button_mapping_capability(capabilities: &[DeviceCapability]) -> Result<(), SessionError> {
+    if capabilities
+        .iter()
+        .any(|cap| matches!(cap, DeviceCapability::ButtonMapping))
+    {
+        Ok(())
+    } else {
+        Err(SessionError::ValidationFailed {
+            reason: "device does not support button mapping".to_string(),
+        })
+    }
+}
+
+fn find_remappable_source(
+    source_cid: u16,
+    buttons: &[ButtonInfo],
+) -> Result<&ButtonInfo, SessionError> {
+    let Some(source) = buttons.iter().find(|b| b.cid == source_cid) else {
+        return Err(SessionError::ValidationFailed {
+            reason: format!("source button 0x{source_cid:04x} was not found on device"),
+        });
+    };
+    if !source.remappable {
+        return Err(SessionError::ValidationFailed {
+            reason: format!("button 0x{source_cid:04x} is not remappable"),
+        });
+    }
+    Ok(source)
+}
+
+fn same_change_key(a: &ConfigChange, b: &ConfigChange) -> bool {
+    match (a, b) {
+        (ConfigChange::SetDpi { .. }, ConfigChange::SetDpi { .. })
+        | (ConfigChange::SetPollingRate { .. }, ConfigChange::SetPollingRate { .. })
+        | (ConfigChange::SwitchProfileSlot { .. }, ConfigChange::SwitchProfileSlot { .. })
+        | (ConfigChange::SetProfileMode { .. }, ConfigChange::SetProfileMode { .. }) => true,
+        (
+            ConfigChange::RemapButton { source_cid: a, .. }
+            | ConfigChange::ResetButton { source_cid: a },
+            ConfigChange::RemapButton { source_cid: b, .. }
+            | ConfigChange::ResetButton { source_cid: b },
+        ) => a == b,
+        _ => false,
+    }
+}
+
+fn append_onboard_notes(
+    notes: &mut Vec<String>,
+    initial_mode: Option<ProfileMode>,
+    changes: &[ConfigChange],
+) {
+    if initial_mode != Some(ProfileMode::Onboard) {
+        return;
+    }
+    let switching_to_host = changes.iter().any(|c| {
+        matches!(
+            c,
+            ConfigChange::SetProfileMode {
+                mode: ProfileMode::Host
+            }
+        )
+    });
+    if switching_to_host {
+        return;
+    }
+    if changes.iter().any(|c| {
+        matches!(
+            c,
+            ConfigChange::SetDpi { .. } | ConfigChange::SetPollingRate { .. }
+        )
+    }) {
+        notes.push(ONBOARD_RUNTIME_NOTE.to_string());
+    }
+    if changes.iter().any(|c| {
+        matches!(
+            c,
+            ConfigChange::RemapButton { .. } | ConfigChange::ResetButton { .. }
+        )
+    }) {
+        notes.push(ONBOARD_BUTTON_NOTE.to_string());
+    }
+}
+
+/// Begins a session, queues `changes`, and commits them using the supplied backends, registry,
+/// and backup store.
+pub fn run_device_changes_with(
+    target: &str,
+    changes: &[ConfigChange],
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+    backup_store: &dyn BackupStore,
+) -> Result<CommitReport, SessionError> {
+    let mut session =
+        ConfigSession::begin_with(target, hid_backend, non_hid_backend, registry, backup_store)?;
+    for change in changes {
+        session.apply(change.clone())?;
+    }
+    session.commit()
+}
+
+/// Begins a session, queues `changes`, and commits them using platform backends and the default
+/// vendor registry and backup store.
+pub fn run_device_changes(
+    target: &str,
+    changes: &[ConfigChange],
+) -> Result<CommitReport, SessionError> {
+    let hid_backend = HidapiBackend::new().map_err(InspectError::from)?;
+    let non_hid_backend = default_non_hid_backend();
+    let registry = VendorRegistry::default();
+    let backup_store = FsBackupStore::open_default()?;
+    run_device_changes_with(
+        target,
+        changes,
+        &hid_backend,
+        non_hid_backend.as_ref(),
+        &registry,
+        &backup_store,
+    )
+}
+
+/// Lists buttons for `target` using the supplied backends and vendor registry.
+pub fn list_device_buttons_with(
+    target: &str,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+) -> Result<ButtonListReport, SessionError> {
+    let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
+    let buttons = registry.list_buttons(&entry.device, &entry.group, hid_backend)?;
+    Ok(ButtonListReport {
+        device_id: entry.device.id,
+        buttons,
+    })
+}
+
+/// Lists buttons for `target` using platform backends and the default vendor registry.
+pub fn list_device_buttons(target: &str) -> Result<ButtonListReport, SessionError> {
+    let hid_backend = HidapiBackend::new().map_err(InspectError::from)?;
+    let non_hid_backend = default_non_hid_backend();
+    let registry = VendorRegistry::default();
+    list_device_buttons_with(target, &hid_backend, non_hid_backend.as_ref(), &registry)
+}
+
+/// Lists backups for `target` using the supplied backends, registry, and backup store.
+/// Falls back to treating `target` as a canonical device ID when the device is offline.
+pub fn list_device_backups_with(
+    target: &str,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+    backup_store: &dyn BackupStore,
+) -> Result<BackupListReport, SessionError> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(InspectError::NotFound {
+            target: String::new(),
+        }
+        .into());
+    }
+
+    let discovered = discover_devices_with_groups(hid_backend, non_hid_backend, registry)
+        .map_err(InspectError::from)?;
+    let device_id = match resolve_target(target, discovered) {
+        Ok(ResolvedTarget::Hid(entry)) => entry.device.id,
+        Ok(ResolvedTarget::NonHid(dev)) => dev.id,
+        Err(InspectError::NotFound { .. }) => target.to_string(),
+        Err(err) => return Err(err.into()),
+    };
+
+    let backups = backup_store.list(&device_id)?;
+    Ok(BackupListReport { device_id, backups })
+}
+
+/// Lists backups for `target` using platform backends, the default vendor registry, and the
+/// default [`FsBackupStore`].
+pub fn list_device_backups(target: &str) -> Result<BackupListReport, SessionError> {
+    let hid_backend = HidapiBackend::new().map_err(InspectError::from)?;
+    let non_hid_backend = default_non_hid_backend();
+    let registry = VendorRegistry::default();
+    let backup_store = FsBackupStore::open_default()?;
+    list_device_backups_with(
+        target,
+        &hid_backend,
+        non_hid_backend.as_ref(),
+        &registry,
+        &backup_store,
+    )
+}
+
+/// Restores `target` from `backup_path` (or the latest stored backup when `None`) after saving
+/// a fresh safety backup of the current device state.
+pub fn restore_device_config_with(
+    target: &str,
+    backup_path: Option<&Path>,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+    backup_store: &dyn BackupStore,
+) -> Result<RestoreReport, SessionError> {
+    let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
+    let (restored_from, snapshot) = match backup_path {
+        Some(path) => (path.to_path_buf(), backup_store.load(path)?),
+        None => {
+            let latest = backup_store.latest(&entry.device.id)?;
+            let loaded = backup_store.load(&latest.path)?;
+            (latest.path, loaded)
+        }
+    };
+
+    if snapshot.vendor_id != entry.device.vendor_id
+        || snapshot.product_id != entry.device.product_id
+    {
+        return Err(SessionError::BackupDeviceMismatch {
+            backup_vid: snapshot.vendor_id,
+            backup_pid: snapshot.product_id,
+            device_vid: entry.device.vendor_id,
+            device_pid: entry.device.product_id,
+        });
+    }
+
+    let current = registry.capture_snapshot(&entry.device, &entry.group, hid_backend)?;
+    let safety_backup_path = backup_store.save(&current.snapshot)?;
+    let notes = registry.restore_snapshot(&entry.device, &entry.group, &snapshot, hid_backend)?;
+    Ok(RestoreReport {
+        device_id: entry.device.id,
+        restored_from,
+        safety_backup_path,
+        notes,
+    })
+}
+
+/// Restores `target` from `backup_path` (or the latest stored backup when `None`) using platform
+/// backends, the default vendor registry, and the default [`FsBackupStore`].
+pub fn restore_device_config(
+    target: &str,
+    backup_path: Option<&Path>,
+) -> Result<RestoreReport, SessionError> {
+    let hid_backend = HidapiBackend::new().map_err(InspectError::from)?;
+    let non_hid_backend = default_non_hid_backend();
+    let registry = VendorRegistry::default();
+    let backup_store = FsBackupStore::open_default()?;
+    restore_device_config_with(
+        target,
+        backup_path,
+        &hid_backend,
+        non_hid_backend.as_ref(),
+        &registry,
+        &backup_store,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +1490,1180 @@ mod tests {
         assert_eq!(listed[2].path, base);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    mod session_orchestration {
+        use super::*;
+        use crate::backend::{DiscoveryError, HidBackend, HidTransport, NonHidBackend};
+        use crate::capabilities::{DeviceCapability, DeviceTelemetry, InspectionDetails};
+        use crate::model::{
+            DeviceProtocol, DeviceType, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup,
+            ProbeWarning, UsbNonHidInfo,
+        };
+        use crate::vendor::{VendorDriver, VendorRegistry, VendorSessionSnapshot};
+        use std::sync::{Arc, Mutex};
+
+        const VENDOR_ID: u16 = 0x1234;
+        const PRODUCT_ID: u16 = 0x5678;
+        const DEVICE_ID: &str = "1234:5678@usb-1";
+
+        #[derive(Clone)]
+        struct RecordingBackupStore {
+            events: Arc<Mutex<Vec<String>>>,
+            saved: Arc<Mutex<Vec<(PathBuf, DeviceSnapshot)>>>,
+            save_error: Option<BackupError>,
+        }
+
+        impl RecordingBackupStore {
+            fn new(events: Arc<Mutex<Vec<String>>>) -> Self {
+                Self {
+                    events,
+                    saved: Arc::new(Mutex::new(Vec::new())),
+                    save_error: None,
+                }
+            }
+
+            fn with_save_error(events: Arc<Mutex<Vec<String>>>, err: BackupError) -> Self {
+                Self {
+                    events,
+                    saved: Arc::new(Mutex::new(Vec::new())),
+                    save_error: Some(err),
+                }
+            }
+
+            fn seed(&self, path: PathBuf, snapshot: DeviceSnapshot) {
+                self.saved.lock().unwrap().push((path, snapshot));
+            }
+        }
+
+        impl BackupStore for RecordingBackupStore {
+            fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError> {
+                self.events.lock().unwrap().push("backup.save".to_string());
+                if let Some(err) = &self.save_error {
+                    return Err(err.clone());
+                }
+                let mut saved = self.saved.lock().unwrap();
+                let path = PathBuf::from(format!("/backups/snap-{}.json", saved.len() + 1));
+                saved.push((path.clone(), snapshot.clone()));
+                Ok(path)
+            }
+
+            fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError> {
+                self.saved
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, s)| s.clone())
+                    .ok_or_else(|| BackupError::Io {
+                        path: path.to_path_buf(),
+                        message: "not found".to_string(),
+                    })
+            }
+
+            fn latest(&self, device_id: &str) -> Result<BackupEntry, BackupError> {
+                self.list(device_id)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| BackupError::NotFound {
+                        device_id: device_id.to_string(),
+                    })
+            }
+
+            fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError> {
+                let saved = self.saved.lock().unwrap();
+                Ok(saved
+                    .iter()
+                    .rev()
+                    .filter(|(_, s)| s.device_id == device_id)
+                    .map(|(p, s)| BackupEntry {
+                        path: p.clone(),
+                        device_id: s.device_id.clone(),
+                        captured_at: s.captured_at.clone(),
+                        schema_version: s.schema_version,
+                    })
+                    .collect())
+            }
+        }
+
+        struct FakeWriteDriver {
+            events: Arc<Mutex<Vec<String>>>,
+            capabilities: Vec<DeviceCapability>,
+            buttons: Vec<ButtonInfo>,
+            profile_mode: Option<ProfileMode>,
+            apply_error: Option<SessionError>,
+            restore_error: Option<SessionError>,
+            restored_snapshots: Arc<Mutex<Vec<DeviceSnapshot>>>,
+            applied_batches: Arc<Mutex<Vec<Vec<ConfigChange>>>>,
+        }
+
+        impl FakeWriteDriver {
+            fn new(events: Arc<Mutex<Vec<String>>>) -> Self {
+                Self {
+                    events,
+                    capabilities: vec![
+                        DeviceCapability::Dpi {
+                            min: Some(100),
+                            max: Some(32000),
+                            step: Some(50),
+                            presets: vec![],
+                        },
+                        DeviceCapability::PollingRate {
+                            supported_hz: vec![125, 250, 500, 1000],
+                        },
+                        DeviceCapability::OnboardProfiles {
+                            slot_count: Some(5),
+                        },
+                        DeviceCapability::ButtonMapping,
+                    ],
+                    buttons: vec![
+                        ButtonInfo {
+                            cid: 0x0050,
+                            name: Some("left-click".to_string()),
+                            task_id: None,
+                            remappable: false,
+                            group: 1,
+                            group_mask: 0x01,
+                            reporting_flags: 0,
+                            remapped_to: None,
+                        },
+                        ButtonInfo {
+                            cid: 0x0053,
+                            name: Some("back".to_string()),
+                            task_id: None,
+                            remappable: true,
+                            group: 2,
+                            group_mask: 0x03, // groups 1 and 2
+                            reporting_flags: 0x10,
+                            remapped_to: None,
+                        },
+                        ButtonInfo {
+                            cid: 0x0056,
+                            name: Some("forward".to_string()),
+                            task_id: None,
+                            remappable: true,
+                            group: 2,
+                            group_mask: 0x02, // group 2 only
+                            reporting_flags: 0x20,
+                            remapped_to: None,
+                        },
+                        ButtonInfo {
+                            cid: 0x0099,
+                            name: Some("dpi-switch".to_string()),
+                            task_id: None,
+                            remappable: true,
+                            group: 3,
+                            group_mask: 0x04,
+                            reporting_flags: 0,
+                            remapped_to: None,
+                        },
+                        ButtonInfo {
+                            cid: 0x00aa,
+                            name: Some("ungrouped".to_string()),
+                            task_id: None,
+                            remappable: true,
+                            group: 0,
+                            group_mask: 0,
+                            reporting_flags: 0,
+                            remapped_to: None,
+                        },
+                    ],
+                    profile_mode: Some(ProfileMode::Host),
+                    apply_error: None,
+                    restore_error: None,
+                    restored_snapshots: Arc::new(Mutex::new(Vec::new())),
+                    applied_batches: Arc::new(Mutex::new(Vec::new())),
+                }
+            }
+        }
+
+        impl VendorDriver for FakeWriteDriver {
+            fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                group.vendor_id == VENDOR_ID && group.product_id == PRODUCT_ID
+            }
+
+            fn probe(
+                &self,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Option<Vec<HidDevice>> {
+                Some(vec![HidDevice {
+                    id: String::new(),
+                    manufacturer: "Acme".to_string(),
+                    model: "Pro Mouse".to_string(),
+                    vendor_id: VENDOR_ID,
+                    product_id: PRODUCT_ID,
+                    protocol: DeviceProtocol::Vendor {
+                        name: "FakeProto".to_string(),
+                        version: Some("1.0".to_string()),
+                    },
+                    device_type: Some(DeviceType::Mouse),
+                    slot: None,
+                    path: "/dev/hidraw0".to_string(),
+                    warning: None,
+                }])
+            }
+
+            fn list_buttons(
+                &self,
+                _device: &HidDevice,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Result<Vec<ButtonInfo>, SessionError> {
+                self.events.lock().unwrap().push("list_buttons".to_string());
+                Ok(self.buttons.clone())
+            }
+
+            fn capture_snapshot(
+                &self,
+                device: &HidDevice,
+                _group: &PhysicalDeviceGroup,
+                _backend: &dyn HidBackend,
+            ) -> Result<VendorSessionSnapshot, SessionError> {
+                self.events.lock().unwrap().push("capture".to_string());
+                Ok(VendorSessionSnapshot {
+                    details: InspectionDetails {
+                        capabilities: self.capabilities.clone(),
+                        telemetry: DeviceTelemetry::default(),
+                        warnings: vec![],
+                    },
+                    snapshot: DeviceSnapshot {
+                        schema_version: SNAPSHOT_SCHEMA_VERSION,
+                        device_id: device.id.clone(),
+                        vendor_id: device.vendor_id,
+                        product_id: device.product_id,
+                        manufacturer: device.manufacturer.clone(),
+                        model: device.model.clone(),
+                        captured_at: "2026-12-19T14:00:00.000Z".to_string(),
+                        structured: StructuredSnapshot {
+                            dpi: Some(800),
+                            polling_rate_hz: Some(1000),
+                            active_profile_slot: Some(1),
+                            profile_mode: self.profile_mode,
+                            buttons: vec![ButtonMappingState {
+                                cid: 0x0056,
+                                reporting_flags: 0x20,
+                                remapped_to: None,
+                            }],
+                        },
+                        vendor_blob: None,
+                    },
+                    buttons: self.buttons.clone(),
+                })
+            }
+
+            fn apply_changes(
+                &self,
+                _device: &HidDevice,
+                _group: &PhysicalDeviceGroup,
+                changes: &[ConfigChange],
+                _backend: &dyn HidBackend,
+            ) -> Result<Vec<String>, SessionError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push("apply_changes".to_string());
+                self.applied_batches.lock().unwrap().push(changes.to_vec());
+                if let Some(err) = &self.apply_error {
+                    return Err(err.clone());
+                }
+                Ok(vec![])
+            }
+
+            fn restore_snapshot(
+                &self,
+                _device: &HidDevice,
+                _group: &PhysicalDeviceGroup,
+                snapshot: &DeviceSnapshot,
+                _backend: &dyn HidBackend,
+            ) -> Result<Vec<String>, SessionError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push("restore_snapshot".to_string());
+                self.restored_snapshots
+                    .lock()
+                    .unwrap()
+                    .push(snapshot.clone());
+                if let Some(err) = &self.restore_error {
+                    return Err(err.clone());
+                }
+                Ok(vec![])
+            }
+        }
+
+        struct StubHidBackend {
+            interfaces: Vec<HidInterfaceInfo>,
+            keys: Vec<(String, String)>,
+            open_error: Option<TransportError>,
+        }
+
+        impl StubHidBackend {
+            fn single_vendor_device() -> Self {
+                Self {
+                    interfaces: vec![HidInterfaceInfo {
+                        path: "/dev/hidraw0".to_string(),
+                        vendor_id: VENDOR_ID,
+                        product_id: PRODUCT_ID,
+                        serial_number: None,
+                        manufacturer: Some("Acme".to_string()),
+                        product: Some("Pro Mouse".to_string()),
+                        usage_page: 0xff00,
+                        usage: 0x0001,
+                        interface_number: 0,
+                    }],
+                    keys: vec![("/dev/hidraw0".to_string(), "usb-1".to_string())],
+                    open_error: None,
+                }
+            }
+
+            fn empty() -> Self {
+                Self {
+                    interfaces: vec![],
+                    keys: vec![],
+                    open_error: None,
+                }
+            }
+        }
+
+        impl HidBackend for StubHidBackend {
+            fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
+                Ok(self.interfaces.clone())
+            }
+
+            fn physical_key(&self, iface: &HidInterfaceInfo) -> Option<String> {
+                self.keys
+                    .iter()
+                    .find(|(path, _)| path == &iface.path)
+                    .map(|(_, key)| key.clone())
+            }
+
+            fn open(&self, _path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
+                if let Some(err) = &self.open_error {
+                    return Err(err.clone());
+                }
+                Err(TransportError::Io("unexpected open".to_string()))
+            }
+        }
+
+        struct StubNonHidBackend(Vec<UsbNonHidInfo>);
+
+        impl NonHidBackend for StubNonHidBackend {
+            fn enumerate(&self) -> Result<Vec<UsbNonHidInfo>, DiscoveryError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        #[test]
+        fn validates_all_config_change_variants_and_deduplicates_pending() {
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+
+            // Range-mode DPI, polling rate, profile slot/mode, buttons, and deduplication
+            let driver = FakeWriteDriver::new(events.clone());
+            let registry = VendorRegistry::new(vec![Box::new(driver)]);
+            let store = RecordingBackupStore::new(events.clone());
+            let mut session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &registry, &store).unwrap();
+
+            assert_eq!(session.device().id, DEVICE_ID);
+            assert_eq!(session.buttons().len(), 5);
+            assert_eq!(session.initial_snapshot().device_id, DEVICE_ID);
+            assert!(session.pending_changes().is_empty());
+
+            for bad_dpi in [0, 50, 32050, 125] {
+                assert!(matches!(
+                    session.apply(ConfigChange::SetDpi { dpi: bad_dpi }),
+                    Err(SessionError::ValidationFailed { .. })
+                ));
+            }
+            for good_dpi in [100, 150, 32000] {
+                assert!(
+                    session
+                        .apply(ConfigChange::SetDpi { dpi: good_dpi })
+                        .is_ok()
+                );
+            }
+
+            assert!(matches!(
+                session.apply(ConfigChange::SetPollingRate { hz: 2000 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(
+                session
+                    .apply(ConfigChange::SetPollingRate { hz: 500 })
+                    .is_ok()
+            );
+
+            assert!(matches!(
+                session.apply(ConfigChange::SwitchProfileSlot { slot: 0 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                session.apply(ConfigChange::SwitchProfileSlot { slot: 6 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            for slot in 1..=5 {
+                assert!(
+                    session
+                        .apply(ConfigChange::SwitchProfileSlot { slot })
+                        .is_ok()
+                );
+            }
+
+            assert!(matches!(
+                session.apply(ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Unknown(9)
+                }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(
+                session
+                    .apply(ConfigChange::SetProfileMode {
+                        mode: ProfileMode::Onboard
+                    })
+                    .is_ok()
+            );
+            assert!(
+                session
+                    .apply(ConfigChange::SetProfileMode {
+                        mode: ProfileMode::Host
+                    })
+                    .is_ok()
+            );
+
+            // RemapButton validation
+            assert!(matches!(
+                session.apply(ConfigChange::RemapButton {
+                    source_cid: 0x0053,
+                    target_cid: 0
+                }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                session.apply(ConfigChange::RemapButton {
+                    source_cid: 0xbeef,
+                    target_cid: 0x0053
+                }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                session.apply(ConfigChange::RemapButton {
+                    source_cid: 0x0050, // non-remappable
+                    target_cid: 0x0053
+                }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                session.apply(ConfigChange::RemapButton {
+                    source_cid: 0x0053,
+                    target_cid: 0xbeef
+                }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                session.apply(ConfigChange::RemapButton {
+                    source_cid: 0x0056, // group_mask 0x02 (group 2 only)
+                    target_cid: 0x0099  // group 3
+                }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(
+                session
+                    .apply(ConfigChange::RemapButton {
+                        source_cid: 0x0056, // group_mask 0x02
+                        target_cid: 0x00aa  // group 0 (ungrouped -> allowed)
+                    })
+                    .is_ok()
+            );
+            assert!(
+                session
+                    .apply(ConfigChange::RemapButton {
+                        source_cid: 0x0056,
+                        target_cid: 0x0053
+                    })
+                    .is_ok()
+            );
+
+            // ResetButton validation
+            assert!(matches!(
+                session.apply(ConfigChange::ResetButton { source_cid: 0xbeef }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                session.apply(ConfigChange::ResetButton { source_cid: 0x0050 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(
+                session
+                    .apply(ConfigChange::ResetButton { source_cid: 0x0056 })
+                    .is_ok()
+            );
+
+            // Deduplication check: RemapButton(0x0056) was replaced by ResetButton(0x0056)
+            assert_eq!(
+                session.pending_changes(),
+                &[
+                    ConfigChange::SetDpi { dpi: 32000 },
+                    ConfigChange::SetPollingRate { hz: 500 },
+                    ConfigChange::SwitchProfileSlot { slot: 5 },
+                    ConfigChange::SetProfileMode {
+                        mode: ProfileMode::Host
+                    },
+                    ConfigChange::ResetButton { source_cid: 0x0056 },
+                ]
+            );
+
+            // Explicit SetDpi(800) then SetDpi(1600) leaves only [SetDpi(1600)]
+            let mut dedup_session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &registry, &store).unwrap();
+            dedup_session
+                .apply(ConfigChange::SetDpi { dpi: 800 })
+                .unwrap();
+            dedup_session
+                .apply(ConfigChange::SetDpi { dpi: 1600 })
+                .unwrap();
+            assert_eq!(
+                dedup_session.pending_changes(),
+                &[ConfigChange::SetDpi { dpi: 1600 }]
+            );
+
+            // Preset-mode DPI and empty supported_hz polling rate
+            let mut preset_driver = FakeWriteDriver::new(events.clone());
+            preset_driver.capabilities = vec![
+                DeviceCapability::Dpi {
+                    min: Some(400),
+                    max: Some(1600),
+                    step: None,
+                    presets: vec![400, 800, 1600],
+                },
+                DeviceCapability::PollingRate {
+                    supported_hz: vec![],
+                },
+            ];
+            let preset_registry = VendorRegistry::new(vec![Box::new(preset_driver)]);
+            let mut preset_session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &preset_registry, &store)
+                    .unwrap();
+            assert!(matches!(
+                preset_session.apply(ConfigChange::SetDpi { dpi: 0 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                preset_session.apply(ConfigChange::SetDpi { dpi: 600 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(
+                preset_session
+                    .apply(ConfigChange::SetDpi { dpi: 800 })
+                    .is_ok()
+            );
+            assert!(matches!(
+                preset_session.apply(ConfigChange::SetPollingRate { hz: 1000 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+
+            // Missing capabilities reject cleanly
+            let mut empty_cap_driver = FakeWriteDriver::new(events.clone());
+            empty_cap_driver.capabilities = vec![];
+            let empty_registry = VendorRegistry::new(vec![Box::new(empty_cap_driver)]);
+            let mut empty_session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &empty_registry, &store)
+                    .unwrap();
+            assert!(matches!(
+                empty_session.apply(ConfigChange::SetDpi { dpi: 800 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                empty_session.apply(ConfigChange::SetPollingRate { hz: 1000 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                empty_session.apply(ConfigChange::SwitchProfileSlot { slot: 1 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                empty_session.apply(ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Host
+                }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+            assert!(matches!(
+                empty_session.apply(ConfigChange::ResetButton { source_cid: 0x0053 }),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+        }
+
+        #[test]
+        fn commit_saves_backup_strictly_before_write_and_aborts_on_backup_failure() {
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+
+            // Normal commit event ordering + empty/double commit errors
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let registry =
+                VendorRegistry::new(vec![Box::new(FakeWriteDriver::new(events.clone()))]);
+            let store = RecordingBackupStore::new(events.clone());
+            let mut session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &registry, &store).unwrap();
+
+            assert_eq!(session.commit(), Err(SessionError::NoPendingChanges));
+
+            session.apply(ConfigChange::SetDpi { dpi: 1600 }).unwrap();
+            let report = session.commit().unwrap();
+            assert_eq!(report.device_id, DEVICE_ID);
+            assert_eq!(
+                report.applied_changes,
+                vec![ConfigChange::SetDpi { dpi: 1600 }]
+            );
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["capture", "backup.save", "apply_changes"]
+            );
+            assert_eq!(session.commit(), Err(SessionError::AlreadyCommitted));
+            assert_eq!(
+                session.apply(ConfigChange::SetDpi { dpi: 800 }),
+                Err(SessionError::AlreadyCommitted)
+            );
+
+            // Backup failure aborts strictly before apply_changes
+            let fail_events = Arc::new(Mutex::new(Vec::new()));
+            let fail_registry =
+                VendorRegistry::new(vec![Box::new(FakeWriteDriver::new(fail_events.clone()))]);
+            let fail_store = RecordingBackupStore::with_save_error(
+                fail_events.clone(),
+                BackupError::Io {
+                    path: PathBuf::from("/backups"),
+                    message: "disk full".to_string(),
+                },
+            );
+            let mut fail_session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &fail_registry, &fail_store)
+                    .unwrap();
+            fail_session
+                .apply(ConfigChange::SetDpi { dpi: 1600 })
+                .unwrap();
+            assert!(matches!(
+                fail_session.commit(),
+                Err(SessionError::Backup(BackupError::Io { .. }))
+            ));
+            assert_eq!(*fail_events.lock().unwrap(), vec!["capture", "backup.save"]);
+        }
+
+        #[test]
+        fn commit_auto_rolls_back_on_apply_error_and_reports_double_failure() {
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+
+            // apply fails, restore succeeds
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut driver = FakeWriteDriver::new(events.clone());
+            driver.apply_error = Some(SessionError::Protocol("write rejected".to_string()));
+            let registry = VendorRegistry::new(vec![Box::new(driver)]);
+            let store = RecordingBackupStore::new(events.clone());
+            let mut session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &registry, &store).unwrap();
+            session.apply(ConfigChange::SetDpi { dpi: 1600 }).unwrap();
+            match session.commit() {
+                Err(SessionError::CommitRolledBack { cause, backup_path }) => {
+                    assert!(cause.contains("write rejected"));
+                    assert_eq!(backup_path, PathBuf::from("/backups/snap-1.json"));
+                }
+                other => panic!("expected CommitRolledBack, got {other:?}"),
+            }
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    "capture",
+                    "backup.save",
+                    "apply_changes",
+                    "restore_snapshot"
+                ]
+            );
+
+            // apply fails, restore also fails
+            let double_events = Arc::new(Mutex::new(Vec::new()));
+            let mut double_driver = FakeWriteDriver::new(double_events.clone());
+            double_driver.apply_error = Some(SessionError::Protocol("write boom".to_string()));
+            double_driver.restore_error = Some(SessionError::Transport(TransportError::Timeout));
+            let double_registry = VendorRegistry::new(vec![Box::new(double_driver)]);
+            let double_store = RecordingBackupStore::new(double_events.clone());
+            let mut double_session = ConfigSession::begin_with(
+                DEVICE_ID,
+                &hid,
+                &non_hid,
+                &double_registry,
+                &double_store,
+            )
+            .unwrap();
+            double_session
+                .apply(ConfigChange::SetDpi { dpi: 1600 })
+                .unwrap();
+            match double_session.commit() {
+                Err(SessionError::CommitRollbackFailed {
+                    cause,
+                    rollback_cause,
+                    backup_path,
+                }) => {
+                    assert!(cause.contains("write boom"));
+                    assert!(rollback_cause.contains("timeout"));
+                    assert_eq!(backup_path, PathBuf::from("/backups/snap-1.json"));
+                }
+                other => panic!("expected CommitRollbackFailed, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn rollback_discards_pending_before_commit_and_restores_after_commit() {
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let driver = FakeWriteDriver::new(events.clone());
+            let restored = driver.restored_snapshots.clone();
+            let registry = VendorRegistry::new(vec![Box::new(driver)]);
+            let store = RecordingBackupStore::new(events.clone());
+
+            let mut session =
+                ConfigSession::begin_with(DEVICE_ID, &hid, &non_hid, &registry, &store).unwrap();
+            let initial = session.initial_snapshot().clone();
+            session.apply(ConfigChange::SetDpi { dpi: 1600 }).unwrap();
+            session
+                .apply(ConfigChange::SetPollingRate { hz: 500 })
+                .unwrap();
+
+            assert_eq!(
+                session.rollback(),
+                Ok(RollbackOutcome::DiscardedPending { count: 2 })
+            );
+            assert!(session.pending_changes().is_empty());
+            assert!(restored.lock().unwrap().is_empty());
+
+            session.apply(ConfigChange::SetDpi { dpi: 3200 }).unwrap();
+            let report = session.commit().unwrap();
+            let outcome = session.rollback().unwrap();
+            assert_eq!(
+                outcome,
+                RollbackOutcome::RestoredSnapshot {
+                    backup_path: Some(report.backup_path)
+                }
+            );
+            assert_eq!(*restored.lock().unwrap(), vec![initial]);
+            // Committed flag cleared so a second rollback does not re-restore hardware
+            assert_eq!(
+                session.rollback(),
+                Ok(RollbackOutcome::DiscardedPending { count: 0 })
+            );
+            assert_eq!(restored.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn emits_onboard_advisory_notes_only_when_staying_in_onboard_mode() {
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let store = RecordingBackupStore::new(events.clone());
+
+            let mut onboard_driver = FakeWriteDriver::new(events.clone());
+            onboard_driver.profile_mode = Some(ProfileMode::Onboard);
+            let onboard_registry = VendorRegistry::new(vec![Box::new(onboard_driver)]);
+
+            let dpi_report = run_device_changes_with(
+                DEVICE_ID,
+                &[ConfigChange::SetDpi { dpi: 1600 }],
+                &hid,
+                &non_hid,
+                &onboard_registry,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(
+                dpi_report.notes,
+                vec![
+                    "Device is in Onboard mode; runtime DPI/polling-rate changes are volatile and may reset when switching profiles or power-cycling."
+                ]
+            );
+
+            let remap_report = run_device_changes_with(
+                DEVICE_ID,
+                &[ConfigChange::RemapButton {
+                    source_cid: 0x0056,
+                    target_cid: 0x0053,
+                }],
+                &hid,
+                &non_hid,
+                &onboard_registry,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(
+                remap_report.notes,
+                vec![
+                    "Device is in Onboard mode; button remapping may be ignored until Host mode is active (run 'hidra profile mode <id> host')."
+                ]
+            );
+
+            let switching_report = run_device_changes_with(
+                DEVICE_ID,
+                &[
+                    ConfigChange::SetProfileMode {
+                        mode: ProfileMode::Host,
+                    },
+                    ConfigChange::RemapButton {
+                        source_cid: 0x0056,
+                        target_cid: 0x0053,
+                    },
+                ],
+                &hid,
+                &non_hid,
+                &onboard_registry,
+                &store,
+            )
+            .unwrap();
+            assert!(switching_report.notes.is_empty());
+
+            let mut host_driver = FakeWriteDriver::new(events.clone());
+            host_driver.profile_mode = Some(ProfileMode::Host);
+            let host_registry = VendorRegistry::new(vec![Box::new(host_driver)]);
+            let host_report = run_device_changes_with(
+                DEVICE_ID,
+                &[
+                    ConfigChange::SetDpi { dpi: 1600 },
+                    ConfigChange::RemapButton {
+                        source_cid: 0x0056,
+                        target_cid: 0x0053,
+                    },
+                ],
+                &hid,
+                &non_hid,
+                &host_registry,
+                &store,
+            )
+            .unwrap();
+            assert!(host_report.notes.is_empty());
+        }
+
+        #[test]
+        fn begin_and_restore_reject_non_hid_generic_usb_hid_and_map_fallback_permission_denied() {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let store = RecordingBackupStore::new(events.clone());
+
+            // NonHidDevice -> ReadOnlyDevice
+            let non_hid = StubNonHidBackend(vec![UsbNonHidInfo {
+                physical_key: "usb-9".to_string(),
+                path: "/sys/bus/usb/devices/3-9".to_string(),
+                vendor_id: 0x045e,
+                product_id: 0x028e,
+                bcd_device: None,
+                serial_number: None,
+                manufacturer: Some("Microsoft".to_string()),
+                product: Some("Controller".to_string()),
+                protocol: DeviceProtocol::XInput,
+            }]);
+            let empty_registry = VendorRegistry::new(vec![]);
+            let empty_hid = StubHidBackend::empty();
+            assert_eq!(
+                ConfigSession::begin_with(
+                    "045e:028e@usb-9",
+                    &empty_hid,
+                    &non_hid,
+                    &empty_registry,
+                    &store
+                )
+                .unwrap_err(),
+                SessionError::ReadOnlyDevice {
+                    id: "045e:028e@usb-9".to_string()
+                }
+            );
+            assert_eq!(
+                restore_device_config_with(
+                    "045e:028e@usb-9",
+                    None,
+                    &empty_hid,
+                    &non_hid,
+                    &empty_registry,
+                    &store
+                )
+                .unwrap_err(),
+                SessionError::ReadOnlyDevice {
+                    id: "045e:028e@usb-9".to_string()
+                }
+            );
+
+            // Generic UsbHid (no warning) -> UnsupportedDevice
+            let generic_hid = StubHidBackend::single_vendor_device();
+            let empty_non_hid = StubNonHidBackend(vec![]);
+            assert_eq!(
+                ConfigSession::begin_with(
+                    DEVICE_ID,
+                    &generic_hid,
+                    &empty_non_hid,
+                    &empty_registry,
+                    &store
+                )
+                .unwrap_err(),
+                SessionError::UnsupportedDevice {
+                    id: DEVICE_ID.to_string()
+                }
+            );
+            assert_eq!(
+                restore_device_config_with(
+                    DEVICE_ID,
+                    None,
+                    &generic_hid,
+                    &empty_non_hid,
+                    &empty_registry,
+                    &store
+                )
+                .unwrap_err(),
+                SessionError::UnsupportedDevice {
+                    id: DEVICE_ID.to_string()
+                }
+            );
+
+            // Fallback UsbHid with PermissionDenied warning -> Transport(PermissionDenied)
+            struct PermDeniedProbeDriver;
+            impl VendorDriver for PermDeniedProbeDriver {
+                fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                    group.vendor_id == VENDOR_ID && group.product_id == PRODUCT_ID
+                }
+
+                fn probe(
+                    &self,
+                    _group: &PhysicalDeviceGroup,
+                    _backend: &dyn HidBackend,
+                ) -> Option<Vec<HidDevice>> {
+                    Some(vec![HidDevice {
+                        id: String::new(),
+                        manufacturer: "Acme".to_string(),
+                        model: "Locked Mouse".to_string(),
+                        vendor_id: VENDOR_ID,
+                        product_id: PRODUCT_ID,
+                        protocol: DeviceProtocol::UsbHid,
+                        device_type: None,
+                        slot: None,
+                        path: "/dev/hidraw0".to_string(),
+                        warning: Some(ProbeWarning::PermissionDenied),
+                    }])
+                }
+            }
+
+            let denied_registry = VendorRegistry::new(vec![Box::new(PermDeniedProbeDriver)]);
+            assert_eq!(
+                ConfigSession::begin_with(
+                    DEVICE_ID,
+                    &generic_hid,
+                    &empty_non_hid,
+                    &denied_registry,
+                    &store
+                )
+                .unwrap_err(),
+                SessionError::Transport(TransportError::PermissionDenied)
+            );
+            assert_eq!(
+                restore_device_config_with(
+                    DEVICE_ID,
+                    None,
+                    &generic_hid,
+                    &empty_non_hid,
+                    &denied_registry,
+                    &store
+                )
+                .unwrap_err(),
+                SessionError::Transport(TransportError::PermissionDenied)
+            );
+        }
+
+        #[test]
+        fn list_device_backups_falls_back_offline_and_propagates_ambiguous_target() {
+            struct MultiSlotDriver;
+            impl VendorDriver for MultiSlotDriver {
+                fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+                    group.vendor_id == VENDOR_ID && group.product_id == PRODUCT_ID
+                }
+
+                fn probe(
+                    &self,
+                    _group: &PhysicalDeviceGroup,
+                    _backend: &dyn HidBackend,
+                ) -> Option<Vec<HidDevice>> {
+                    Some(vec![
+                        HidDevice {
+                            id: String::new(),
+                            manufacturer: "Acme".to_string(),
+                            model: "Mouse 1".to_string(),
+                            vendor_id: VENDOR_ID,
+                            product_id: PRODUCT_ID,
+                            protocol: DeviceProtocol::Vendor {
+                                name: "Fake".to_string(),
+                                version: None,
+                            },
+                            device_type: Some(DeviceType::Mouse),
+                            slot: Some(1),
+                            path: "/dev/hidraw0".to_string(),
+                            warning: None,
+                        },
+                        HidDevice {
+                            id: String::new(),
+                            manufacturer: "Acme".to_string(),
+                            model: "Mouse 2".to_string(),
+                            vendor_id: VENDOR_ID,
+                            product_id: PRODUCT_ID,
+                            protocol: DeviceProtocol::Vendor {
+                                name: "Fake".to_string(),
+                                version: None,
+                            },
+                            device_type: Some(DeviceType::Mouse),
+                            slot: Some(2),
+                            path: "/dev/hidraw0".to_string(),
+                            warning: None,
+                        },
+                    ])
+                }
+            }
+
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+            let registry = VendorRegistry::new(vec![Box::new(MultiSlotDriver)]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let store = RecordingBackupStore::new(events);
+
+            let slot1_id = "1234:5678@usb-1:1";
+            let offline_id = "046d:c547@offline:1";
+            store.seed(
+                PathBuf::from("/backups/slot1.json"),
+                sample_snapshot(slot1_id, "2026-12-19T13:00:00.000Z"),
+            );
+            store.seed(
+                PathBuf::from("/backups/offline.json"),
+                sample_snapshot(offline_id, "2026-12-19T13:05:00.000Z"),
+            );
+
+            // Plugged-in device resolved by path:slot uses canonical ID
+            let by_slot =
+                list_device_backups_with("/dev/hidraw0:1", &hid, &non_hid, &registry, &store)
+                    .unwrap();
+            assert_eq!(by_slot.device_id, slot1_id);
+            assert_eq!(by_slot.backups.len(), 1);
+            assert_eq!(
+                by_slot.backups[0].path,
+                PathBuf::from("/backups/slot1.json")
+            );
+
+            // Unplugged device falls back to raw target ID
+            let offline =
+                list_device_backups_with(offline_id, &hid, &non_hid, &registry, &store).unwrap();
+            assert_eq!(offline.device_id, offline_id);
+            assert_eq!(offline.backups.len(), 1);
+            assert_eq!(
+                offline.backups[0].path,
+                PathBuf::from("/backups/offline.json")
+            );
+
+            // Shared receiver path propagates AmbiguousTarget
+            let err = list_device_backups_with("/dev/hidraw0", &hid, &non_hid, &registry, &store)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::Inspect(InspectError::AmbiguousTarget {
+                    target: "/dev/hidraw0".to_string(),
+                    candidates: vec![
+                        "1234:5678@usb-1:1".to_string(),
+                        "1234:5678@usb-1:2".to_string()
+                    ],
+                })
+            );
+        }
+
+        #[test]
+        fn restore_device_config_saves_safety_backup_and_rejects_vid_pid_mismatch() {
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let driver = FakeWriteDriver::new(events.clone());
+            let restored = driver.restored_snapshots.clone();
+            let registry = VendorRegistry::new(vec![Box::new(driver)]);
+            let store = RecordingBackupStore::new(events.clone());
+
+            let buttons = list_device_buttons_with(DEVICE_ID, &hid, &non_hid, &registry).unwrap();
+            assert_eq!(buttons.device_id, DEVICE_ID);
+            assert_eq!(buttons.buttons.len(), 5);
+            events.lock().unwrap().clear();
+
+            let mut old_snap = sample_snapshot(DEVICE_ID, "2026-12-19T12:00:00.000Z");
+            old_snap.vendor_id = VENDOR_ID;
+            old_snap.product_id = PRODUCT_ID;
+            let old_path = PathBuf::from("/backups/old.json");
+            store.seed(old_path.clone(), old_snap.clone());
+
+            let mut latest_snap = old_snap.clone();
+            latest_snap.captured_at = "2026-12-19T13:00:00.000Z".to_string();
+            latest_snap.structured.dpi = Some(3200);
+            let latest_path = PathBuf::from("/backups/latest.json");
+            store.seed(latest_path.clone(), latest_snap.clone());
+
+            // Restore latest saves safety backup strictly before restore_snapshot
+            let latest_report =
+                restore_device_config_with(DEVICE_ID, None, &hid, &non_hid, &registry, &store)
+                    .unwrap();
+            assert_eq!(latest_report.device_id, DEVICE_ID);
+            assert_eq!(latest_report.restored_from, latest_path);
+            assert_eq!(
+                latest_report.safety_backup_path,
+                PathBuf::from("/backups/snap-3.json")
+            );
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["capture", "backup.save", "restore_snapshot"]
+            );
+            assert_eq!(*restored.lock().unwrap(), vec![latest_snap]);
+
+            // Restore explicit older path
+            events.lock().unwrap().clear();
+            let explicit_report = restore_device_config_with(
+                DEVICE_ID,
+                Some(&old_path),
+                &hid,
+                &non_hid,
+                &registry,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(explicit_report.restored_from, old_path);
+            assert_eq!(
+                explicit_report.safety_backup_path,
+                PathBuf::from("/backups/snap-4.json")
+            );
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["capture", "backup.save", "restore_snapshot"]
+            );
+
+            // Mismatched VID/PID aborts with zero writes
+            events.lock().unwrap().clear();
+            restored.lock().unwrap().clear();
+            let wrong_path = PathBuf::from("/backups/wrong.json");
+            let wrong_snap = sample_snapshot("046d:c547@other", "2026-12-19T13:30:00.000Z");
+            store.seed(wrong_path.clone(), wrong_snap);
+            assert_eq!(
+                restore_device_config_with(
+                    DEVICE_ID,
+                    Some(&wrong_path),
+                    &hid,
+                    &non_hid,
+                    &registry,
+                    &store
+                )
+                .unwrap_err(),
+                SessionError::BackupDeviceMismatch {
+                    backup_vid: 0x046d,
+                    backup_pid: 0xc547,
+                    device_vid: VENDOR_ID,
+                    device_pid: PRODUCT_ID,
+                }
+            );
+            assert!(events.lock().unwrap().is_empty());
+            assert!(restored.lock().unwrap().is_empty());
+        }
     }
 }
