@@ -1,13 +1,7 @@
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backend::{HidTransport, TransportError};
 use crate::vendor::logitech::hidpp::LONG_REPORT_LEN;
-
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Recording and scripted mock implementation of [`HidTransport`] for unit tests.
 pub(crate) struct MockTransport {
@@ -76,30 +70,4 @@ pub(crate) fn hidpp2_error(
     pkt[4] = ((function_id & 0x0F) << 4) | 0x0A;
     pkt[5] = code;
     pkt
-}
-
-/// RAII temporary directory removed automatically on drop.
-pub(crate) struct TempTestDir(PathBuf);
-
-impl TempTestDir {
-    pub(crate) fn new(label: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "hidra-unit-test-{}-{seq}-{label}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
