@@ -267,16 +267,6 @@ fn write_profile_mode_byte(
     Ok(())
 }
 
-fn write_profile_mode(
-    transport: &mut dyn HidTransport,
-    device_index: u8,
-    feat_idx: u8,
-    mode: ProfileMode,
-) -> Result<(), SessionError> {
-    let mode_byte = encode_profile_mode(mode)?;
-    write_profile_mode_byte(transport, device_index, feat_idx, mode_byte)
-}
-
 fn write_profile_slot(
     transport: &mut dyn HidTransport,
     device_index: u8,
@@ -312,17 +302,6 @@ fn write_report_rate_param(
     send_and_receive_checked(transport, device_index, feat_idx, 0x02, &[param])
         .map_err(|err| map_call_error(err, &format!("setting polling rate to {hz} Hz")))?;
     Ok(())
-}
-
-fn write_report_rate(
-    transport: &mut dyn HidTransport,
-    device_index: u8,
-    kind: ReportRateKind,
-    feat_idx: u8,
-    hz: u16,
-) -> Result<(), SessionError> {
-    let param = encode_report_rate(kind, hz)?;
-    write_report_rate_param(transport, device_index, feat_idx, param, hz)
 }
 
 fn write_cid_reporting(
@@ -637,7 +616,9 @@ pub(crate) fn apply_hidpp_changes(
 /// Restores a structured device snapshot in deterministic order:
 /// `profile_mode -> active_profile_slot -> dpi -> polling_rate_hz -> buttons`.
 ///
-/// Missing optional features produce informational notes while write errors propagate immediately.
+/// Validates inputs and resolves all needed feature indices before emitting any mutating write
+/// frame. Missing optional features and unknown profile modes produce informational notes while
+/// validation, resolution, and write errors propagate immediately.
 pub(crate) fn restore_hidpp_snapshot(
     transport: &mut dyn HidTransport,
     device_index: u8,
@@ -645,8 +626,30 @@ pub(crate) fn restore_hidpp_snapshot(
 ) -> Result<Vec<String>, SessionError> {
     let structured = &snapshot.structured;
     let mut notes = Vec::new();
-    let mut onboard_idx: Option<Option<u8>> = None;
 
+    let mode_byte = match structured.profile_mode {
+        Some(ProfileMode::Unknown(raw)) => {
+            notes.push(format!(
+                "Skipped restoring unsupported profile mode {:?}.",
+                ProfileMode::Unknown(raw)
+            ));
+            None
+        }
+        Some(mode) => Some(encode_profile_mode(mode)?),
+        None => None,
+    };
+    let slot = structured
+        .active_profile_slot
+        .map(validate_profile_slot)
+        .transpose()?;
+    let dpi = structured.dpi.map(validate_dpi).transpose()?;
+    if structured.polling_rate_hz == Some(0) {
+        return Err(SessionError::ValidationFailed {
+            reason: "polling rate must be greater than 0 Hz".to_string(),
+        });
+    }
+
+    let mut onboard_idx: Option<Option<u8>> = None;
     let mut get_onboard_idx =
         |transport: &mut dyn HidTransport| -> Result<Option<u8>, SessionError> {
             if let Some(cached) = onboard_idx {
@@ -658,69 +661,99 @@ pub(crate) fn restore_hidpp_snapshot(
             Ok(resolved)
         };
 
-    if let Some(mode) = structured.profile_mode {
-        if matches!(mode, ProfileMode::Unknown(_)) {
-            notes.push(format!(
-                "Skipped restoring unsupported profile mode {mode:?}."
-            ));
-        } else if let Some(idx) = get_onboard_idx(transport)? {
-            write_profile_mode(transport, device_index, idx, mode)?;
-        } else {
-            notes.push(format!(
-                "Skipped restoring profile mode: device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}."
-            ));
-        }
-    }
-
-    if let Some(slot) = structured.active_profile_slot {
-        if let Some(idx) = get_onboard_idx(transport)? {
-            write_profile_slot(transport, device_index, idx, slot)?;
-        } else {
-            notes.push(format!(
-                "Skipped restoring active profile slot {slot}: device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}."
-            ));
-        }
-    }
-
-    if let Some(dpi) = structured.dpi {
-        if let Some(idx) =
-            resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)?
-        {
-            write_dpi(transport, device_index, idx, dpi)?;
-        } else {
-            notes.push(format!(
-                "Skipped restoring DPI {dpi}: device does not expose HID++ feature 0x{FEATURE_ID_ADJUSTABLE_DPI:04X}."
-            ));
-        }
-    }
-
-    if let Some(hz) = structured.polling_rate_hz {
-        if let Some((kind, idx)) = resolve_report_rate_feature(transport, device_index)? {
-            write_report_rate(transport, device_index, kind, idx, hz)?;
-        } else {
-            notes.push(format!(
-                "Skipped restoring polling rate {hz} Hz: device does not expose HID++ feature 0x{FEATURE_ID_EXT_REPORT_RATE:04X} or 0x{FEATURE_ID_REPORT_RATE:04X}."
-            ));
-        }
-    }
-
-    if !structured.buttons.is_empty() {
-        if let Some(idx) =
-            resolve_feature_index(transport, device_index, FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS)?
-        {
-            for state in &structured.buttons {
-                let flags = (state.reporting_flags & 0x15) | 0x2A;
-                let remap_cid = state
-                    .remapped_to
-                    .filter(|&cid| cid != 0)
-                    .unwrap_or(state.cid);
-                write_cid_reporting(transport, device_index, idx, state.cid, flags, remap_cid)?;
+    let mode_plan = match mode_byte {
+        Some(byte) => match get_onboard_idx(transport)? {
+            Some(idx) => Some((idx, byte)),
+            None => {
+                notes.push(format!(
+                    "Skipped restoring profile mode: device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}."
+                ));
+                None
             }
-        } else {
-            notes.push(format!(
-                "Skipped restoring {} button mapping(s): device does not expose HID++ feature 0x{FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS:04X}.",
-                structured.buttons.len()
-            ));
+        },
+        None => None,
+    };
+
+    let slot_plan = match slot {
+        Some(slot) => match get_onboard_idx(transport)? {
+            Some(idx) => Some((idx, slot)),
+            None => {
+                notes.push(format!(
+                    "Skipped restoring active profile slot {slot}: device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}."
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+
+    let dpi_plan = match dpi {
+        Some(dpi) => {
+            match resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)? {
+                Some(idx) => Some((idx, dpi)),
+                None => {
+                    notes.push(format!(
+                    "Skipped restoring DPI {dpi}: device does not expose HID++ feature 0x{FEATURE_ID_ADJUSTABLE_DPI:04X}."
+                ));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    let rate_plan = match structured.polling_rate_hz {
+        Some(hz) => match resolve_report_rate_feature(transport, device_index)? {
+            Some((kind, idx)) => Some((idx, hz, encode_report_rate(kind, hz)?)),
+            None => {
+                notes.push(format!(
+                    "Skipped restoring polling rate {hz} Hz: device does not expose HID++ feature 0x{FEATURE_ID_EXT_REPORT_RATE:04X} or 0x{FEATURE_ID_REPORT_RATE:04X}."
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+
+    let button_idx = if !structured.buttons.is_empty() {
+        match resolve_feature_index(transport, device_index, FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS)? {
+            Some(idx) => Some(idx),
+            None => {
+                notes.push(format!(
+                    "Skipped restoring {} button mapping(s): device does not expose HID++ feature 0x{FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS:04X}.",
+                    structured.buttons.len()
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some((idx, mode_byte)) = mode_plan {
+        write_profile_mode_byte(transport, device_index, idx, mode_byte)?;
+    }
+
+    if let Some((idx, slot)) = slot_plan {
+        write_profile_slot(transport, device_index, idx, slot)?;
+    }
+
+    if let Some((idx, dpi)) = dpi_plan {
+        write_dpi(transport, device_index, idx, dpi)?;
+    }
+
+    if let Some((idx, hz, param)) = rate_plan {
+        write_report_rate_param(transport, device_index, idx, param, hz)?;
+    }
+
+    if let Some(idx) = button_idx {
+        for state in &structured.buttons {
+            let flags = (state.reporting_flags & 0x15) | 0x2A;
+            let remap_cid = state
+                .remapped_to
+                .filter(|&cid| cid != 0)
+                .unwrap_or(state.cid);
+            write_cid_reporting(transport, device_index, idx, state.cid, flags, remap_cid)?;
         }
     }
 
@@ -1245,13 +1278,15 @@ mod tests {
         };
 
         let mut transport = MockTransport::new(vec![
+            // Resolve all needed feature indices upfront: 0x8100 -> 0x2201 -> 0x8061 -> 0x1B04
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x06])), // 0x8100
-            Ok(hidpp_reply(dev, 0x06, 0x01, &[])),              // setMode(Onboard)
-            Ok(hidpp_reply(dev, 0x06, 0x03, &[])),              // setCurrentProfile(1)
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x2201 MISSING
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x05])), // 0x8061
-            Ok(hidpp_reply(dev, 0x05, 0x02, &[])),              // setReportRate(1000 -> idx 3)
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x07])), // 0x1B04
+            // Then emit all mutating write frames in deterministic order
+            Ok(hidpp_reply(dev, 0x06, 0x01, &[])), // setMode(Onboard)
+            Ok(hidpp_reply(dev, 0x06, 0x03, &[])), // setCurrentProfile(1)
+            Ok(hidpp_reply(dev, 0x05, 0x02, &[])), // setReportRate(1000 -> idx 3)
             Ok(hidpp_reply(dev, 0x07, 0x03, &[])), // setCidReporting(0x0053, 0x2F, 0x0053)
         ]);
 
@@ -1281,6 +1316,9 @@ mod tests {
         // PermissionDenied propagates immediately without silencing write failures
         let mut denied_transport = MockTransport::new(vec![
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x06])), // 0x8100
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x2201
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x05])), // 0x8061
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x07])), // 0x1B04
             Err(TransportError::PermissionDenied),
         ]);
         assert_eq!(
@@ -1368,6 +1406,73 @@ mod tests {
             let mut transport = MockTransport::new(vec![]);
             let err = apply_hidpp_changes(&mut transport, dev, &invalid_changes)
                 .expect_err("expected ValidationFailed");
+            assert!(matches!(err, SessionError::ValidationFailed { .. }));
+            assert!(
+                transport.written.is_empty(),
+                "pure validation failures must not emit any HID++ frames"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_snapshot_prevalidates_before_sending_any_write_frame() {
+        let dev = 0x01;
+        let base_snapshot = |structured: StructuredSnapshot| DeviceSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            device_id: "046d:c547@3-2.3:1".into(),
+            vendor_id: 0x046d,
+            product_id: 0xc547,
+            manufacturer: "Logitech".into(),
+            model: "PRO X SUPERLIGHT 2".into(),
+            captured_at: "2026-12-19T13:40:12.481Z".into(),
+            structured,
+            vendor_blob: None,
+        };
+
+        // Valid earlier profile_mode + invalid later polling rate on legacy 0x8060 -> zero non-IRoot writes
+        let rate_snapshot = base_snapshot(StructuredSnapshot {
+            profile_mode: Some(ProfileMode::Host),
+            polling_rate_hz: Some(333),
+            ..StructuredSnapshot::default()
+        });
+        let mut bad_rate_transport = MockTransport::new(vec![
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x06])), // 0x8100
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // no 0x8061
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x08])), // 0x8060
+        ]);
+        let err = restore_hidpp_snapshot(&mut bad_rate_transport, dev, &rate_snapshot)
+            .expect_err("expected ValidationFailed for 333 Hz on legacy 0x8060");
+        assert!(matches!(err, SessionError::ValidationFailed { .. }));
+        assert!(
+            bad_rate_transport
+                .written
+                .iter()
+                .all(|pkt| pkt[2] == FEATURE_IROOT),
+            "must not emit any mutating write frame when polling rate is invalid"
+        );
+
+        // Valid earlier profile_mode + pure invalid later fields (dpi=0, active_profile_slot=0) -> zero frames
+        for invalid_structured in [
+            StructuredSnapshot {
+                profile_mode: Some(ProfileMode::Host),
+                dpi: Some(0),
+                ..StructuredSnapshot::default()
+            },
+            StructuredSnapshot {
+                profile_mode: Some(ProfileMode::Host),
+                active_profile_slot: Some(0),
+                ..StructuredSnapshot::default()
+            },
+            StructuredSnapshot {
+                profile_mode: Some(ProfileMode::Host),
+                polling_rate_hz: Some(0),
+                ..StructuredSnapshot::default()
+            },
+        ] {
+            let mut transport = MockTransport::new(vec![]);
+            let err =
+                restore_hidpp_snapshot(&mut transport, dev, &base_snapshot(invalid_structured))
+                    .expect_err("expected ValidationFailed");
             assert!(matches!(err, SessionError::ValidationFailed { .. }));
             assert!(
                 transport.written.is_empty(),

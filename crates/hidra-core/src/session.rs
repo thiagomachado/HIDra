@@ -415,6 +415,9 @@ impl BackupStore for FsBackupStore {
             {
                 continue;
             }
+            if path.is_dir() {
+                continue;
+            }
 
             match self.load(&path) {
                 Ok(snapshot) => entries.push(BackupEntry {
@@ -521,7 +524,7 @@ fn sanitize_device_id(id: &str) -> String {
             }
         })
         .collect();
-    if sanitized.is_empty() {
+    if sanitized.is_empty() || matches!(sanitized.as_str(), "." | "..") {
         "device".to_string()
     } else {
         sanitized
@@ -690,6 +693,13 @@ impl<'a> ConfigSession<'a> {
 
     /// Persists the initial snapshot to the backup store strictly before writing pending changes
     /// to hardware, automatically rolling back on write errors.
+    ///
+    /// On [`SessionError::CommitRolledBack`], the initial snapshot was restored cleanly and the
+    /// session remains uncommitted (safe to discard or retry). On
+    /// [`SessionError::CommitRollbackFailed`], hardware may be partially modified: the session is
+    /// marked committed with its backup path recorded so `apply()` and `commit()` return
+    /// [`SessionError::AlreadyCommitted`] and [`ConfigSession::rollback`] retries restoring the
+    /// initial snapshot.
     pub fn commit(&mut self) -> Result<CommitReport, SessionError> {
         if self.committed {
             return Err(SessionError::AlreadyCommitted);
@@ -733,11 +743,15 @@ impl<'a> ConfigSession<'a> {
                         cause: err.to_string(),
                         backup_path,
                     }),
-                    Err(rb_err) => Err(SessionError::CommitRollbackFailed {
-                        cause: err.to_string(),
-                        rollback_cause: rb_err.to_string(),
-                        backup_path,
-                    }),
+                    Err(rb_err) => {
+                        self.committed = true;
+                        self.last_backup_path = Some(backup_path.clone());
+                        Err(SessionError::CommitRollbackFailed {
+                            cause: err.to_string(),
+                            rollback_cause: rb_err.to_string(),
+                            backup_path,
+                        })
+                    }
                 }
             }
         }
@@ -1118,7 +1132,14 @@ pub fn list_device_backups_with(
     let device_id = match resolve_target(target, discovered) {
         Ok(ResolvedTarget::Hid(entry)) => entry.device.id,
         Ok(ResolvedTarget::NonHid(dev)) => dev.id,
-        Err(InspectError::NotFound { .. }) => target.to_string(),
+        Err(InspectError::NotFound { .. }) => {
+            if matches!(target, "." | "..") {
+                return Err(SessionError::Inspect(InspectError::NotFound {
+                    target: target.to_string(),
+                }));
+            }
+            target.to_string()
+        }
         Err(err) => return Err(err.into()),
     };
 
@@ -1391,6 +1412,30 @@ mod tests {
     }
 
     #[test]
+    fn fs_backup_store_normalizes_dot_device_ids_and_skips_json_directories() {
+        assert_eq!(sanitize_device_id("."), "device");
+        assert_eq!(sanitize_device_id(".."), "device");
+
+        let root = temp_test_dir("dot_and_dir");
+        let store = FsBackupStore::new(root.clone());
+
+        let snap = sample_snapshot("..", "2026-12-19T13:40:12.481Z");
+        let saved_path = store.save(&snap).unwrap();
+        let expected_dir = root.join("device");
+        assert_eq!(saved_path.parent(), Some(expected_dir.as_path()));
+        assert!(saved_path.starts_with(&root));
+
+        let stray_dir = expected_dir.join("stray.json");
+        std::fs::create_dir_all(&stray_dir).unwrap();
+
+        let listed = store.list("..").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, saved_path);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fs_backup_store_rejects_corrupted_json_and_wrong_schema_version() {
         let root = temp_test_dir("invalid");
         let store = FsBackupStore::new(root.clone());
@@ -1592,7 +1637,7 @@ mod tests {
             buttons: Vec<ButtonInfo>,
             profile_mode: Option<ProfileMode>,
             apply_error: Option<SessionError>,
-            restore_error: Option<SessionError>,
+            restore_error: Arc<Mutex<Option<SessionError>>>,
             restored_snapshots: Arc<Mutex<Vec<DeviceSnapshot>>>,
             applied_batches: Arc<Mutex<Vec<Vec<ConfigChange>>>>,
         }
@@ -1670,7 +1715,7 @@ mod tests {
                     ],
                     profile_mode: Some(ProfileMode::Host),
                     apply_error: None,
-                    restore_error: None,
+                    restore_error: Arc::new(Mutex::new(None)),
                     restored_snapshots: Arc::new(Mutex::new(Vec::new())),
                     applied_batches: Arc::new(Mutex::new(Vec::new())),
                 }
@@ -1785,7 +1830,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(snapshot.clone());
-                if let Some(err) = &self.restore_error {
+                if let Some(err) = self.restore_error.lock().unwrap().as_ref() {
                     return Err(err.clone());
                 }
                 Ok(vec![])
@@ -2186,7 +2231,9 @@ mod tests {
             let double_events = Arc::new(Mutex::new(Vec::new()));
             let mut double_driver = FakeWriteDriver::new(double_events.clone());
             double_driver.apply_error = Some(SessionError::Protocol("write boom".to_string()));
-            double_driver.restore_error = Some(SessionError::Transport(TransportError::Timeout));
+            let double_restore_err = double_driver.restore_error.clone();
+            *double_restore_err.lock().unwrap() =
+                Some(SessionError::Transport(TransportError::Timeout));
             let double_registry = VendorRegistry::new(vec![Box::new(double_driver)]);
             let double_store = RecordingBackupStore::new(double_events.clone());
             let mut double_session = ConfigSession::begin_with(
@@ -2212,6 +2259,28 @@ mod tests {
                 }
                 other => panic!("expected CommitRollbackFailed, got {other:?}"),
             }
+            assert_eq!(double_session.commit(), Err(SessionError::AlreadyCommitted));
+            assert_eq!(
+                double_session.apply(ConfigChange::SetDpi { dpi: 800 }),
+                Err(SessionError::AlreadyCommitted)
+            );
+            *double_restore_err.lock().unwrap() = None;
+            assert_eq!(
+                double_session.rollback(),
+                Ok(RollbackOutcome::RestoredSnapshot {
+                    backup_path: Some(PathBuf::from("/backups/snap-1.json"))
+                })
+            );
+            assert_eq!(
+                *double_events.lock().unwrap(),
+                vec![
+                    "capture",
+                    "backup.save",
+                    "apply_changes",
+                    "restore_snapshot",
+                    "restore_snapshot"
+                ]
+            );
         }
 
         #[test]
@@ -2560,6 +2629,17 @@ mod tests {
                 PathBuf::from("/backups/offline.json")
             );
 
+            // Literal "." and ".." are rejected instead of falling back to backup root/parent
+            for dot_target in [".", ".."] {
+                assert_eq!(
+                    list_device_backups_with(dot_target, &hid, &non_hid, &registry, &store)
+                        .unwrap_err(),
+                    SessionError::Inspect(InspectError::NotFound {
+                        target: dot_target.to_string(),
+                    })
+                );
+            }
+
             // Shared receiver path propagates AmbiguousTarget
             let err = list_device_backups_with("/dev/hidraw0", &hid, &non_hid, &registry, &store)
                 .unwrap_err();
@@ -2663,6 +2743,35 @@ mod tests {
                 }
             );
             assert!(events.lock().unwrap().is_empty());
+            assert!(restored.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn restore_device_config_aborts_on_safety_backup_failure() {
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let driver = FakeWriteDriver::new(events.clone());
+            let restored = driver.restored_snapshots.clone();
+            let registry = VendorRegistry::new(vec![Box::new(driver)]);
+            let store = RecordingBackupStore::with_save_error(
+                events.clone(),
+                BackupError::Io {
+                    path: PathBuf::from("/backups"),
+                    message: "disk full".to_string(),
+                },
+            );
+
+            let mut snap = sample_snapshot(DEVICE_ID, "2026-12-19T13:00:00.000Z");
+            snap.vendor_id = VENDOR_ID;
+            snap.product_id = PRODUCT_ID;
+            store.seed(PathBuf::from("/backups/valid.json"), snap);
+
+            assert!(matches!(
+                restore_device_config_with(DEVICE_ID, None, &hid, &non_hid, &registry, &store),
+                Err(SessionError::Backup(BackupError::Io { .. }))
+            ));
+            assert_eq!(*events.lock().unwrap(), vec!["capture", "backup.save"]);
             assert!(restored.lock().unwrap().is_empty());
         }
     }
