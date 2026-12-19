@@ -1,15 +1,15 @@
-use std::borrow::Cow;
-use std::ffi::OsStr;
-use std::io::Write;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     HidBackend, HidapiBackend, NonHidBackend, TransportError, default_non_hid_backend,
+};
+pub(crate) use crate::backup::format_utc_iso_timestamp;
+pub use crate::backup::{
+    BackupEntry, BackupError, BackupKind, BackupStore, ButtonMappingState, DeviceSnapshot,
+    FsBackupStore, RestoreSource, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot, VendorBlobSnapshot,
 };
 use crate::capabilities::{DeviceCapability, InspectError, InspectionDetails, ProfileMode};
 use crate::discovery::{DiscoveredHidEntry, discover_devices_with_groups};
@@ -17,13 +17,8 @@ use crate::inspect::{ResolvedTarget, resolve_target};
 use crate::model::{DeviceProtocol, HidDevice, ProbeWarning};
 use crate::vendor::VendorRegistry;
 
-/// Schema version written into every [`DeviceSnapshot`] JSON backup.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
-
 const ONBOARD_RUNTIME_NOTE: &str = "Device is in Onboard mode; runtime DPI/polling-rate changes are volatile and may reset when switching profiles or power-cycling.";
 const ONBOARD_BUTTON_NOTE: &str = "Device is in Onboard mode; button remapping may be ignored until Host mode is active (run 'hidra profile mode <id> host').";
-
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Typed configuration mutation queued on a `ConfigSession`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,88 +50,6 @@ pub struct ButtonInfo {
     pub reporting_flags: u8,
     /// Currently mapped target control ID, if remapped (`None` means default action).
     pub remapped_to: Option<u16>,
-}
-
-/// Persisted mapping state for a single button inside a [`StructuredSnapshot`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ButtonMappingState {
-    pub cid: u16,
-    pub reporting_flags: u8,
-    /// Target CID (`0` or `None` means default action / unremapped).
-    pub remapped_to: Option<u16>,
-}
-
-/// Structured, vendor-agnostic configuration state captured before writes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StructuredSnapshot {
-    pub dpi: Option<u16>,
-    pub polling_rate_hz: Option<u16>,
-    pub active_profile_slot: Option<u8>,
-    pub profile_mode: Option<ProfileMode>,
-    pub buttons: Vec<ButtonMappingState>,
-}
-
-/// Opaque vendor-specific binary profile blob (reserved for Phase 3B).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VendorBlobSnapshot {
-    pub format: String,
-    pub crc16_modbus: Option<u16>,
-    /// Lowercase hexadecimal encoding of the raw onboard blob.
-    pub data_hex: String,
-}
-
-/// Complete backup snapshot stored on disk before any hardware write.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceSnapshot {
-    pub schema_version: u32,
-    pub device_id: String,
-    pub vendor_id: u16,
-    pub product_id: u16,
-    pub manufacturer: String,
-    pub model: String,
-    /// UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-    pub captured_at: String,
-    pub structured: StructuredSnapshot,
-    pub vendor_blob: Option<VendorBlobSnapshot>,
-}
-
-/// Slot category for a stored configuration backup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BackupKind {
-    Latest,
-    Baseline,
-    Custom,
-}
-
-/// Source selector passed to [`restore_device_config_with`] and [`restore_device_config`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreSource<'a> {
-    Latest,
-    Baseline,
-    Path(&'a Path),
-}
-
-/// Metadata for a backup file returned by [`BackupStore::list`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackupEntry {
-    pub kind: BackupKind,
-    pub path: PathBuf,
-    pub device_id: String,
-    pub captured_at: String,
-    pub schema_version: u32,
-}
-
-/// Errors returned while reading, writing, or locating configuration backups.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum BackupError {
-    #[error("unable to determine backup directory: neither XDG_STATE_HOME nor HOME is set")]
-    UnavailableRoot,
-    #[error("backup not found for device '{device_id}'")]
-    NotFound { device_id: String },
-    #[error("invalid backup file '{}': {reason}", path.display())]
-    InvalidFormat { path: PathBuf, reason: String },
-    #[error("backup I/O error at '{}': {message}", path.display())]
-    Io { path: PathBuf, message: String },
 }
 
 /// Errors returned by configuration sessions, button resolution, and restore operations.
@@ -278,281 +191,6 @@ pub fn resolve_button_spec(spec: &str, buttons: &[ButtonInfo]) -> Result<u16, Se
         .ok_or_else(|| SessionError::ButtonNotFound {
             spec: spec.to_string(),
         })
-}
-
-/// Persistence abstraction for storing and loading [`DeviceSnapshot`] backups.
-pub trait BackupStore: Send + Sync {
-    fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError>;
-    fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError>;
-    fn latest(&self, device_id: &str) -> Result<BackupEntry, BackupError>;
-    fn baseline(&self, device_id: &str) -> Result<BackupEntry, BackupError> {
-        self.list(device_id)?
-            .into_iter()
-            .find(|entry| entry.kind == BackupKind::Baseline)
-            .ok_or_else(|| BackupError::NotFound {
-                device_id: device_id.to_string(),
-            })
-    }
-    fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError>;
-}
-
-const BASELINE_FILENAME: &str = "baseline.json";
-const LATEST_FILENAME: &str = "latest.json";
-
-/// Filesystem-backed [`BackupStore`] keeping at most two compact JSON snapshots per device:
-/// an immutable `baseline.json` (first write) and an atomically replaced `latest.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FsBackupStore {
-    root: PathBuf,
-}
-
-impl FsBackupStore {
-    /// Create a backup store rooted at `root`.
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
-    }
-
-    /// Return the root directory configured for this store.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Resolve the default backup root directory from `$XDG_STATE_HOME` or `$HOME`.
-    pub fn default_root() -> Result<PathBuf, BackupError> {
-        resolve_backup_root(
-            std::env::var_os("XDG_STATE_HOME").as_deref(),
-            std::env::var_os("HOME").as_deref(),
-        )
-    }
-
-    /// Open a [`FsBackupStore`] at [`FsBackupStore::default_root`].
-    pub fn open_default() -> Result<Self, BackupError> {
-        Ok(Self::new(Self::default_root()?))
-    }
-}
-
-fn snapshots_state_eq(a: &DeviceSnapshot, b: &DeviceSnapshot) -> bool {
-    a.vendor_id == b.vendor_id
-        && a.product_id == b.product_id
-        && a.structured == b.structured
-        && a.vendor_blob == b.vendor_blob
-}
-
-fn write_temp_file(device_dir: &Path, payload: &[u8]) -> Result<PathBuf, BackupError> {
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = device_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(BackupError::Io {
-            path: tmp_path,
-            message: err.to_string(),
-        });
-    }
-
-    Ok(tmp_path)
-}
-
-impl BackupStore for FsBackupStore {
-    fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError> {
-        let device_dir = self.root.join(sanitize_device_id(&snapshot.device_id));
-        std::fs::create_dir_all(&device_dir).map_err(|err| BackupError::Io {
-            path: device_dir.clone(),
-            message: err.to_string(),
-        })?;
-
-        let baseline_path = device_dir.join(BASELINE_FILENAME);
-        let latest_path = device_dir.join(LATEST_FILENAME);
-
-        let to_write: Cow<'_, DeviceSnapshot> = if snapshot.captured_at.is_empty() {
-            let mut cloned = snapshot.clone();
-            cloned.captured_at = format_utc_iso_timestamp(SystemTime::now());
-            Cow::Owned(cloned)
-        } else {
-            Cow::Borrowed(snapshot)
-        };
-
-        // Skip redundant writes when both slots exist and the device state is unchanged.
-        if baseline_path.is_file()
-            && latest_path.is_file()
-            && let Ok(existing) = self.load(&latest_path)
-            && snapshots_state_eq(&existing, to_write.as_ref())
-        {
-            return Ok(latest_path);
-        }
-
-        let payload = serde_json::to_vec(to_write.as_ref()).map_err(|err| BackupError::Io {
-            path: device_dir.clone(),
-            message: err.to_string(),
-        })?;
-
-        // Write baseline on an independent inode so in-place corruption cannot affect both slots.
-        if !baseline_path.exists() {
-            let baseline_tmp = write_temp_file(&device_dir, &payload)?;
-            let link_res = std::fs::hard_link(&baseline_tmp, &baseline_path);
-            let _ = std::fs::remove_file(&baseline_tmp);
-            if let Err(err) = link_res
-                && err.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(BackupError::Io {
-                    path: baseline_path,
-                    message: err.to_string(),
-                });
-            }
-        }
-
-        let latest_tmp = write_temp_file(&device_dir, &payload)?;
-        if let Err(err) = std::fs::rename(&latest_tmp, &latest_path) {
-            let _ = std::fs::remove_file(&latest_tmp);
-            return Err(BackupError::Io {
-                path: latest_path,
-                message: err.to_string(),
-            });
-        }
-
-        Ok(latest_path)
-    }
-
-    fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError> {
-        let bytes = std::fs::read(path).map_err(|err| BackupError::Io {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
-
-        let snapshot: DeviceSnapshot =
-            serde_json::from_slice(&bytes).map_err(|err| BackupError::InvalidFormat {
-                path: path.to_path_buf(),
-                reason: err.to_string(),
-            })?;
-
-        if snapshot.schema_version != SNAPSHOT_SCHEMA_VERSION {
-            return Err(BackupError::InvalidFormat {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "unsupported backup schema version {}; expected {}",
-                    snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION
-                ),
-            });
-        }
-
-        Ok(snapshot)
-    }
-
-    fn latest(&self, device_id: &str) -> Result<BackupEntry, BackupError> {
-        let entries = self.list(device_id)?;
-        entries
-            .iter()
-            .find(|entry| entry.kind == BackupKind::Latest)
-            .cloned()
-            .or_else(|| entries.into_iter().next())
-            .ok_or_else(|| BackupError::NotFound {
-                device_id: device_id.to_string(),
-            })
-    }
-
-    fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError> {
-        let device_dir = self.root.join(sanitize_device_id(device_id));
-        if !device_dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        let slots = [
-            (BackupKind::Latest, device_dir.join(LATEST_FILENAME)),
-            (BackupKind::Baseline, device_dir.join(BASELINE_FILENAME)),
-        ];
-
-        let mut entries = Vec::new();
-        for (kind, path) in slots {
-            if !path.exists() || path.is_dir() {
-                continue;
-            }
-            match self.load(&path) {
-                Ok(snapshot) => entries.push(BackupEntry {
-                    kind,
-                    path,
-                    device_id: snapshot.device_id,
-                    captured_at: snapshot.captured_at,
-                    schema_version: snapshot.schema_version,
-                }),
-                Err(BackupError::InvalidFormat { .. }) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-
-        Ok(entries)
-    }
-}
-
-pub(crate) fn format_utc_iso_timestamp(now: SystemTime) -> String {
-    let duration = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let total_ms = duration.as_millis();
-    let ms = (total_ms % 1000) as u32;
-    let total_secs = (total_ms / 1000) as u64;
-    let days = (total_secs / 86_400) as i64;
-    let secs_of_day = total_secs % 86_400;
-    let hour = (secs_of_day / 3600) as u32;
-    let minute = ((secs_of_day % 3600) / 60) as u32;
-    let second = (secs_of_day % 60) as u32;
-
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
-}
-
-/// Convert days since `1970-01-01` to proleptic Gregorian `(year, month, day)`.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m as u32, d as u32)
-}
-
-fn sanitize_device_id(id: &str) -> String {
-    let sanitized: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() || matches!(sanitized.as_str(), "." | "..") {
-        "device".to_string()
-    } else {
-        sanitized
-    }
-}
-
-fn resolve_backup_root(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, BackupError> {
-    if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("hidra").join("backups"));
-    }
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("hidra")
-            .join("backups"));
-    }
-    Err(BackupError::UnavailableRoot)
 }
 
 enum RefOrOwned<'a, T: ?Sized> {
@@ -1240,6 +878,3 @@ pub fn restore_device_config(
         &backup_store,
     )
 }
-
-#[cfg(test)]
-mod tests;
