@@ -1,12 +1,14 @@
 pub mod hidpp;
 pub mod inspect;
+pub mod write;
 
 use crate::backend::{HidBackend, TransportError};
 use crate::capabilities::InspectionDetails;
 use crate::model::{
     DeviceProtocol, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
 };
-use crate::vendor::VendorDriver;
+use crate::session::{ButtonInfo, ConfigChange, DeviceSnapshot, SessionError};
+use crate::vendor::{VendorDriver, VendorSessionSnapshot};
 
 /// USB Vendor ID for Logitech devices.
 pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
@@ -175,6 +177,52 @@ impl VendorDriver for LogitechDriver {
                 ..Default::default()
             }),
         }
+    }
+
+    fn list_buttons(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Result<Vec<ButtonInfo>, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let mut transport = backend.open(&device.path)?;
+        write::list_hidpp_buttons(transport.as_mut(), device_index)
+    }
+
+    fn capture_snapshot(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Result<VendorSessionSnapshot, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let mut transport = backend.open(&device.path)?;
+        write::capture_hidpp_snapshot(transport.as_mut(), device, device_index)
+    }
+
+    fn apply_changes(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        changes: &[ConfigChange],
+        backend: &dyn HidBackend,
+    ) -> Result<Vec<String>, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let mut transport = backend.open(&device.path)?;
+        write::apply_hidpp_changes(transport.as_mut(), device_index, changes)
+    }
+
+    fn restore_snapshot(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        snapshot: &DeviceSnapshot,
+        backend: &dyn HidBackend,
+    ) -> Result<Vec<String>, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let mut transport = backend.open(&device.path)?;
+        write::restore_hidpp_snapshot(transport.as_mut(), device_index, snapshot)
     }
 }
 
@@ -554,6 +602,203 @@ mod tests {
         assert_eq!(
             slotted_details.capabilities,
             vec![DeviceCapability::ButtonMapping]
+        );
+    }
+
+    #[test]
+    fn write_hooks_open_device_path_once_forward_slot_and_propagate_open_errors() {
+        use crate::backend::{DiscoveryError, HidTransport};
+        use crate::session::{SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        struct QueueTransport {
+            responses: VecDeque<Result<Vec<u8>, TransportError>>,
+        }
+
+        impl HidTransport for QueueTransport {
+            fn write(&mut self, data: &[u8]) -> Result<usize, TransportError> {
+                Ok(data.len())
+            }
+            fn read_timeout(
+                &mut self,
+                buf: &mut [u8],
+                _timeout_ms: i32,
+            ) -> Result<usize, TransportError> {
+                match self.responses.pop_front() {
+                    Some(Ok(pkt)) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Err(TransportError::Timeout),
+                }
+            }
+        }
+
+        struct ScriptedBackend {
+            opened_paths: RefCell<Vec<String>>,
+            result: Result<VecDeque<Result<Vec<u8>, TransportError>>, TransportError>,
+        }
+
+        impl HidBackend for ScriptedBackend {
+            fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
+                unreachable!()
+            }
+            fn physical_key(&self, _iface: &HidInterfaceInfo) -> Option<String> {
+                None
+            }
+            fn open(&self, path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
+                self.opened_paths.borrow_mut().push(path.to_string());
+                match &self.result {
+                    Ok(responses) => Ok(Box::new(QueueTransport {
+                        responses: responses.clone(),
+                    })),
+                    Err(err) => Err(err.clone()),
+                }
+            }
+        }
+
+        let reply = |dev: u8, feat: u8, func: u8, payload: &[u8]| {
+            let mut pkt = vec![0u8; hidpp::LONG_REPORT_LEN];
+            pkt[0] = 0x11;
+            pkt[1] = dev;
+            pkt[2] = feat;
+            pkt[3] = ((func & 0x0F) << 4) | 0x0A;
+            pkt[4..4 + payload.len()].copy_from_slice(payload);
+            Ok(pkt)
+        };
+
+        let driver = LogitechDriver;
+        let group = PhysicalDeviceGroup {
+            physical_key: "usb-1".into(),
+            vendor_id: LOGITECH_VENDOR_ID,
+            product_id: 0xc547,
+            manufacturer: Some("Logitech".into()),
+            product: Some("PRO X SUPERLIGHT 2".into()),
+            interfaces: vec![],
+        };
+        let direct_device = HidDevice {
+            id: "046d:c547@usb-1".into(),
+            manufacturer: "Logitech".into(),
+            model: "PRO X SUPERLIGHT 2".into(),
+            vendor_id: LOGITECH_VENDOR_ID,
+            product_id: 0xc547,
+            protocol: DeviceProtocol::Vendor {
+                name: "HID++ 2.0".into(),
+                version: Some("HID++ 4.5".into()),
+            },
+            device_type: Some(crate::model::DeviceType::Mouse),
+            slot: None,
+            path: "/dev/hidraw9".into(),
+            warning: None,
+        };
+        let snapshot = DeviceSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            device_id: direct_device.id.clone(),
+            vendor_id: direct_device.vendor_id,
+            product_id: direct_device.product_id,
+            manufacturer: direct_device.manufacturer.clone(),
+            model: direct_device.model.clone(),
+            captured_at: "2026-12-19T13:40:12.481Z".into(),
+            structured: StructuredSnapshot {
+                dpi: Some(800),
+                ..Default::default()
+            },
+            vendor_blob: None,
+        };
+
+        let list_backend = ScriptedBackend {
+            opened_paths: RefCell::new(Vec::new()),
+            result: Ok(VecDeque::from(vec![reply(0xFF, 0x00, 0x00, &[0x00])])),
+        };
+        assert_eq!(
+            driver.list_buttons(&direct_device, &group, &list_backend),
+            Ok(vec![])
+        );
+        assert_eq!(*list_backend.opened_paths.borrow(), vec!["/dev/hidraw9"]);
+
+        let slotted_device = HidDevice {
+            slot: Some(2),
+            path: "/dev/hidraw10".into(),
+            ..direct_device.clone()
+        };
+        let capture_backend = ScriptedBackend {
+            opened_paths: RefCell::new(Vec::new()),
+            result: Ok(VecDeque::from(vec![
+                reply(0x02, 0x00, 0x00, &[0x00]),
+                reply(0x02, 0x00, 0x00, &[0x00]),
+                reply(0x02, 0x00, 0x00, &[0x00]),
+                reply(0x02, 0x00, 0x00, &[0x00]),
+                reply(0x02, 0x00, 0x00, &[0x00]),
+                reply(0x02, 0x00, 0x00, &[0x00]),
+            ])),
+        };
+        let captured = driver
+            .capture_snapshot(&slotted_device, &group, &capture_backend)
+            .expect("expected capture_snapshot to succeed");
+        assert_eq!(captured.snapshot.device_id, slotted_device.id);
+        assert_eq!(
+            *capture_backend.opened_paths.borrow(),
+            vec!["/dev/hidraw10"]
+        );
+
+        let apply_backend = ScriptedBackend {
+            opened_paths: RefCell::new(Vec::new()),
+            result: Ok(VecDeque::from(vec![
+                reply(0x02, 0x00, 0x00, &[0x04]),
+                reply(0x02, 0x04, 0x03, &[]),
+            ])),
+        };
+        assert_eq!(
+            driver.apply_changes(
+                &slotted_device,
+                &group,
+                &[ConfigChange::SetDpi { dpi: 800 }],
+                &apply_backend,
+            ),
+            Ok(vec![])
+        );
+        assert_eq!(*apply_backend.opened_paths.borrow(), vec!["/dev/hidraw10"]);
+
+        let restore_backend = ScriptedBackend {
+            opened_paths: RefCell::new(Vec::new()),
+            result: Ok(VecDeque::from(vec![
+                reply(0xFF, 0x00, 0x00, &[0x04]),
+                reply(0xFF, 0x04, 0x03, &[]),
+            ])),
+        };
+        assert_eq!(
+            driver.restore_snapshot(&direct_device, &group, &snapshot, &restore_backend),
+            Ok(vec![])
+        );
+        assert_eq!(*restore_backend.opened_paths.borrow(), vec!["/dev/hidraw9"]);
+
+        let err_backend = ScriptedBackend {
+            opened_paths: RefCell::new(Vec::new()),
+            result: Err(TransportError::PermissionDenied),
+        };
+        assert_eq!(
+            driver.list_buttons(&direct_device, &group, &err_backend),
+            Err(SessionError::Transport(TransportError::PermissionDenied))
+        );
+        assert_eq!(
+            driver.capture_snapshot(&direct_device, &group, &err_backend),
+            Err(SessionError::Transport(TransportError::PermissionDenied))
+        );
+        assert_eq!(
+            driver.apply_changes(
+                &direct_device,
+                &group,
+                &[ConfigChange::SetDpi { dpi: 800 }],
+                &err_backend,
+            ),
+            Err(SessionError::Transport(TransportError::PermissionDenied))
+        );
+        assert_eq!(
+            driver.restore_snapshot(&direct_device, &group, &snapshot, &err_backend),
+            Err(SessionError::Transport(TransportError::PermissionDenied))
         );
     }
 }
