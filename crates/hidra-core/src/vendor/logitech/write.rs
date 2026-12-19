@@ -2,14 +2,15 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use crate::backend::HidTransport;
+use crate::backup::{
+    ButtonMappingState, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
+    format_utc_iso_timestamp,
+};
 use crate::capabilities::{
     DeviceCapability, DeviceTelemetry, DpiTelemetry, InspectionDetails, ProfileMode, ProfileSummary,
 };
 use crate::model::HidDevice;
-use crate::session::{
-    ButtonInfo, ButtonMappingState, ConfigChange, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION,
-    SessionError, StructuredSnapshot, format_utc_iso_timestamp,
-};
+use crate::session::{ButtonInfo, ConfigChange, SessionError};
 use crate::vendor::VendorSessionSnapshot;
 use crate::vendor::logitech::hidpp::{
     FEATURE_IROOT, HidppCallError, format_hidpp2_error, send_and_receive_checked,

@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use hidra_core::backend::DiscoveryError;
+use hidra_core::backup::FsBackupStore;
 use hidra_core::capabilities::ProfileMode;
-use hidra_core::session::FsBackupStore;
 use rstest::rstest;
 
 use super::*;

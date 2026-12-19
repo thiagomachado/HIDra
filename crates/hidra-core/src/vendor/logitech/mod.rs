@@ -3,11 +3,12 @@ pub mod inspect;
 pub mod write;
 
 use crate::backend::{HidBackend, TransportError};
+use crate::backup::DeviceSnapshot;
 use crate::capabilities::InspectionDetails;
 use crate::model::{
     DeviceProtocol, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
 };
-use crate::session::{ButtonInfo, ConfigChange, DeviceSnapshot, SessionError};
+use crate::session::{ButtonInfo, ConfigChange, SessionError};
 use crate::vendor::{VendorDriver, VendorSessionSnapshot};
 
 /// USB Vendor ID for Logitech devices.

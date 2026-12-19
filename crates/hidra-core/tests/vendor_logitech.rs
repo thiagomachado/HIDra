@@ -4,13 +4,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
 use hidra_core::backend::{DiscoveryError, HidBackend, HidTransport, TransportError};
+use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
 use hidra_core::capabilities::{DeviceCapability, DeviceTelemetry, ProfileMode};
 use hidra_core::model::{
     DeviceProtocol, DeviceType, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
 };
-use hidra_core::session::{
-    ConfigChange, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, SessionError, StructuredSnapshot,
-};
+use hidra_core::session::{ConfigChange, SessionError};
 use hidra_core::vendor::VendorDriver;
 use hidra_core::vendor::logitech::hidpp::{is_known_receiver_pid, probe_hidpp_devices};
 use hidra_core::vendor::logitech::{LOGITECH_VENDOR_ID, LogitechDriver, select_hidpp_interface};

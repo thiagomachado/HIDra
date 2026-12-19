@@ -7,11 +7,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
+use hidra_core::backup::{BackupStore, FsBackupStore, RestoreSource};
 use hidra_core::capabilities::ProfileMode;
 use hidra_core::session::{
-    BackupStore, ConfigChange, FsBackupStore, RestoreSource, list_device_backups_with,
-    list_device_buttons_with, resolve_button_spec, restore_device_config_with,
-    run_device_changes_with,
+    ConfigChange, list_device_backups_with, list_device_buttons_with, resolve_button_spec,
+    restore_device_config_with, run_device_changes_with,
 };
 use hidra_core::vendor::VendorRegistry;
 
