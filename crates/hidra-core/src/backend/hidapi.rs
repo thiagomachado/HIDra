@@ -97,34 +97,4 @@ impl HidBackend for HidapiBackend {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_permission_errors_from_messages_and_io_kind() {
-        assert_eq!(
-            classify_error_message("Permission denied"),
-            TransportError::PermissionDenied
-        );
-        assert_eq!(
-            classify_error_message("Access denied by OS"),
-            TransportError::PermissionDenied
-        );
-        assert_eq!(
-            classify_error_message("open failed: EACCES"),
-            TransportError::PermissionDenied
-        );
-        assert_eq!(
-            classify_error_message("device disconnected"),
-            TransportError::Io("device disconnected".to_string())
-        );
-
-        let io_err = hidapi::HidError::IoError {
-            error: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        };
-        assert_eq!(
-            TransportError::from(io_err),
-            TransportError::PermissionDenied
-        );
-    }
-}
+mod tests;
