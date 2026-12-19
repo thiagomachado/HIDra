@@ -100,9 +100,26 @@ pub struct DeviceSnapshot {
     pub vendor_blob: Option<VendorBlobSnapshot>,
 }
 
+/// Slot category for a stored configuration backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupKind {
+    Latest,
+    Baseline,
+    Custom,
+}
+
+/// Source selector passed to [`restore_device_config_with`] and [`restore_device_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreSource<'a> {
+    Latest,
+    Baseline,
+    Path(&'a Path),
+}
+
 /// Metadata for a backup file returned by [`BackupStore::list`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupEntry {
+    pub kind: BackupKind,
     pub path: PathBuf,
     pub device_id: String,
     pub captured_at: String,
@@ -268,10 +285,22 @@ pub trait BackupStore: Send + Sync {
     fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError>;
     fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError>;
     fn latest(&self, device_id: &str) -> Result<BackupEntry, BackupError>;
+    fn baseline(&self, device_id: &str) -> Result<BackupEntry, BackupError> {
+        self.list(device_id)?
+            .into_iter()
+            .find(|entry| entry.kind == BackupKind::Baseline)
+            .ok_or_else(|| BackupError::NotFound {
+                device_id: device_id.to_string(),
+            })
+    }
     fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError>;
 }
 
-/// Filesystem-backed [`BackupStore`] using atomic writes and per-device subdirectories.
+const BASELINE_FILENAME: &str = "baseline.json";
+const LATEST_FILENAME: &str = "latest.json";
+
+/// Filesystem-backed [`BackupStore`] keeping at most two compact JSON snapshots per device:
+/// an immutable `baseline.json` (first write) and an atomically replaced `latest.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsBackupStore {
     root: PathBuf,
@@ -302,6 +331,38 @@ impl FsBackupStore {
     }
 }
 
+fn snapshots_state_eq(a: &DeviceSnapshot, b: &DeviceSnapshot) -> bool {
+    a.vendor_id == b.vendor_id
+        && a.product_id == b.product_id
+        && a.structured == b.structured
+        && a.vendor_blob == b.vendor_blob
+}
+
+fn write_temp_file(device_dir: &Path, payload: &[u8]) -> Result<PathBuf, BackupError> {
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = device_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(BackupError::Io {
+            path: tmp_path,
+            message: err.to_string(),
+        });
+    }
+
+    Ok(tmp_path)
+}
+
 impl BackupStore for FsBackupStore {
     fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError> {
         let device_dir = self.root.join(sanitize_device_id(&snapshot.device_id));
@@ -310,45 +371,56 @@ impl BackupStore for FsBackupStore {
             message: err.to_string(),
         })?;
 
-        let (stem, iso) = format_utc_timestamp_pair(SystemTime::now());
+        let baseline_path = device_dir.join(BASELINE_FILENAME);
+        let latest_path = device_dir.join(LATEST_FILENAME);
+
         let to_write: Cow<'_, DeviceSnapshot> = if snapshot.captured_at.is_empty() {
             let mut cloned = snapshot.clone();
-            cloned.captured_at = iso;
+            cloned.captured_at = format_utc_iso_timestamp(SystemTime::now());
             Cow::Owned(cloned)
         } else {
             Cow::Borrowed(snapshot)
         };
 
-        let payload =
-            serde_json::to_vec_pretty(to_write.as_ref()).map_err(|err| BackupError::Io {
-                path: device_dir.clone(),
-                message: err.to_string(),
-            })?;
+        // Skip redundant writes when both slots exist and the device state is unchanged.
+        if baseline_path.is_file()
+            && latest_path.is_file()
+            && let Ok(existing) = self.load(&latest_path)
+            && snapshots_state_eq(&existing, to_write.as_ref())
+        {
+            return Ok(latest_path);
+        }
 
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = device_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+        let payload = serde_json::to_vec(to_write.as_ref()).map_err(|err| BackupError::Io {
+            path: device_dir.clone(),
+            message: err.to_string(),
+        })?;
 
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            Ok(())
-        })();
+        // Write baseline on an independent inode so in-place corruption cannot affect both slots.
+        if !baseline_path.exists() {
+            let baseline_tmp = write_temp_file(&device_dir, &payload)?;
+            let link_res = std::fs::hard_link(&baseline_tmp, &baseline_path);
+            let _ = std::fs::remove_file(&baseline_tmp);
+            if let Err(err) = link_res
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(BackupError::Io {
+                    path: baseline_path,
+                    message: err.to_string(),
+                });
+            }
+        }
 
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
+        let latest_tmp = write_temp_file(&device_dir, &payload)?;
+        if let Err(err) = std::fs::rename(&latest_tmp, &latest_path) {
+            let _ = std::fs::remove_file(&latest_tmp);
             return Err(BackupError::Io {
-                path: tmp_path,
+                path: latest_path,
                 message: err.to_string(),
             });
         }
 
-        let publish_result = publish_unique_backup(&tmp_path, &device_dir, &stem);
-        let _ = std::fs::remove_file(&tmp_path);
-        publish_result
+        Ok(latest_path)
     }
 
     fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError> {
@@ -377,9 +449,12 @@ impl BackupStore for FsBackupStore {
     }
 
     fn latest(&self, device_id: &str) -> Result<BackupEntry, BackupError> {
-        self.list(device_id)?
-            .into_iter()
-            .next()
+        let entries = self.list(device_id)?;
+        entries
+            .iter()
+            .find(|entry| entry.kind == BackupKind::Latest)
+            .cloned()
+            .or_else(|| entries.into_iter().next())
             .ok_or_else(|| BackupError::NotFound {
                 device_id: device_id.to_string(),
             })
@@ -387,40 +462,23 @@ impl BackupStore for FsBackupStore {
 
     fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError> {
         let device_dir = self.root.join(sanitize_device_id(device_id));
-        let read_dir = match std::fs::read_dir(&device_dir) {
-            Ok(rd) => rd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(BackupError::Io {
-                    path: device_dir,
-                    message: err.to_string(),
-                });
-            }
-        };
+        if !device_dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let slots = [
+            (BackupKind::Latest, device_dir.join(LATEST_FILENAME)),
+            (BackupKind::Baseline, device_dir.join(BASELINE_FILENAME)),
+        ];
 
         let mut entries = Vec::new();
-        for dir_entry in read_dir {
-            let dir_entry = dir_entry.map_err(|err| BackupError::Io {
-                path: device_dir.clone(),
-                message: err.to_string(),
-            })?;
-            let path = dir_entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        for (kind, path) in slots {
+            if !path.exists() || path.is_dir() {
                 continue;
             }
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with('.'))
-            {
-                continue;
-            }
-            if path.is_dir() {
-                continue;
-            }
-
             match self.load(&path) {
                 Ok(snapshot) => entries.push(BackupEntry {
+                    kind,
                     path,
                     device_id: snapshot.device_id,
                     captured_at: snapshot.captured_at,
@@ -431,57 +489,11 @@ impl BackupStore for FsBackupStore {
             }
         }
 
-        entries.sort_by_key(|entry| std::cmp::Reverse(backup_sort_key(&entry.path)));
         Ok(entries)
     }
 }
 
-fn publish_unique_backup(
-    tmp_path: &Path,
-    device_dir: &Path,
-    stem: &str,
-) -> Result<PathBuf, BackupError> {
-    for suffix in 0u32..10_000 {
-        let file_name = if suffix == 0 {
-            format!("{stem}.json")
-        } else {
-            format!("{stem}-{suffix:02}.json")
-        };
-        let candidate = device_dir.join(file_name);
-        match std::fs::hard_link(tmp_path, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(BackupError::Io {
-                    path: candidate,
-                    message: err.to_string(),
-                });
-            }
-        }
-    }
-    Err(BackupError::Io {
-        path: device_dir.to_path_buf(),
-        message: format!("exhausted unique backup filenames for timestamp {stem}"),
-    })
-}
-
-fn backup_sort_key(path: &Path) -> (String, u32) {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    if let Some((prefix, suffix)) = stem.rsplit_once('-')
-        && prefix.ends_with('Z')
-        && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(seq) = suffix.parse::<u32>()
-    {
-        return (prefix.to_string(), seq);
-    }
-    (stem.to_string(), 0)
-}
-
-pub(crate) fn format_utc_timestamp_pair(now: SystemTime) -> (String, String) {
+pub(crate) fn format_utc_iso_timestamp(now: SystemTime) -> String {
     let duration = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_ms = duration.as_millis();
     let ms = (total_ms % 1000) as u32;
@@ -493,9 +505,7 @@ pub(crate) fn format_utc_timestamp_pair(now: SystemTime) -> (String, String) {
     let second = (secs_of_day % 60) as u32;
 
     let (year, month, day) = civil_from_days(days);
-    let stem = format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}{ms:03}Z");
-    let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z");
-    (stem, iso)
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
 }
 
 /// Convert days since `1970-01-01` to proleptic Gregorian `(year, month, day)`.
@@ -1163,20 +1173,26 @@ pub fn list_device_backups(target: &str) -> Result<BackupListReport, SessionErro
     )
 }
 
-/// Restores `target` from `backup_path` (or the latest stored backup when `None`) after saving
-/// a fresh safety backup of the current device state.
+/// Restores `target` from `source` (`Latest`, `Baseline`, or an explicit file `Path`) after
+/// saving a safety backup of the current device state into the `latest` slot (never overwriting
+/// `baseline`).
 pub fn restore_device_config_with(
     target: &str,
-    backup_path: Option<&Path>,
+    source: RestoreSource<'_>,
     hid_backend: &dyn HidBackend,
     non_hid_backend: &dyn NonHidBackend,
     registry: &VendorRegistry,
     backup_store: &dyn BackupStore,
 ) -> Result<RestoreReport, SessionError> {
     let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
-    let (restored_from, snapshot) = match backup_path {
-        Some(path) => (path.to_path_buf(), backup_store.load(path)?),
-        None => {
+    let (restored_from, snapshot) = match source {
+        RestoreSource::Path(path) => (path.to_path_buf(), backup_store.load(path)?),
+        RestoreSource::Baseline => {
+            let baseline = backup_store.baseline(&entry.device.id)?;
+            let loaded = backup_store.load(&baseline.path)?;
+            (baseline.path, loaded)
+        }
+        RestoreSource::Latest => {
             let latest = backup_store.latest(&entry.device.id)?;
             let loaded = backup_store.load(&latest.path)?;
             (latest.path, loaded)
@@ -1205,11 +1221,11 @@ pub fn restore_device_config_with(
     })
 }
 
-/// Restores `target` from `backup_path` (or the latest stored backup when `None`) using platform
-/// backends, the default vendor registry, and the default [`FsBackupStore`].
+/// Restores `target` from `source` (`Latest`, `Baseline`, or an explicit file `Path`) using
+/// platform backends, the default vendor registry, and the default [`FsBackupStore`].
 pub fn restore_device_config(
     target: &str,
-    backup_path: Option<&Path>,
+    source: RestoreSource<'_>,
 ) -> Result<RestoreReport, SessionError> {
     let hid_backend = HidapiBackend::new().map_err(InspectError::from)?;
     let non_hid_backend = default_non_hid_backend();
@@ -1217,7 +1233,7 @@ pub fn restore_device_config(
     let backup_store = FsBackupStore::open_default()?;
     restore_device_config_with(
         target,
-        backup_path,
+        source,
         &hid_backend,
         non_hid_backend.as_ref(),
         &registry,
@@ -1358,10 +1374,10 @@ mod tests {
     }
 
     #[test]
-    fn fs_backup_store_sanitizes_ids_handles_collisions_and_lists_newest_first() {
+    fn fs_backup_store_keeps_only_baseline_and_latest_compact_json_and_skips_identical_writes() {
         assert_eq!(sanitize_device_id("046d:c547@3-2.3:1"), "046d_c547_3-2.3_1");
 
-        let root = temp_test_dir("collisions");
+        let root = temp_test_dir("bounded_slots");
         let store = FsBackupStore::new(root.clone());
         let device_id = "046d:c547@3-2.3:1";
 
@@ -1372,47 +1388,71 @@ mod tests {
                 device_id: device_id.to_string()
             })
         );
+        assert_eq!(
+            store.baseline(device_id),
+            Err(BackupError::NotFound {
+                device_id: device_id.to_string()
+            })
+        );
 
-        let mut s1 = sample_snapshot(device_id, "");
-        s1.structured.dpi = Some(800);
-        let mut s2 = sample_snapshot(device_id, "");
-        s2.structured.dpi = Some(1600);
-        let mut s3 = sample_snapshot(device_id, "");
-        s3.structured.dpi = Some(3200);
-
-        let p1 = store.save(&s1).unwrap();
-        let p2 = store.save(&s2).unwrap();
-        let p3 = store.save(&s3).unwrap();
-
-        assert_ne!(p1, p2);
-        assert_ne!(p2, p3);
-        assert_ne!(p1, p3);
+        let mut first = sample_snapshot(device_id, "2026-12-19T13:00:00.000Z");
+        first.structured.dpi = Some(800);
+        let first_path = store.save(&first).unwrap();
 
         let device_dir = root.join("046d_c547_3-2.3_1");
-        let entries: Vec<_> = std::fs::read_dir(&device_dir)
+        let baseline_path = device_dir.join(BASELINE_FILENAME);
+        let latest_path = device_dir.join(LATEST_FILENAME);
+        assert_eq!(first_path, latest_path);
+        assert!(baseline_path.is_file());
+        assert!(latest_path.is_file());
+
+        // Saving identical state (even with a newer timestamp) skips rewriting latest.json
+        let mut duplicate = sample_snapshot(device_id, "2026-12-19T13:01:00.000Z");
+        duplicate.structured.dpi = Some(800);
+        assert_eq!(store.save(&duplicate).unwrap(), latest_path);
+        assert_eq!(
+            store.load(&latest_path).unwrap().captured_at,
+            "2026-12-19T13:00:00.000Z"
+        );
+
+        // Saving 9 more distinct states keeps strictly 2 files: immutable baseline + updated latest
+        for step in 1u16..=9 {
+            let mut snap = sample_snapshot(device_id, "");
+            snap.structured.dpi = Some(800 + step * 100);
+            assert_eq!(store.save(&snap).unwrap(), latest_path);
+        }
+
+        let mut entries: Vec<_> = std::fs::read_dir(&device_dir)
             .unwrap()
             .map(|r| r.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 3);
-        assert!(entries.iter().all(|name| name.ends_with(".json")));
-        assert!(!entries.iter().any(|name| name.starts_with(".tmp-")));
+        entries.sort();
+        assert_eq!(entries, vec!["baseline.json", "latest.json"]);
+
+        // Stored JSON is compact (no pretty newlines)
+        let raw_latest = std::fs::read_to_string(&latest_path).unwrap();
+        assert!(!raw_latest.contains('\n'));
 
         let listed = store.list(device_id).unwrap();
-        assert_eq!(listed.len(), 3);
-        assert_eq!(listed[0].path, p3);
-        assert_eq!(listed[1].path, p2);
-        assert_eq!(listed[2].path, p1);
-        assert_eq!(store.latest(device_id).unwrap(), listed[0]);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].kind, BackupKind::Latest);
+        assert_eq!(listed[0].path, latest_path);
+        assert_eq!(listed[1].kind, BackupKind::Baseline);
+        assert_eq!(listed[1].path, baseline_path);
 
-        let loaded = store.load(&p2).unwrap();
-        assert_eq!(loaded.structured.dpi, Some(1600));
-        assert!(!loaded.captured_at.is_empty());
+        assert_eq!(store.latest(device_id).unwrap(), listed[0]);
+        assert_eq!(store.baseline(device_id).unwrap(), listed[1]);
+        assert_eq!(
+            store.load(&baseline_path).unwrap().structured.dpi,
+            Some(800)
+        );
+        assert_eq!(store.load(&latest_path).unwrap().structured.dpi, Some(1700));
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn fs_backup_store_normalizes_dot_device_ids_and_skips_json_directories() {
+    fn fs_backup_store_normalizes_dot_device_ids_and_skips_slot_directories() {
         assert_eq!(sanitize_device_id("."), "device");
         assert_eq!(sanitize_device_id(".."), "device");
 
@@ -1425,11 +1465,13 @@ mod tests {
         assert_eq!(saved_path.parent(), Some(expected_dir.as_path()));
         assert!(saved_path.starts_with(&root));
 
-        let stray_dir = expected_dir.join("stray.json");
-        std::fs::create_dir_all(&stray_dir).unwrap();
+        let baseline_path = expected_dir.join(BASELINE_FILENAME);
+        std::fs::remove_file(&baseline_path).unwrap();
+        std::fs::create_dir_all(&baseline_path).unwrap();
 
         let listed = store.list("..").unwrap();
         assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, BackupKind::Latest);
         assert_eq!(listed[0].path, saved_path);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1442,33 +1484,28 @@ mod tests {
         let device_id = "046d:c547@3-2.3:1";
 
         let valid = sample_snapshot(device_id, "2026-12-19T13:40:12.481Z");
-        let valid_path = store.save(&valid).unwrap();
+        let latest_path = store.save(&valid).unwrap();
+        let device_dir = latest_path.parent().unwrap();
+        let baseline_path = device_dir.join(BASELINE_FILENAME);
 
-        let device_dir = valid_path.parent().unwrap();
-        let bad_json_path = device_dir.join("20261219T134013000Z.json");
-        std::fs::write(&bad_json_path, "{not json").unwrap();
+        std::fs::write(&baseline_path, "{not json").unwrap();
+        assert!(matches!(
+            store.load(&baseline_path),
+            Err(BackupError::InvalidFormat { .. })
+        ));
+        let listed = store.list(device_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, BackupKind::Latest);
+        assert_eq!(listed[0].path, latest_path);
 
         let mut bad_schema = sample_snapshot(device_id, "2026-12-19T13:40:14.000Z");
         bad_schema.schema_version = 2;
-        let bad_schema_path = device_dir.join("20261219T134014000Z.json");
-        std::fs::write(
-            &bad_schema_path,
-            serde_json::to_string_pretty(&bad_schema).unwrap(),
-        )
-        .unwrap();
-
+        std::fs::write(&latest_path, serde_json::to_vec(&bad_schema).unwrap()).unwrap();
         assert!(matches!(
-            store.load(&bad_json_path),
+            store.load(&latest_path),
             Err(BackupError::InvalidFormat { .. })
         ));
-        assert!(matches!(
-            store.load(&bad_schema_path),
-            Err(BackupError::InvalidFormat { .. })
-        ));
-
-        let listed = store.list(device_id).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].path, valid_path);
+        assert!(store.list(device_id).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1494,45 +1531,31 @@ mod tests {
     }
 
     #[test]
-    fn formats_utc_timestamp_pair_for_epoch_and_known_date() {
+    fn formats_utc_iso_timestamp_for_epoch_and_known_date() {
         assert_eq!(
-            format_utc_timestamp_pair(UNIX_EPOCH),
-            (
-                "19700101T000000000Z".to_string(),
-                "1970-01-01T00:00:00.000Z".to_string()
-            )
+            format_utc_iso_timestamp(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000Z"
         );
         assert_eq!(
-            format_utc_timestamp_pair(UNIX_EPOCH + Duration::from_millis(1_797_687_612_481)),
-            (
-                "20261219T134012481Z".to_string(),
-                "2026-12-19T13:40:12.481Z".to_string()
-            )
+            format_utc_iso_timestamp(UNIX_EPOCH + Duration::from_millis(1_797_687_612_481)),
+            "2026-12-19T13:40:12.481Z"
         );
     }
 
     #[test]
-    fn fs_backup_store_orders_same_millisecond_collision_suffixes_newest_first() {
-        let root = temp_test_dir("same_ms");
+    fn fs_backup_store_falls_back_to_baseline_when_latest_is_missing() {
+        let root = temp_test_dir("baseline_fallback");
         let store = FsBackupStore::new(root.clone());
         let device_id = "046d:c547@3-2.3:1";
-        let device_dir = root.join(sanitize_device_id(device_id));
-        std::fs::create_dir_all(&device_dir).unwrap();
 
-        let snap = sample_snapshot(device_id, "2026-12-19T13:40:12.481Z");
-        let payload = serde_json::to_string_pretty(&snap).unwrap();
-        let base = device_dir.join("20261219T134012481Z.json");
-        let s1 = device_dir.join("20261219T134012481Z-01.json");
-        let s2 = device_dir.join("20261219T134012481Z-02.json");
-        std::fs::write(&base, &payload).unwrap();
-        std::fs::write(&s1, &payload).unwrap();
-        std::fs::write(&s2, &payload).unwrap();
+        let snap = sample_snapshot(device_id, "2026-12-19T13:00:00.000Z");
+        let latest_path = store.save(&snap).unwrap();
+        let baseline_path = latest_path.parent().unwrap().join(BASELINE_FILENAME);
+        std::fs::remove_file(&latest_path).unwrap();
 
-        let listed = store.list(device_id).unwrap();
-        assert_eq!(listed.len(), 3);
-        assert_eq!(listed[0].path, s2);
-        assert_eq!(listed[1].path, s1);
-        assert_eq!(listed[2].path, base);
+        let fallback = store.latest(device_id).unwrap();
+        assert_eq!(fallback.kind, BackupKind::Baseline);
+        assert_eq!(fallback.path, baseline_path);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1617,11 +1640,23 @@ mod tests {
 
             fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError> {
                 let saved = self.saved.lock().unwrap();
-                Ok(saved
+                let matching: Vec<_> = saved
                     .iter()
                     .rev()
                     .filter(|(_, s)| s.device_id == device_id)
-                    .map(|(p, s)| BackupEntry {
+                    .collect();
+                let count = matching.len();
+                Ok(matching
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (p, s))| BackupEntry {
+                        kind: if idx == 0 {
+                            BackupKind::Latest
+                        } else if idx + 1 == count {
+                            BackupKind::Baseline
+                        } else {
+                            BackupKind::Custom
+                        },
                         path: p.clone(),
                         device_id: s.device_id.clone(),
                         captured_at: s.captured_at.clone(),
@@ -2447,7 +2482,7 @@ mod tests {
             assert_eq!(
                 restore_device_config_with(
                     "045e:028e@usb-9",
-                    None,
+                    RestoreSource::Latest,
                     &empty_hid,
                     &non_hid,
                     &empty_registry,
@@ -2478,7 +2513,7 @@ mod tests {
             assert_eq!(
                 restore_device_config_with(
                     DEVICE_ID,
-                    None,
+                    RestoreSource::Latest,
                     &generic_hid,
                     &empty_non_hid,
                     &empty_registry,
@@ -2532,7 +2567,7 @@ mod tests {
             assert_eq!(
                 restore_device_config_with(
                     DEVICE_ID,
-                    None,
+                    RestoreSource::Latest,
                     &generic_hid,
                     &empty_non_hid,
                     &denied_registry,
@@ -2683,9 +2718,15 @@ mod tests {
             store.seed(latest_path.clone(), latest_snap.clone());
 
             // Restore latest saves safety backup strictly before restore_snapshot
-            let latest_report =
-                restore_device_config_with(DEVICE_ID, None, &hid, &non_hid, &registry, &store)
-                    .unwrap();
+            let latest_report = restore_device_config_with(
+                DEVICE_ID,
+                RestoreSource::Latest,
+                &hid,
+                &non_hid,
+                &registry,
+                &store,
+            )
+            .unwrap();
             assert_eq!(latest_report.device_id, DEVICE_ID);
             assert_eq!(latest_report.restored_from, latest_path);
             assert_eq!(
@@ -2698,11 +2739,32 @@ mod tests {
             );
             assert_eq!(*restored.lock().unwrap(), vec![latest_snap]);
 
+            // Restore baseline selects the Baseline entry
+            events.lock().unwrap().clear();
+            let baseline_report = restore_device_config_with(
+                DEVICE_ID,
+                RestoreSource::Baseline,
+                &hid,
+                &non_hid,
+                &registry,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(baseline_report.restored_from, old_path);
+            assert_eq!(
+                baseline_report.safety_backup_path,
+                PathBuf::from("/backups/snap-4.json")
+            );
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["capture", "backup.save", "restore_snapshot"]
+            );
+
             // Restore explicit older path
             events.lock().unwrap().clear();
             let explicit_report = restore_device_config_with(
                 DEVICE_ID,
-                Some(&old_path),
+                RestoreSource::Path(&old_path),
                 &hid,
                 &non_hid,
                 &registry,
@@ -2712,7 +2774,7 @@ mod tests {
             assert_eq!(explicit_report.restored_from, old_path);
             assert_eq!(
                 explicit_report.safety_backup_path,
-                PathBuf::from("/backups/snap-4.json")
+                PathBuf::from("/backups/snap-5.json")
             );
             assert_eq!(
                 *events.lock().unwrap(),
@@ -2728,7 +2790,7 @@ mod tests {
             assert_eq!(
                 restore_device_config_with(
                     DEVICE_ID,
-                    Some(&wrong_path),
+                    RestoreSource::Path(&wrong_path),
                     &hid,
                     &non_hid,
                     &registry,
@@ -2768,11 +2830,83 @@ mod tests {
             store.seed(PathBuf::from("/backups/valid.json"), snap);
 
             assert!(matches!(
-                restore_device_config_with(DEVICE_ID, None, &hid, &non_hid, &registry, &store),
+                restore_device_config_with(
+                    DEVICE_ID,
+                    RestoreSource::Latest,
+                    &hid,
+                    &non_hid,
+                    &registry,
+                    &store
+                ),
                 Err(SessionError::Backup(BackupError::Io { .. }))
             ));
             assert_eq!(*events.lock().unwrap(), vec!["capture", "backup.save"]);
             assert!(restored.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn restore_device_config_with_fs_store_swaps_latest_and_preserves_baseline() {
+            let root = temp_test_dir("restore_swap");
+            let store = FsBackupStore::new(root.clone());
+            let hid = StubHidBackend::single_vendor_device();
+            let non_hid = StubNonHidBackend(vec![]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let driver = FakeWriteDriver::new(events);
+            let restored = driver.restored_snapshots.clone();
+            let registry = VendorRegistry::new(vec![Box::new(driver)]);
+
+            let mut base_snap = sample_snapshot(DEVICE_ID, "2026-12-19T12:00:00.000Z");
+            base_snap.vendor_id = VENDOR_ID;
+            base_snap.product_id = PRODUCT_ID;
+            base_snap.structured.dpi = Some(400);
+            store.save(&base_snap).unwrap();
+
+            let mut latest_snap = base_snap.clone();
+            latest_snap.captured_at = "2026-12-19T13:00:00.000Z".to_string();
+            latest_snap.structured.dpi = Some(3200);
+            store.save(&latest_snap).unwrap();
+
+            // FakeWriteDriver captures dpi=800; restoring Latest saves 800 to latest.json and keeps baseline=400
+            let report = restore_device_config_with(
+                DEVICE_ID,
+                RestoreSource::Latest,
+                &hid,
+                &non_hid,
+                &registry,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(restored.lock().unwrap()[0].structured.dpi, Some(3200));
+            assert_eq!(
+                store
+                    .load(&report.safety_backup_path)
+                    .unwrap()
+                    .structured
+                    .dpi,
+                Some(800)
+            );
+            assert_eq!(
+                store
+                    .load(&store.baseline(DEVICE_ID).unwrap().path)
+                    .unwrap()
+                    .structured
+                    .dpi,
+                Some(400)
+            );
+
+            // Restoring Baseline replays dpi=400
+            restore_device_config_with(
+                DEVICE_ID,
+                RestoreSource::Baseline,
+                &hid,
+                &non_hid,
+                &registry,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(restored.lock().unwrap()[1].structured.dpi, Some(400));
+
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

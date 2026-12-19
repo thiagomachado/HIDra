@@ -8,7 +8,7 @@ use crate::capabilities::{
 use crate::model::HidDevice;
 use crate::session::{
     ButtonInfo, ButtonMappingState, ConfigChange, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION,
-    SessionError, StructuredSnapshot, format_utc_timestamp_pair,
+    SessionError, StructuredSnapshot, format_utc_iso_timestamp,
 };
 use crate::vendor::VendorSessionSnapshot;
 use crate::vendor::logitech::hidpp::{
@@ -447,7 +447,7 @@ pub(crate) fn capture_hidpp_snapshot(
             .collect();
     }
 
-    let (_, captured_at) = format_utc_timestamp_pair(SystemTime::now());
+    let captured_at = format_utc_iso_timestamp(SystemTime::now());
     Ok(VendorSessionSnapshot {
         details: InspectionDetails {
             capabilities,

@@ -7,8 +7,8 @@ use hidra_core::model::{
     DeviceProtocol, DeviceType, DiscoveryResult, HidDevice, NonHidDevice, ProbeWarning,
 };
 use hidra_core::session::{
-    BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, RestoreReport,
-    SessionError,
+    BackupKind, BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange,
+    RestoreReport, SessionError,
 };
 
 const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Run `make release` (or grant capabilities via `sudo setcap cap_dac_override+ep <binary>`, or run with elevated privileges) to enable full device queries.";
@@ -615,6 +615,14 @@ pub fn format_button_list_json(report: &ButtonListReport) -> Result<String, serd
     serde_json::to_string_pretty(report)
 }
 
+fn format_backup_kind(kind: BackupKind) -> &'static str {
+    match kind {
+        BackupKind::Latest => "latest",
+        BackupKind::Baseline => "baseline",
+        BackupKind::Custom => "custom",
+    }
+}
+
 /// Formats a device backup listing as an aligned English text table.
 pub fn format_backup_list(report: &BackupListReport) -> String {
     if report.backups.is_empty() {
@@ -622,10 +630,15 @@ pub fn format_backup_list(report: &BackupListReport) -> String {
     }
 
     let mut rows = Vec::with_capacity(report.backups.len() + 1);
-    rows.push(vec!["CAPTURED AT".to_string(), "PATH".to_string()]);
+    rows.push(vec![
+        "KIND".to_string(),
+        "CAPTURED AT".to_string(),
+        "PATH".to_string(),
+    ]);
 
     for entry in &report.backups {
         rows.push(vec![
+            format_backup_kind(entry.kind).to_string(),
             entry.captured_at.clone(),
             entry.path.display().to_string(),
         ]);
@@ -1292,19 +1305,34 @@ mod tests {
 
         let backups = BackupListReport {
             device_id: "046d:c547@3-2.3:1".into(),
-            backups: vec![BackupEntry {
-                path: PathBuf::from("/path/to/backup.json"),
-                device_id: "046d:c547@3-2.3:1".into(),
-                captured_at: "2026-12-19T13:40:12.481Z".into(),
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-            }],
+            backups: vec![
+                BackupEntry {
+                    kind: BackupKind::Latest,
+                    path: PathBuf::from("/path/to/latest.json"),
+                    device_id: "046d:c547@3-2.3:1".into(),
+                    captured_at: "2026-12-19T13:45:00.000Z".into(),
+                    schema_version: SNAPSHOT_SCHEMA_VERSION,
+                },
+                BackupEntry {
+                    kind: BackupKind::Baseline,
+                    path: PathBuf::from("/path/to/baseline.json"),
+                    device_id: "046d:c547@3-2.3:1".into(),
+                    captured_at: "2026-12-19T13:40:12.481Z".into(),
+                    schema_version: SNAPSHOT_SCHEMA_VERSION,
+                },
+            ],
         };
         let backups_text = format_backup_list(&backups);
         assert!(backups_text.starts_with("Backups for 046d:c547@3-2.3:1:\n"));
+        assert!(backups_text.contains("KIND"));
         assert!(backups_text.contains("CAPTURED AT"));
         assert!(backups_text.contains("PATH"));
+        assert!(backups_text.contains("latest"));
+        assert!(backups_text.contains("baseline"));
+        assert!(backups_text.contains("2026-12-19T13:45:00.000Z"));
+        assert!(backups_text.contains("/path/to/latest.json"));
         assert!(backups_text.contains("2026-12-19T13:40:12.481Z"));
-        assert!(backups_text.contains("/path/to/backup.json"));
+        assert!(backups_text.contains("/path/to/baseline.json"));
 
         let empty_backups = BackupListReport {
             device_id: "046d:c547@3-2.3:1".into(),
@@ -1320,7 +1348,9 @@ mod tests {
         let backups_json: serde_json::Value =
             serde_json::from_str(&format_backup_list_json(&backups).unwrap()).unwrap();
         assert_eq!(backups_json["device_id"], "046d:c547@3-2.3:1");
-        assert_eq!(backups_json["backups"].as_array().unwrap().len(), 1);
+        assert_eq!(backups_json["backups"].as_array().unwrap().len(), 2);
+        assert_eq!(backups_json["backups"][0]["kind"], "Latest");
+        assert_eq!(backups_json["backups"][1]["kind"], "Baseline");
     }
 
     #[test]

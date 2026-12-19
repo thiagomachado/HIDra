@@ -7,8 +7,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
 use hidra_core::capabilities::ProfileMode;
 use hidra_core::session::{
-    BackupStore, ConfigChange, FsBackupStore, list_device_backups_with, list_device_buttons_with,
-    resolve_button_spec, restore_device_config_with, run_device_changes_with,
+    BackupStore, ConfigChange, FsBackupStore, RestoreSource, list_device_backups_with,
+    list_device_buttons_with, resolve_button_spec, restore_device_config_with,
+    run_device_changes_with,
 };
 use hidra_core::vendor::VendorRegistry;
 
@@ -179,9 +180,16 @@ enum ConfigCommands {
         #[arg(
             long,
             value_name = "PATH",
+            conflicts_with = "baseline",
             help = "Path to a specific backup file (defaults to latest)"
         )]
         backup: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "backup",
+            help = "Restore the original baseline backup captured before the first HIDra write"
+        )]
+        baseline: bool,
         #[arg(long, help = "Output restore report as JSON")]
         json: bool,
     },
@@ -382,13 +390,20 @@ fn run_with_backends_impl(
                 ConfigCommands::Restore {
                     target,
                     backup,
+                    baseline,
                     json,
                 },
         } => {
             let store = backup_store.ok_or_else(|| "Backup store is unavailable".to_string())?;
+            let source = match (backup.as_deref(), baseline) {
+                (Some(path), false) => RestoreSource::Path(path),
+                (None, true) => RestoreSource::Baseline,
+                (None, false) => RestoreSource::Latest,
+                (Some(_), true) => unreachable!("clap enforces --backup conflicts with --baseline"),
+            };
             let report = restore_device_config_with(
                 &target,
-                backup.as_deref(),
+                source,
                 hid_backend,
                 non_hid_backend,
                 &registry,
@@ -878,6 +893,7 @@ mod tests {
                 command: ConfigCommands::Restore {
                     ref target,
                     backup: None,
+                    baseline: false,
                     json: false,
                 }
             } if target == "dev1"
@@ -917,15 +933,50 @@ mod tests {
                     ConfigCommands::Restore {
                         target,
                         backup,
+                        baseline,
                         json,
                     },
             } => {
                 assert_eq!(target, "dev1");
                 assert_eq!(backup, Some(std::path::PathBuf::from("/tmp/b.json")));
+                assert!(!baseline);
                 assert!(json);
             }
             _ => panic!("expected config restore command"),
         }
+
+        let cfg_restore_baseline =
+            Cli::try_parse_from(["hidra", "config", "restore", "dev1", "--baseline"]).unwrap();
+        match cfg_restore_baseline.command {
+            Commands::Config {
+                command:
+                    ConfigCommands::Restore {
+                        target,
+                        backup,
+                        baseline,
+                        json,
+                    },
+            } => {
+                assert_eq!(target, "dev1");
+                assert_eq!(backup, None);
+                assert!(baseline);
+                assert!(!json);
+            }
+            _ => panic!("expected config restore command"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "hidra",
+                "config",
+                "restore",
+                "dev1",
+                "--baseline",
+                "--backup",
+                "/tmp/b.json"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1411,8 +1462,11 @@ mod tests {
             &store,
         )
         .unwrap();
+        assert!(backups_out.contains("KIND"));
         assert!(backups_out.contains("CAPTURED AT"));
         assert!(backups_out.contains("PATH"));
+        assert!(backups_out.contains("latest"));
+        assert!(backups_out.contains("baseline"));
 
         let backups_json_out = run_with_backends_and_store(
             Cli::try_parse_from(["hidra", "config", "backups", dev_id, "--json"]).unwrap(),
@@ -1423,8 +1477,10 @@ mod tests {
         .unwrap();
         let backups_json: serde_json::Value = serde_json::from_str(&backups_json_out).unwrap();
         let all_backups = backups_json["backups"].as_array().unwrap();
-        assert_eq!(all_backups.len(), 6);
-        let earliest_backup = all_backups.last().unwrap()["path"].as_str().unwrap();
+        assert_eq!(all_backups.len(), 2);
+        assert_eq!(all_backups[0]["kind"], "Latest");
+        assert_eq!(all_backups[1]["kind"], "Baseline");
+        let baseline_backup = all_backups[1]["path"].as_str().unwrap();
 
         // Offline ID lookup when device is unplugged
         let empty_hid = StubHidBackend { result: Ok(vec![]) };
@@ -1436,9 +1492,9 @@ mod tests {
         )
         .unwrap();
         assert!(offline_backups.contains(&format!("Backups for {dev_id}:")));
-        assert!(offline_backups.contains(earliest_backup));
+        assert!(offline_backups.contains(baseline_backup));
 
-        // 9. config restore (latest --json, then explicit --backup text)
+        // 9. config restore (latest --json, then --baseline text)
         let restore_latest_out = run_with_backends_and_store(
             Cli::try_parse_from(["hidra", "config", "restore", dev_id, "--json"]).unwrap(),
             &hid,
@@ -1451,6 +1507,19 @@ mod tests {
         assert_eq!(restore_latest_json["device_id"], dev_id);
         assert!(restore_latest_json["safety_backup_path"].as_str().is_some());
 
+        let restore_baseline_out = run_with_backends_and_store(
+            Cli::try_parse_from(["hidra", "config", "restore", dev_id, "--baseline"]).unwrap(),
+            &hid,
+            &non_hid,
+            &store,
+        )
+        .unwrap();
+        assert!(restore_baseline_out.contains(&format!("Restored {dev_id}")));
+        assert!(restore_baseline_out.contains(baseline_backup));
+        assert_eq!(state.lock().unwrap().dpi, 800);
+        assert_eq!(state.lock().unwrap().profile_mode, ProfileMode::Onboard);
+
+        // Explicit --backup path also works against baseline.json
         let restore_explicit_out = run_with_backends_and_store(
             Cli::try_parse_from([
                 "hidra",
@@ -1458,7 +1527,7 @@ mod tests {
                 "restore",
                 dev_id,
                 "--backup",
-                earliest_backup,
+                baseline_backup,
             ])
             .unwrap(),
             &hid,
@@ -1466,10 +1535,7 @@ mod tests {
             &store,
         )
         .unwrap();
-        assert!(restore_explicit_out.contains(&format!("Restored {dev_id}")));
-        assert!(restore_explicit_out.contains(earliest_backup));
-        assert_eq!(state.lock().unwrap().dpi, 800);
-        assert_eq!(state.lock().unwrap().profile_mode, ProfileMode::Onboard);
+        assert!(restore_explicit_out.contains(baseline_backup));
 
         // 10. Error paths:
         // ReadOnlyDevice
