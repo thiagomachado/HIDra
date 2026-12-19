@@ -49,4 +49,6 @@ make coverage
 
 ### Testing & Hardware Isolation
 
-Default unit tests (`make test` / `cargo test --workspace`) must never depend on locally attached HID devices, `/dev/hidraw*`, `/sys/class/hidraw`, or `HidapiBackend::new()`. Protocol, discovery, and CLI tests must use mocked `HidBackend` / `HidTransport` implementations, and any future live-hardware tests must be gated with `#[ignore]`.
+Default tests (`make test` / `cargo test --workspace`) must never depend on locally attached HID devices, `/dev/hidraw*`, `/sys/class/hidraw`, or `HidapiBackend::new()`. Protocol, discovery, and CLI tests must use mocked `HidBackend` / `HidTransport` implementations, and any future live-hardware tests must be gated with `#[ignore]`.
+
+Test suites follow a uniform workspace layout: public API tests for `hidra-core` live in `crates/hidra-core/tests/` (sharing `tests/common/mod.rs`), white-box unit tests live in external `tests.rs` modules declared via `#[cfg(test)] mod tests;` (sharing crate-local `test_support.rs` modules), and parametric input-to-output cases use `rstest` with named `#[case::...]` entries.
