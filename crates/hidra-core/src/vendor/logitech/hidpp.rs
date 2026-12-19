@@ -120,7 +120,7 @@ fn send_and_receive_core(
 
         if buf[2] == 0x8F {
             if buf[3] == feature_index {
-                return Err(HidppCallError::Hidpp1 { code: buf[4] });
+                return Err(HidppCallError::Hidpp1 { code: buf[5] });
             }
             continue;
         }
@@ -675,9 +675,9 @@ mod tests {
         assert_eq!(format_hidpp2_error(0x09), "unsupported");
         assert_eq!(format_hidpp2_error(0x7F), "protocol error");
 
-        // HID++ 1.0 error 0x8F matching feature_index -> Err(HidppCallError::Hidpp1 { code })
+        // HID++ 1.0 error 0x8F matching feature_index -> Err(HidppCallError::Hidpp1 { code: buf[5] })
         let mut hidpp1_err = vec![0u8; SHORT_REPORT_LEN];
-        hidpp1_err[0..5].copy_from_slice(&[0x10, 0xff, 0x8f, 0x03, 0x09]);
+        hidpp1_err.copy_from_slice(&[0x10, 0xff, 0x8f, 0x03, 0x1a, 0x09, 0x00]);
         let mut transport = MockTransport::new(vec![Ok(hidpp1_err)]);
         assert_eq!(
             send_and_receive_checked(&mut transport, 0xff, 0x03, 0x01, &[]),

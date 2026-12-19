@@ -202,74 +202,43 @@ fn resolve_report_rate_feature(
     Ok(None)
 }
 
-fn write_profile_mode(
-    transport: &mut dyn HidTransport,
-    device_index: u8,
-    feat_idx: u8,
-    mode: ProfileMode,
-) -> Result<(), SessionError> {
-    let mode_byte = match mode {
-        ProfileMode::Onboard => 1,
-        ProfileMode::Host => 2,
-        ProfileMode::Unknown(raw) => {
-            return Err(SessionError::ValidationFailed {
-                reason: format!("unsupported profile mode: Unknown({raw})"),
-            });
-        }
-    };
-    send_and_receive_checked(transport, device_index, feat_idx, 0x01, &[mode_byte])
-        .map_err(|err| map_call_error(err, "setting onboard profile mode"))?;
-    Ok(())
+fn encode_profile_mode(mode: ProfileMode) -> Result<u8, SessionError> {
+    match mode {
+        ProfileMode::Onboard => Ok(1),
+        ProfileMode::Host => Ok(2),
+        ProfileMode::Unknown(raw) => Err(SessionError::ValidationFailed {
+            reason: format!("unsupported profile mode: Unknown({raw})"),
+        }),
+    }
 }
 
-fn write_profile_slot(
-    transport: &mut dyn HidTransport,
-    device_index: u8,
-    feat_idx: u8,
-    slot: u8,
-) -> Result<(), SessionError> {
+fn validate_profile_slot(slot: u8) -> Result<u8, SessionError> {
     if slot == 0 {
         return Err(SessionError::ValidationFailed {
             reason: "profile slot must be at least 1".to_string(),
         });
     }
-    send_and_receive_checked(transport, device_index, feat_idx, 0x03, &[0x00, slot])
-        .map_err(|err| map_call_error(err, &format!("switching active profile slot to {slot}")))?;
-    Ok(())
+    Ok(slot)
 }
 
-fn write_dpi(
-    transport: &mut dyn HidTransport,
-    device_index: u8,
-    feat_idx: u8,
-    dpi: u16,
-) -> Result<(), SessionError> {
+fn validate_dpi(dpi: u16) -> Result<u16, SessionError> {
     if dpi == 0 {
         return Err(SessionError::ValidationFailed {
             reason: "DPI value must be greater than 0".to_string(),
         });
     }
-    let [hi, lo] = dpi.to_be_bytes();
-    send_and_receive_checked(transport, device_index, feat_idx, 0x03, &[0x00, hi, lo])
-        .map_err(|err| map_call_error(err, &format!("setting DPI to {dpi}")))?;
-    Ok(())
+    Ok(dpi)
 }
 
-fn write_report_rate(
-    transport: &mut dyn HidTransport,
-    device_index: u8,
-    kind: ReportRateKind,
-    feat_idx: u8,
-    hz: u16,
-) -> Result<(), SessionError> {
-    let param = match kind {
+fn encode_report_rate(kind: ReportRateKind, hz: u16) -> Result<u8, SessionError> {
+    match kind {
         ReportRateKind::Extended => EXT_REPORT_RATES_HZ
             .iter()
             .position(|&rate| rate == hz)
             .map(|idx| idx as u8)
             .ok_or_else(|| SessionError::ValidationFailed {
                 reason: format!("polling rate {hz} Hz is not supported by extended report rate"),
-            })?,
+            }),
         ReportRateKind::Legacy => {
             if hz == 0 || !1000u16.is_multiple_of(hz) {
                 return Err(SessionError::ValidationFailed {
@@ -282,12 +251,78 @@ fn write_report_rate(
                     reason: format!("polling rate {hz} Hz is out of range for legacy report rate"),
                 });
             }
-            period_ms as u8
+            Ok(period_ms as u8)
         }
-    };
+    }
+}
+
+fn write_profile_mode_byte(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feat_idx: u8,
+    mode_byte: u8,
+) -> Result<(), SessionError> {
+    send_and_receive_checked(transport, device_index, feat_idx, 0x01, &[mode_byte])
+        .map_err(|err| map_call_error(err, "setting onboard profile mode"))?;
+    Ok(())
+}
+
+fn write_profile_mode(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feat_idx: u8,
+    mode: ProfileMode,
+) -> Result<(), SessionError> {
+    let mode_byte = encode_profile_mode(mode)?;
+    write_profile_mode_byte(transport, device_index, feat_idx, mode_byte)
+}
+
+fn write_profile_slot(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feat_idx: u8,
+    slot: u8,
+) -> Result<(), SessionError> {
+    let slot = validate_profile_slot(slot)?;
+    send_and_receive_checked(transport, device_index, feat_idx, 0x03, &[0x00, slot])
+        .map_err(|err| map_call_error(err, &format!("switching active profile slot to {slot}")))?;
+    Ok(())
+}
+
+fn write_dpi(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feat_idx: u8,
+    dpi: u16,
+) -> Result<(), SessionError> {
+    let dpi = validate_dpi(dpi)?;
+    let [hi, lo] = dpi.to_be_bytes();
+    send_and_receive_checked(transport, device_index, feat_idx, 0x03, &[0x00, hi, lo])
+        .map_err(|err| map_call_error(err, &format!("setting DPI to {dpi}")))?;
+    Ok(())
+}
+
+fn write_report_rate_param(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feat_idx: u8,
+    param: u8,
+    hz: u16,
+) -> Result<(), SessionError> {
     send_and_receive_checked(transport, device_index, feat_idx, 0x02, &[param])
         .map_err(|err| map_call_error(err, &format!("setting polling rate to {hz} Hz")))?;
     Ok(())
+}
+
+fn write_report_rate(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    kind: ReportRateKind,
+    feat_idx: u8,
+    hz: u16,
+) -> Result<(), SessionError> {
+    let param = encode_report_rate(kind, hz)?;
+    write_report_rate_param(transport, device_index, feat_idx, param, hz)
 }
 
 fn write_cid_reporting(
@@ -457,12 +492,14 @@ pub(crate) fn capture_hidpp_snapshot(
 
 /// Applies configuration changes in deterministic order:
 /// `profile_mode -> active_profile_slot -> dpi -> polling_rate_hz -> buttons`.
+///
+/// Validates all inputs and resolves all required feature indices before emitting any write frame.
 pub(crate) fn apply_hidpp_changes(
     transport: &mut dyn HidTransport,
     device_index: u8,
     changes: &[ConfigChange],
 ) -> Result<Vec<String>, SessionError> {
-    let mut mode_changes = Vec::new();
+    let mut mode_bytes = Vec::new();
     let mut slot_changes = Vec::new();
     let mut dpi_changes = Vec::new();
     let mut rate_changes = Vec::new();
@@ -470,70 +507,102 @@ pub(crate) fn apply_hidpp_changes(
 
     for change in changes {
         match change {
-            ConfigChange::SetProfileMode { mode } => mode_changes.push(*mode),
-            ConfigChange::SwitchProfileSlot { slot } => slot_changes.push(*slot),
-            ConfigChange::SetDpi { dpi } => dpi_changes.push(*dpi),
-            ConfigChange::SetPollingRate { hz } => rate_changes.push(*hz),
+            ConfigChange::SetProfileMode { mode } => mode_bytes.push(encode_profile_mode(*mode)?),
+            ConfigChange::SwitchProfileSlot { slot } => {
+                slot_changes.push(validate_profile_slot(*slot)?);
+            }
+            ConfigChange::SetDpi { dpi } => dpi_changes.push(validate_dpi(*dpi)?),
+            ConfigChange::SetPollingRate { hz } => {
+                if *hz == 0 {
+                    return Err(SessionError::ValidationFailed {
+                        reason: "polling rate must be greater than 0 Hz".to_string(),
+                    });
+                }
+                rate_changes.push(*hz);
+            }
             ConfigChange::RemapButton { .. } | ConfigChange::ResetButton { .. } => {
                 button_changes.push(change);
             }
         }
     }
 
-    let mut onboard_idx = None;
-    if !mode_changes.is_empty() || !slot_changes.is_empty() {
-        let idx = resolve_feature_index(transport, device_index, FEATURE_ID_ONBOARD_PROFILES)?
-            .ok_or_else(|| {
-                SessionError::Protocol(format!(
-                    "device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}"
-                ))
-            })?;
-        onboard_idx = Some(idx);
-    }
+    let onboard_idx = if !mode_bytes.is_empty() || !slot_changes.is_empty() {
+        Some(
+            resolve_feature_index(transport, device_index, FEATURE_ID_ONBOARD_PROFILES)?
+                .ok_or_else(|| {
+                    SessionError::Protocol(format!(
+                        "device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}"
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let dpi_idx = if !dpi_changes.is_empty() {
+        Some(
+            resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)?.ok_or_else(
+                || {
+                    SessionError::Protocol(format!(
+                        "device does not expose HID++ feature 0x{FEATURE_ID_ADJUSTABLE_DPI:04X}"
+                    ))
+                },
+            )?,
+        )
+    } else {
+        None
+    };
+
+    let rate_plan = if !rate_changes.is_empty() {
+        let (kind, idx) = resolve_report_rate_feature(transport, device_index)?.ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "device does not expose HID++ feature 0x{FEATURE_ID_EXT_REPORT_RATE:04X} or 0x{FEATURE_ID_REPORT_RATE:04X}"
+            ))
+        })?;
+        let encoded: Vec<(u16, u8)> = rate_changes
+            .into_iter()
+            .map(|hz| Ok((hz, encode_report_rate(kind, hz)?)))
+            .collect::<Result<_, SessionError>>()?;
+        Some((idx, encoded))
+    } else {
+        None
+    };
+
+    let button_idx = if !button_changes.is_empty() {
+        Some(
+            resolve_feature_index(transport, device_index, FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS)?
+                .ok_or_else(|| {
+                    SessionError::Protocol(format!(
+                        "device does not expose HID++ feature 0x{FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS:04X}"
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
 
     if let Some(idx) = onboard_idx {
-        for mode in mode_changes {
-            write_profile_mode(transport, device_index, idx, mode)?;
+        for mode_byte in mode_bytes {
+            write_profile_mode_byte(transport, device_index, idx, mode_byte)?;
         }
         for slot in slot_changes {
             write_profile_slot(transport, device_index, idx, slot)?;
         }
     }
 
-    if !dpi_changes.is_empty() {
-        let idx = resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)?
-            .ok_or_else(|| {
-                SessionError::Protocol(format!(
-                    "device does not expose HID++ feature 0x{FEATURE_ID_ADJUSTABLE_DPI:04X}"
-                ))
-            })?;
+    if let Some(idx) = dpi_idx {
         for dpi in dpi_changes {
             write_dpi(transport, device_index, idx, dpi)?;
         }
     }
 
-    if !rate_changes.is_empty() {
-        let (kind, idx) = resolve_report_rate_feature(transport, device_index)?.ok_or_else(|| {
-            SessionError::Protocol(format!(
-                "device does not expose HID++ feature 0x{FEATURE_ID_EXT_REPORT_RATE:04X} or 0x{FEATURE_ID_REPORT_RATE:04X}"
-            ))
-        })?;
-        for hz in rate_changes {
-            write_report_rate(transport, device_index, kind, idx, hz)?;
+    if let Some((idx, encoded_rates)) = rate_plan {
+        for (hz, param) in encoded_rates {
+            write_report_rate_param(transport, device_index, idx, param, hz)?;
         }
     }
 
-    if !button_changes.is_empty() {
-        let idx = resolve_feature_index(
-            transport,
-            device_index,
-            FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS,
-        )?
-        .ok_or_else(|| {
-            SessionError::Protocol(format!(
-                "device does not expose HID++ feature 0x{FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS:04X}"
-            ))
-        })?;
+    if let Some(idx) = button_idx {
         for change in button_changes {
             match change {
                 ConfigChange::RemapButton {
@@ -1060,17 +1129,18 @@ mod tests {
         ];
 
         let mut transport = MockTransport::new(vec![
-            // Order: 0x8100 -> 0x2201 -> 0x8061 -> 0x1B04
+            // Resolve all required features first: 0x8100 -> 0x2201 -> 0x8061 -> 0x1B04
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x06])), // 0x8100
-            Ok(hidpp_reply(dev, 0x06, 0x01, &[])),              // setMode(Host)
-            Ok(hidpp_reply(dev, 0x06, 0x03, &[])),              // setCurrentProfile(2)
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x04])), // 0x2201
-            Ok(hidpp_reply(dev, 0x04, 0x03, &[])),              // setSensorDpi(1600)
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x05])), // 0x8061
-            Ok(hidpp_reply(dev, 0x05, 0x02, &[])),              // setReportRate(2000 -> idx 4)
             Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x07])), // 0x1B04
-            Ok(hidpp_reply(dev, 0x07, 0x03, &[])),              // reset 0x0056 -> 0x0056
-            Ok(hidpp_reply(dev, 0x07, 0x03, &[])),              // remap 0x0053 -> 0x0056
+            // Then emit all write frames in deterministic order
+            Ok(hidpp_reply(dev, 0x06, 0x01, &[])), // setMode(Host)
+            Ok(hidpp_reply(dev, 0x06, 0x03, &[])), // setCurrentProfile(2)
+            Ok(hidpp_reply(dev, 0x04, 0x03, &[])), // setSensorDpi(1600)
+            Ok(hidpp_reply(dev, 0x05, 0x02, &[])), // setReportRate(2000 -> idx 4)
+            Ok(hidpp_reply(dev, 0x07, 0x03, &[])), // reset 0x0056 -> 0x0056
+            Ok(hidpp_reply(dev, 0x07, 0x03, &[])), // remap 0x0053 -> 0x0056
         ]);
 
         let notes = apply_hidpp_changes(&mut transport, dev, &changes)
@@ -1217,5 +1287,92 @@ mod tests {
             restore_hidpp_snapshot(&mut denied_transport, dev, &snapshot),
             Err(SessionError::Transport(TransportError::PermissionDenied))
         );
+    }
+
+    #[test]
+    fn apply_changes_prevalidates_and_resolves_before_sending_any_write_frame() {
+        let dev = 0x01;
+
+        // Invalid polling rate after valid mode change -> zero non-IRoot writes
+        let mut bad_rate_transport = MockTransport::new(vec![
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x06])), // 0x8100
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // no 0x8061
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x08])), // 0x8060
+        ]);
+        let err = apply_hidpp_changes(
+            &mut bad_rate_transport,
+            dev,
+            &[
+                ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Onboard,
+                },
+                ConfigChange::SetPollingRate { hz: 333 },
+            ],
+        )
+        .expect_err("expected ValidationFailed for 333 Hz");
+        assert!(matches!(err, SessionError::ValidationFailed { .. }));
+        assert!(
+            bad_rate_transport
+                .written
+                .iter()
+                .all(|pkt| pkt[2] == FEATURE_IROOT),
+            "must not emit any mutating write frame when polling rate is invalid"
+        );
+
+        // Missing 0x2201 after valid mode change -> zero non-IRoot writes
+        let mut missing_feat_transport = MockTransport::new(vec![
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x06])), // 0x8100
+            Ok(hidpp_reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x2201 missing
+        ]);
+        let err = apply_hidpp_changes(
+            &mut missing_feat_transport,
+            dev,
+            &[
+                ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Onboard,
+                },
+                ConfigChange::SetDpi { dpi: 800 },
+            ],
+        )
+        .expect_err("expected Protocol error for missing 0x2201");
+        assert!(matches!(err, SessionError::Protocol(_)));
+        assert!(
+            missing_feat_transport
+                .written
+                .iter()
+                .all(|pkt| pkt[2] == FEATURE_IROOT),
+            "must not emit any mutating write frame when a required feature is missing"
+        );
+
+        // Pure input validation errors fail before any I/O at all (zero frames sent)
+        for invalid_changes in [
+            vec![
+                ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Onboard,
+                },
+                ConfigChange::SetDpi { dpi: 0 },
+            ],
+            vec![
+                ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Unknown(99),
+                },
+                ConfigChange::SetDpi { dpi: 800 },
+            ],
+            vec![
+                ConfigChange::SetProfileMode {
+                    mode: ProfileMode::Onboard,
+                },
+                ConfigChange::SwitchProfileSlot { slot: 0 },
+            ],
+        ] {
+            let mut transport = MockTransport::new(vec![]);
+            let err = apply_hidpp_changes(&mut transport, dev, &invalid_changes)
+                .expect_err("expected ValidationFailed");
+            assert!(matches!(err, SessionError::ValidationFailed { .. }));
+            assert!(
+                transport.written.is_empty(),
+                "pure validation failures must not emit any HID++ frames"
+            );
+        }
     }
 }
