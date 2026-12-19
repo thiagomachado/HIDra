@@ -5,6 +5,8 @@ pub mod grouping;
 pub mod inspect;
 pub mod model;
 pub mod session;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod vendor;
 
 pub use capabilities::{DeviceCapability, DeviceInspection, DeviceTelemetry, InspectError};

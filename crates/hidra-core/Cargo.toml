@@ -13,3 +13,6 @@ hidapi = { version = "2", default-features = false, features = ["linux-native"] 
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 hidapi = "2"
+
+[dev-dependencies]
+rstest = { workspace = true }
