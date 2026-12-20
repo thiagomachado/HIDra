@@ -133,7 +133,7 @@ mod tests {
             id: id.to_owned(),
             manufacturer: manufacturer.to_owned(),
             model: model.to_owned(),
-            vendor_id: 0x046d,
+            vendor_id: 0x1234,
             product_id: 0xc547,
             protocol: DeviceProtocol::UsbHid,
             device_type,
@@ -239,14 +239,14 @@ mod tests {
             hid: vec![
                 sample_hid(
                     "hid-1",
-                    "Logitech",
+                    "Acme",
                     "PRO X Superlight 2",
                     Some(DeviceType::Mouse),
                     None,
                 ),
                 sample_hid(
                     "hid-2",
-                    "Logitech",
+                    "Acme",
                     "Lightspeed Receiver",
                     Some(DeviceType::Receiver),
                     None,
@@ -288,11 +288,11 @@ mod tests {
         let result = DiscoveryResult {
             hid: vec![
                 sample_hid("h1", "  Keychron  ", "", Some(DeviceType::Keyboard), None),
-                sample_hid("h2", "Logitech", "   \t\n ", Some(DeviceType::Mouse), None),
+                sample_hid("h2", "Acme", "   \t\n ", Some(DeviceType::Mouse), None),
                 sample_hid("h3", "   ", "", None, None),
             ],
             non_hid: vec![
-                sample_non_hid("n1", "  8BitDo ", "  ", Some(DeviceType::Gamepad)),
+                sample_non_hid("n1", "  Beta ", "  ", Some(DeviceType::Gamepad)),
                 sample_non_hid("n2", "", " ", None),
             ],
         };
@@ -302,9 +302,9 @@ mod tests {
             cards.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
             vec![
                 "Keychron",
-                "Logitech",
+                "Acme",
                 "Unknown Device",
-                "8BitDo",
+                "Beta",
                 "Unknown Device",
             ]
         );
@@ -321,7 +321,7 @@ mod tests {
         let timeout_only = DiscoveryResult {
             hid: vec![sample_hid(
                 "h1",
-                "Logitech",
+                "Acme",
                 "Mouse",
                 Some(DeviceType::Mouse),
                 Some(ProbeWarning::ProbeTimeout),
@@ -334,14 +334,14 @@ mod tests {
             hid: vec![
                 sample_hid(
                     "h1",
-                    "Logitech",
+                    "Acme",
                     "Mouse",
                     Some(DeviceType::Mouse),
                     Some(ProbeWarning::ProbeTimeout),
                 ),
                 sample_hid(
                     "h2",
-                    "Logitech",
+                    "Acme",
                     "Keyboard",
                     Some(DeviceType::Keyboard),
                     Some(ProbeWarning::PermissionDenied),
