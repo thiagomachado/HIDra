@@ -112,6 +112,11 @@ impl AppState {
         }
     }
 
+    /// Renders the active application view.
+    pub fn view(&self) -> iced::Element<'_, Message> {
+        crate::screens::home::view(self)
+    }
+
     /// Subscribes to window resize events for responsive grid column updates.
     pub fn subscription(&self) -> iced::Subscription<Message> {
         iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width))
