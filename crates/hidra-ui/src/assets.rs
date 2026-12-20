@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use iced::widget::{image, svg};
 use iced::window::Icon;
 
@@ -48,6 +50,19 @@ fn hardware_bytes(kind: HardwarePhoto) -> &'static [u8] {
     }
 }
 
+static HW_MOUSE_HANDLE: LazyLock<image::Handle> =
+    LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Mouse)));
+static HW_KEYBOARD_HANDLE: LazyLock<image::Handle> =
+    LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Keyboard)));
+static HW_GAMEPAD_HANDLE: LazyLock<image::Handle> =
+    LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Gamepad)));
+static HW_MIC_HANDLE: LazyLock<image::Handle> =
+    LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Mic)));
+static HW_WEBCAM_HANDLE: LazyLock<image::Handle> =
+    LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Webcam)));
+static HW_HEADSET_HANDLE: LazyLock<image::Handle> =
+    LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Headset)));
+
 pub fn brand_mark_color(dark: bool) -> svg::Handle {
     let bytes = if dark {
         BRAND_MARK_COLOR_DARK
@@ -57,17 +72,27 @@ pub fn brand_mark_color(dark: bool) -> svg::Handle {
     svg::Handle::from_memory(bytes)
 }
 
-pub fn brand_mark_mono(dark: bool) -> svg::Handle {
-    let bytes = if dark {
-        BRAND_MARK_MONO_DARK
-    } else {
+fn brand_mark_mono_bytes(dark: bool) -> &'static [u8] {
+    if dark {
         BRAND_MARK_MONO_LIGHT
-    };
-    svg::Handle::from_memory(bytes)
+    } else {
+        BRAND_MARK_MONO_DARK
+    }
+}
+
+pub fn brand_mark_mono(dark: bool) -> svg::Handle {
+    svg::Handle::from_memory(brand_mark_mono_bytes(dark))
 }
 
 pub fn hardware_image(kind: HardwarePhoto) -> image::Handle {
-    image::Handle::from_bytes(hardware_bytes(kind))
+    match kind {
+        HardwarePhoto::Mouse => HW_MOUSE_HANDLE.clone(),
+        HardwarePhoto::Keyboard => HW_KEYBOARD_HANDLE.clone(),
+        HardwarePhoto::Gamepad => HW_GAMEPAD_HANDLE.clone(),
+        HardwarePhoto::Mic => HW_MIC_HANDLE.clone(),
+        HardwarePhoto::Webcam => HW_WEBCAM_HANDLE.clone(),
+        HardwarePhoto::Headset => HW_HEADSET_HANDLE.clone(),
+    }
 }
 
 pub fn window_icon() -> Option<Icon> {
@@ -131,5 +156,37 @@ mod tests {
     #[test]
     fn test_window_icon_decodes_successfully() {
         assert!(window_icon().is_some());
+    }
+
+    #[test]
+    fn test_brand_mark_mono_selects_ink_for_background() {
+        let on_dark = std::str::from_utf8(brand_mark_mono_bytes(true)).unwrap();
+        let on_light = std::str::from_utf8(brand_mark_mono_bytes(false)).unwrap();
+        assert!(
+            on_dark.contains("#F0F5F3"),
+            "dark theme mono mark should use light ink #F0F5F3"
+        );
+        assert!(
+            on_light.contains("#0E1413"),
+            "light theme mono mark should use dark ink #0E1413"
+        );
+    }
+
+    #[test]
+    fn test_hardware_image_returns_stable_handle_ids() {
+        for kind in [
+            HardwarePhoto::Mouse,
+            HardwarePhoto::Keyboard,
+            HardwarePhoto::Gamepad,
+            HardwarePhoto::Mic,
+            HardwarePhoto::Webcam,
+            HardwarePhoto::Headset,
+        ] {
+            assert_eq!(
+                hardware_image(kind),
+                hardware_image(kind),
+                "{kind:?} handle ID should remain stable across calls"
+            );
+        }
     }
 }
