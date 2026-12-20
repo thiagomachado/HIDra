@@ -4,8 +4,6 @@ use iced::widget::{image, svg};
 use iced::window::Icon;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/brand/hidra-app-icon-256.png");
-const BRAND_EMBLEM_DARK_PNG: &[u8] = include_bytes!("../assets/brand/hidra-emblem-abyssal-256.png");
-const BRAND_EMBLEM_LIGHT_PNG: &[u8] = include_bytes!("../assets/brand/hidra-emblem-light-256.png");
 
 const BRAND_MARK_COLOR_DARK: &[u8] = include_bytes!("../assets/brand/hidra-mark-color-dark.svg");
 const BRAND_MARK_COLOR_LIGHT: &[u8] = include_bytes!("../assets/brand/hidra-mark-color-light.svg");
@@ -52,11 +50,6 @@ fn hardware_bytes(kind: HardwarePhoto) -> &'static [u8] {
     }
 }
 
-static BRAND_EMBLEM_DARK_HANDLE: LazyLock<image::Handle> =
-    LazyLock::new(|| image::Handle::from_bytes(BRAND_EMBLEM_DARK_PNG));
-static BRAND_EMBLEM_LIGHT_HANDLE: LazyLock<image::Handle> =
-    LazyLock::new(|| image::Handle::from_bytes(BRAND_EMBLEM_LIGHT_PNG));
-
 static HW_MOUSE_HANDLE: LazyLock<image::Handle> =
     LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Mouse)));
 static HW_KEYBOARD_HANDLE: LazyLock<image::Handle> =
@@ -69,14 +62,6 @@ static HW_WEBCAM_HANDLE: LazyLock<image::Handle> =
     LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Webcam)));
 static HW_HEADSET_HANDLE: LazyLock<image::Handle> =
     LazyLock::new(|| image::Handle::from_bytes(hardware_bytes(HardwarePhoto::Headset)));
-
-pub fn brand_emblem(dark: bool) -> image::Handle {
-    if dark {
-        BRAND_EMBLEM_DARK_HANDLE.clone()
-    } else {
-        BRAND_EMBLEM_LIGHT_HANDLE.clone()
-    }
-}
 
 pub fn brand_mark_color(dark: bool) -> svg::Handle {
     let bytes = if dark {
@@ -166,33 +151,6 @@ mod tests {
             assert_eq!(width, 800, "{kind:?} width mismatch");
             assert_eq!(height, 600, "{kind:?} height mismatch");
         }
-    }
-
-    #[test]
-    fn test_brand_emblems_are_256x256_png() {
-        for (name, bytes) in [
-            ("abyssal", BRAND_EMBLEM_DARK_PNG),
-            ("light", BRAND_EMBLEM_LIGHT_PNG),
-        ] {
-            assert!(bytes.len() >= 24, "emblem {name} PNG too short");
-            assert_eq!(
-                &bytes[..8],
-                PNG_SIGNATURE,
-                "emblem {name} missing PNG signature"
-            );
-            assert_eq!(&bytes[12..16], b"IHDR", "emblem {name} missing IHDR chunk");
-            let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-            let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-            assert_eq!(width, 256, "emblem {name} width mismatch");
-            assert_eq!(height, 256, "emblem {name} height mismatch");
-        }
-    }
-
-    #[test]
-    fn test_brand_emblem_returns_stable_handle_ids() {
-        assert_eq!(brand_emblem(true), brand_emblem(true));
-        assert_eq!(brand_emblem(false), brand_emblem(false));
-        assert_ne!(brand_emblem(true), brand_emblem(false));
     }
 
     #[test]

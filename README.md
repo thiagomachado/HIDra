@@ -1,4 +1,5 @@
-# HIDra
+<img src="crates/hidra-ui/assets/brand/hidra-wordmark-dark.svg" alt="HIDra" height="56" />
+
 HIDra (Human Interface Device Replacement App) is a lightweight, open-source peripheral configurator written in Rust. Built via protocol reverse-engineering to replace bloated vendor software with fast, native control over mice, keyboards, and headsets.
 
 ## Build and Permissions
