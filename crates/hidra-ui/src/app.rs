@@ -1,0 +1,350 @@
+use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
+use crate::theme::ThemeMode;
+use hidra_core::model::DiscoveryResult;
+
+pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
+pub const INITIAL_WINDOW_HEIGHT: f32 = 760.0;
+pub const MIN_WINDOW_WIDTH: f32 = 1080.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 680.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryState {
+    Loading,
+    Loaded {
+        devices: Vec<DeviceCardModel>,
+        has_permission_denied: bool,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    RefreshRequested,
+    DiscoveryFinished(Result<DiscoveryResult, String>),
+    ToggleTheme,
+    WindowResized(f32),
+    SelectDevice(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub theme: ThemeMode,
+    pub window_width: f32,
+    pub discovery: DiscoveryState,
+    pub is_refreshing: bool,
+}
+
+impl AppState {
+    /// Creates the initial application state before async discovery completes.
+    pub fn initial_state() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            window_width: INITIAL_WINDOW_WIDTH,
+            discovery: DiscoveryState::Loading,
+            is_refreshing: true,
+        }
+    }
+
+    /// Initializes the application state alongside the startup device discovery task.
+    pub fn new() -> (Self, iced::Task<Message>) {
+        (
+            Self::initial_state(),
+            iced::Task::perform(run_discovery(), Message::DiscoveryFinished),
+        )
+    }
+
+    /// Returns the window title.
+    pub fn title(&self) -> String {
+        "HIDra".to_owned()
+    }
+
+    /// Returns the active Iced theme derived from [`Self::theme`].
+    pub fn iced_theme(&self) -> iced::Theme {
+        self.theme.iced_theme()
+    }
+
+    /// Applies a pure state transition for `message`, returning `true` if accepted/applied.
+    pub fn apply_message(&mut self, message: Message) -> bool {
+        match message {
+            Message::RefreshRequested => {
+                if self.is_refreshing {
+                    return false;
+                }
+                self.is_refreshing = true;
+                true
+            }
+            Message::DiscoveryFinished(Ok(result)) => {
+                self.is_refreshing = false;
+                self.discovery = DiscoveryState::Loaded {
+                    devices: cards_from_discovery(&result),
+                    has_permission_denied: has_permission_denied(&result),
+                };
+                true
+            }
+            Message::DiscoveryFinished(Err(err)) => {
+                self.is_refreshing = false;
+                self.discovery = DiscoveryState::Error(err);
+                true
+            }
+            Message::ToggleTheme => {
+                self.theme = self.theme.toggle();
+                true
+            }
+            Message::WindowResized(width) => {
+                if !width.is_finite() || width <= 0.0 {
+                    return false;
+                }
+                self.window_width = width;
+                true
+            }
+            Message::SelectDevice(_id) => false,
+        }
+    }
+
+    /// Updates application state and returns any asynchronous task to execute.
+    pub fn update(&mut self, message: Message) -> iced::Task<Message> {
+        let should_discover = matches!(message, Message::RefreshRequested);
+        let applied = self.apply_message(message);
+        if should_discover && applied {
+            iced::Task::perform(run_discovery(), Message::DiscoveryFinished)
+        } else {
+            iced::Task::none()
+        }
+    }
+
+    /// Subscribes to window resize events for responsive grid column updates.
+    pub fn subscription(&self) -> iced::Subscription<Message> {
+        iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width))
+    }
+}
+
+async fn run_discovery() -> Result<DiscoveryResult, String> {
+    match tokio::task::spawn_blocking(hidra_core::discover_devices).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(join_err) => Err(format!("Discovery task failed: {join_err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::HardwarePhoto;
+    use crate::model::DeviceMediaKind;
+    use hidra_core::model::{
+        DeviceProtocol, DeviceType, GENERIC_NON_HID_STATUS, HidDevice, NonHidDevice, ProbeWarning,
+    };
+
+    fn sample_hid(
+        id: &str,
+        manufacturer: &str,
+        model: &str,
+        device_type: Option<DeviceType>,
+        warning: Option<ProbeWarning>,
+    ) -> HidDevice {
+        HidDevice {
+            id: id.to_owned(),
+            manufacturer: manufacturer.to_owned(),
+            model: model.to_owned(),
+            vendor_id: 0x1234,
+            product_id: 0x0001,
+            protocol: DeviceProtocol::UsbHid,
+            device_type,
+            slot: None,
+            path: format!("/dev/hidraw-{id}"),
+            warning,
+        }
+    }
+
+    fn sample_non_hid(
+        id: &str,
+        manufacturer: &str,
+        model: &str,
+        device_type: Option<DeviceType>,
+    ) -> NonHidDevice {
+        NonHidDevice {
+            id: id.to_owned(),
+            manufacturer: manufacturer.to_owned(),
+            model: model.to_owned(),
+            vendor_id: 0x1234,
+            product_id: 0x0002,
+            bcd_device: None,
+            serial_number: None,
+            protocol: DeviceProtocol::XInput,
+            device_type,
+            path: format!("/dev/usb-{id}"),
+            status: GENERIC_NON_HID_STATUS.to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_initial_state_starts_dark_loading_and_refreshing() {
+        let state = AppState::initial_state();
+        assert_eq!(state.theme, ThemeMode::Dark);
+        assert_eq!(state.window_width, INITIAL_WINDOW_WIDTH);
+        assert_eq!(state.window_width, 1280.0);
+        assert_eq!(INITIAL_WINDOW_HEIGHT, 760.0);
+        assert_eq!(MIN_WINDOW_WIDTH, 1080.0);
+        assert_eq!(MIN_WINDOW_HEIGHT, 680.0);
+        assert_eq!(state.discovery, DiscoveryState::Loading);
+        assert!(state.is_refreshing);
+        assert_eq!(state.title(), "HIDra");
+        assert_eq!(
+            state.iced_theme().palette().background,
+            ThemeMode::Dark.palette().bg
+        );
+    }
+
+    #[test]
+    fn test_new_update_and_subscription_wire_cleanly() {
+        let (mut state, _startup_task) = AppState::new();
+        assert!(state.is_refreshing);
+
+        let _ignored_refresh = state.update(Message::RefreshRequested);
+        assert!(state.is_refreshing);
+
+        let _toggle_task = state.update(Message::ToggleTheme);
+        assert_eq!(state.theme, ThemeMode::Light);
+
+        let _finish_task = state.update(Message::DiscoveryFinished(Ok(DiscoveryResult {
+            hid: vec![],
+            non_hid: vec![],
+        })));
+        assert!(!state.is_refreshing);
+
+        let _manual_refresh = state.update(Message::RefreshRequested);
+        assert!(state.is_refreshing);
+
+        let _sub = state.subscription();
+    }
+
+    #[test]
+    fn test_refresh_ignored_while_already_scanning() {
+        let mut state = AppState::initial_state();
+        assert!(state.is_refreshing);
+
+        let changed = state.apply_message(Message::RefreshRequested);
+        assert!(!changed);
+        assert!(state.is_refreshing);
+        assert_eq!(state.discovery, DiscoveryState::Loading);
+    }
+
+    #[test]
+    fn test_discovery_finished_ok_populates_devices_and_clears_refreshing() {
+        let mut state = AppState::initial_state();
+        let result = DiscoveryResult {
+            hid: vec![sample_hid(
+                "hid:1",
+                "Acme",
+                "Generic Mouse",
+                Some(DeviceType::Mouse),
+                Some(ProbeWarning::PermissionDenied),
+            )],
+            non_hid: vec![sample_non_hid(
+                "usb:1",
+                "Acme",
+                "Generic Gamepad",
+                Some(DeviceType::Gamepad),
+            )],
+        };
+
+        let changed = state.apply_message(Message::DiscoveryFinished(Ok(result)));
+        assert!(changed);
+        assert!(!state.is_refreshing);
+        assert_eq!(
+            state.discovery,
+            DiscoveryState::Loaded {
+                devices: vec![
+                    DeviceCardModel {
+                        id: "hid:1".to_owned(),
+                        name: "Generic Mouse".to_owned(),
+                        media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
+                    },
+                    DeviceCardModel {
+                        id: "usb:1".to_owned(),
+                        name: "Generic Gamepad".to_owned(),
+                        media_kind: DeviceMediaKind::Photo(HardwarePhoto::Gamepad),
+                    },
+                ],
+                has_permission_denied: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_manual_refresh_keeps_existing_devices_visible_until_finished() {
+        let mut state = AppState::initial_state();
+        let initial_result = DiscoveryResult {
+            hid: vec![sample_hid(
+                "hid:1",
+                "Acme",
+                "Generic Keyboard",
+                Some(DeviceType::Keyboard),
+                None,
+            )],
+            non_hid: vec![],
+        };
+        assert!(state.apply_message(Message::DiscoveryFinished(Ok(initial_result))));
+
+        let expected_loaded = state.discovery.clone();
+        let changed = state.apply_message(Message::RefreshRequested);
+        assert!(changed);
+        assert!(state.is_refreshing);
+        assert_eq!(state.discovery, expected_loaded);
+    }
+
+    #[test]
+    fn test_discovery_finished_err_sets_error_and_allows_retry() {
+        let mut state = AppState::initial_state();
+
+        let err_changed = state.apply_message(Message::DiscoveryFinished(Err("boom".into())));
+        assert!(err_changed);
+        assert!(!state.is_refreshing);
+        assert_eq!(state.discovery, DiscoveryState::Error("boom".to_owned()));
+
+        let retry_changed = state.apply_message(Message::RefreshRequested);
+        assert!(retry_changed);
+        assert!(state.is_refreshing);
+    }
+
+    #[test]
+    fn test_toggle_theme_switches_between_dark_and_light() {
+        let mut state = AppState::initial_state();
+        assert_eq!(state.theme, ThemeMode::Dark);
+
+        assert!(state.apply_message(Message::ToggleTheme));
+        assert_eq!(state.theme, ThemeMode::Light);
+
+        assert!(state.apply_message(Message::ToggleTheme));
+        assert_eq!(state.theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn test_window_resized_updates_valid_width_and_ignores_invalid() {
+        let mut state = AppState::initial_state();
+
+        assert!(state.apply_message(Message::WindowResized(900.0)));
+        assert_eq!(state.window_width, 900.0);
+
+        for invalid in [0.0, -50.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!state.apply_message(Message::WindowResized(invalid)));
+            assert_eq!(state.window_width, 900.0);
+        }
+    }
+
+    #[test]
+    fn test_select_device_is_safe_noop() {
+        let mut state = AppState::initial_state();
+        let before_theme = state.theme;
+        let before_width = state.window_width;
+        let before_discovery = state.discovery.clone();
+        let before_refreshing = state.is_refreshing;
+
+        let changed = state.apply_message(Message::SelectDevice("hid:1".into()));
+        assert!(!changed);
+        assert_eq!(state.theme, before_theme);
+        assert_eq!(state.window_width, before_width);
+        assert_eq!(state.discovery, before_discovery);
+        assert_eq!(state.is_refreshing, before_refreshing);
+    }
+}
