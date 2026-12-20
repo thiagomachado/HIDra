@@ -3,17 +3,23 @@ HIDra (Human Interface Device Replacement App) is a lightweight, open-source per
 
 ## Build and Permissions
 
-Build the release binary and grant it the `cap_dac_override+ep` capability so HIDra can query any `/dev/hidraw*` device without vendor-specific udev rules:
+Build the release binaries (`hidra` CLI and `hidra-ui` desktop app) and grant them the `cap_dac_override+ep` capability so HIDra can query any `/dev/hidraw*` device without vendor-specific udev rules:
 
 ```bash
 make release
 ```
 
-This runs `cargo build --release` as your normal user and then applies `sudo setcap cap_dac_override+ep target/release/hidra` to the compiled binary.
+This runs `cargo build --release --workspace` as your normal user and then applies `sudo setcap cap_dac_override+ep` to `target/release/hidra` and `target/release/hidra-ui`.
 
 ## Usage
 
-List connected HID devices:
+Launch the desktop UI (Home Dashboard listing connected devices):
+
+```bash
+./target/release/hidra-ui
+```
+
+List connected HID devices via CLI:
 
 ```bash
 ./target/release/hidra list
