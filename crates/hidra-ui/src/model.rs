@@ -134,7 +134,7 @@ mod tests {
             manufacturer: manufacturer.to_owned(),
             model: model.to_owned(),
             vendor_id: 0x1234,
-            product_id: 0xc547,
+            product_id: 0x0001,
             protocol: DeviceProtocol::UsbHid,
             device_type,
             slot: None,
@@ -153,8 +153,8 @@ mod tests {
             id: id.to_owned(),
             manufacturer: manufacturer.to_owned(),
             model: model.to_owned(),
-            vendor_id: 0x045e,
-            product_id: 0x028e,
+            vendor_id: 0x1234,
+            product_id: 0x0002,
             bcd_device: None,
             serial_number: None,
             protocol: DeviceProtocol::XInput,
@@ -240,22 +240,22 @@ mod tests {
                 sample_hid(
                     "hid-1",
                     "Acme",
-                    "PRO X Superlight 2",
+                    "Wireless Mouse",
                     Some(DeviceType::Mouse),
                     None,
                 ),
                 sample_hid(
                     "hid-2",
                     "Acme",
-                    "Lightspeed Receiver",
+                    "Wireless Receiver",
                     Some(DeviceType::Receiver),
                     None,
                 ),
             ],
             non_hid: vec![sample_non_hid(
                 "non-hid-1",
-                "Microsoft",
-                "Xbox 360 Controller",
+                "Beta",
+                "USB Gamepad",
                 Some(DeviceType::Gamepad),
             )],
         };
@@ -266,17 +266,17 @@ mod tests {
             vec![
                 DeviceCardModel {
                     id: "hid-1".to_owned(),
-                    name: "PRO X Superlight 2".to_owned(),
+                    name: "Wireless Mouse".to_owned(),
                     media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
                 },
                 DeviceCardModel {
                     id: "hid-2".to_owned(),
-                    name: "Lightspeed Receiver".to_owned(),
+                    name: "Wireless Receiver".to_owned(),
                     media_kind: DeviceMediaKind::GenericMark,
                 },
                 DeviceCardModel {
                     id: "non-hid-1".to_owned(),
-                    name: "Xbox 360 Controller".to_owned(),
+                    name: "USB Gamepad".to_owned(),
                     media_kind: DeviceMediaKind::Photo(HardwarePhoto::Gamepad),
                 },
             ]
@@ -287,7 +287,7 @@ mod tests {
     fn test_cards_from_discovery_blank_model_falls_back_to_manufacturer_or_unknown() {
         let result = DiscoveryResult {
             hid: vec![
-                sample_hid("h1", "  Keychron  ", "", Some(DeviceType::Keyboard), None),
+                sample_hid("h1", "  Gamma  ", "", Some(DeviceType::Keyboard), None),
                 sample_hid("h2", "Acme", "   \t\n ", Some(DeviceType::Mouse), None),
                 sample_hid("h3", "   ", "", None, None),
             ],
@@ -300,13 +300,7 @@ mod tests {
         let cards = cards_from_discovery(&result);
         assert_eq!(
             cards.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-            vec![
-                "Keychron",
-                "Acme",
-                "Unknown Device",
-                "Beta",
-                "Unknown Device",
-            ]
+            vec!["Gamma", "Acme", "Unknown Device", "Beta", "Unknown Device"]
         );
     }
 
