@@ -75,7 +75,9 @@ fn build_card(
     }
 }
 
-/// Converts a discovery snapshot into ordered device card models (HID first, then non-HID).
+/// Converts a discovery snapshot into ordered device card models:
+/// categorized devices (with dedicated hardware photos) first, then generic/uncategorized
+/// devices, preserving HID-before-non-HID relative order within each group.
 pub fn cards_from_discovery(result: &DiscoveryResult) -> Vec<DeviceCardModel> {
     let hid_cards = result
         .hid
@@ -85,7 +87,9 @@ pub fn cards_from_discovery(result: &DiscoveryResult) -> Vec<DeviceCardModel> {
         .non_hid
         .iter()
         .map(|dev| build_card(&dev.id, &dev.model, &dev.manufacturer, dev.device_type));
-    hid_cards.chain(non_hid_cards).collect()
+    let mut cards: Vec<DeviceCardModel> = hid_cards.chain(non_hid_cards).collect();
+    cards.sort_by_key(|card| matches!(card.media_kind, DeviceMediaKind::GenericMark));
+    cards
 }
 
 /// Returns `true` when any discovered HID device failed probing due to permission errors.
@@ -234,30 +238,34 @@ mod tests {
     }
 
     #[test]
-    fn test_cards_from_discovery_orders_hid_then_non_hid_with_names_only() {
+    fn test_cards_from_discovery_orders_categorized_before_generic_preserving_relative_order() {
         let result = DiscoveryResult {
             hid: vec![
                 sample_hid(
                     "hid-1",
                     "Acme",
-                    "Wireless Mouse",
-                    Some(DeviceType::Mouse),
+                    "Wireless Receiver",
+                    Some(DeviceType::Receiver),
                     None,
                 ),
                 sample_hid(
                     "hid-2",
                     "Acme",
-                    "Wireless Receiver",
-                    Some(DeviceType::Receiver),
+                    "Wireless Mouse",
+                    Some(DeviceType::Mouse),
                     None,
                 ),
+                sample_hid("hid-3", "Gamma", "Generic Interface", None, None),
             ],
-            non_hid: vec![sample_non_hid(
-                "non-hid-1",
-                "Beta",
-                "USB Gamepad",
-                Some(DeviceType::Gamepad),
-            )],
+            non_hid: vec![
+                sample_non_hid("non-hid-1", "Beta", "Unknown Dongle", None),
+                sample_non_hid(
+                    "non-hid-2",
+                    "Beta",
+                    "USB Gamepad",
+                    Some(DeviceType::Gamepad),
+                ),
+            ],
         };
 
         let cards = cards_from_discovery(&result);
@@ -265,19 +273,29 @@ mod tests {
             cards,
             vec![
                 DeviceCardModel {
-                    id: "hid-1".to_owned(),
+                    id: "hid-2".to_owned(),
                     name: "Wireless Mouse".to_owned(),
                     media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
                 },
                 DeviceCardModel {
-                    id: "hid-2".to_owned(),
+                    id: "non-hid-2".to_owned(),
+                    name: "USB Gamepad".to_owned(),
+                    media_kind: DeviceMediaKind::Photo(HardwarePhoto::Gamepad),
+                },
+                DeviceCardModel {
+                    id: "hid-1".to_owned(),
                     name: "Wireless Receiver".to_owned(),
                     media_kind: DeviceMediaKind::GenericMark,
                 },
                 DeviceCardModel {
+                    id: "hid-3".to_owned(),
+                    name: "Generic Interface".to_owned(),
+                    media_kind: DeviceMediaKind::GenericMark,
+                },
+                DeviceCardModel {
                     id: "non-hid-1".to_owned(),
-                    name: "USB Gamepad".to_owned(),
-                    media_kind: DeviceMediaKind::Photo(HardwarePhoto::Gamepad),
+                    name: "Unknown Dongle".to_owned(),
+                    media_kind: DeviceMediaKind::GenericMark,
                 },
             ]
         );
@@ -300,7 +318,7 @@ mod tests {
         let cards = cards_from_discovery(&result);
         assert_eq!(
             cards.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-            vec!["Gamma", "Acme", "Unknown Device", "Beta", "Unknown Device"]
+            vec!["Gamma", "Acme", "Beta", "Unknown Device", "Unknown Device"]
         );
     }
 
