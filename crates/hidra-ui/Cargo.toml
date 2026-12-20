@@ -1,0 +1,16 @@
+[package]
+name = "hidra-ui"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "hidra-ui"
+path = "src/main.rs"
+
+[dependencies]
+hidra-core = { path = "../hidra-core" }
+iced = { version = "0.14", features = ["svg", "image", "tokio"] }
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+rstest = { workspace = true }

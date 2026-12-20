@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hidra-core", "crates/hidra-cli"]
+members = ["crates/hidra-core", "crates/hidra-cli", "crates/hidra-ui"]
 resolver = "2"
 
 [workspace.package]

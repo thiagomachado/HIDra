@@ -1,0 +1,4 @@
+#[allow(dead_code)] // Consumed by UI tasks 2-5.
+mod assets;
+
+fn main() {}
