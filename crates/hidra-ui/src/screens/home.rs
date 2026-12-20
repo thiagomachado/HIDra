@@ -7,7 +7,7 @@ use iced::widget::{
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
 
 use crate::app::{AppState, DiscoveryState, Message};
-use crate::assets::{brand_mark_color, brand_mark_mono, hardware_image};
+use crate::assets::{brand_emblem, brand_mark_color, brand_mark_mono, hardware_image};
 use crate::model::{DeviceCardModel, DeviceMediaKind, columns_for_width, connected_devices_label};
 use crate::theme::{
     Palette, card_button_style, font_display, font_mono, font_ui, header_container_style,
@@ -15,6 +15,7 @@ use crate::theme::{
 };
 
 const HEADER_HEIGHT: f32 = 52.0;
+const HERO_EMBLEM_SIZE: f32 = 112.0;
 const CONTENT_MAX_WIDTH: f32 = 1040.0;
 const GRID_SPACING: f32 = 20.0;
 const CARD_MEDIA_HEIGHT: f32 = 220.0;
@@ -196,15 +197,26 @@ fn brand_hero(state: &AppState, palette: Palette) -> Element<'_, Message> {
             .into(),
     };
 
-    column![
-        svg(brand_mark_color(dark)).width(60).height(60),
-        text("HIDra")
+    let wordmark = rich_text![
+        span("HID")
             .font(font_display(Weight::Bold))
-            .size(34)
             .color(palette.text_primary),
+        span("ra")
+            .font(font_display(Weight::Medium))
+            .color(palette.accent),
+    ]
+    .on_link_click(iced::never)
+    .size(34);
+
+    column![
+        image(brand_emblem(dark))
+            .width(Length::Fixed(HERO_EMBLEM_SIZE))
+            .height(Length::Fixed(HERO_EMBLEM_SIZE))
+            .content_fit(ContentFit::Contain),
+        wordmark,
         status_line,
     ]
-    .spacing(8)
+    .spacing(10)
     .align_x(Alignment::Center)
     .into()
 }
@@ -356,7 +368,7 @@ fn centered_status_block<'a>(
             .color(palette.text_secondary)
             .align_x(Alignment::Center),
         Space::new().height(8),
-        button(text(action_label).font(font_ui(Weight::Medium)).size(13),)
+        button(text(action_label).font(font_ui(Weight::Medium)).size(13))
             .padding(Padding::from([10, 20]))
             .style(primary_button_style(palette))
             .on_press_maybe(action_msg),
