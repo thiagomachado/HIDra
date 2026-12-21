@@ -89,8 +89,8 @@ fn vendor_without_version_hid_device() -> HidDevice {
 #[case::hid_permission_denied_warning(
     DiscoveryResult { hid: vec![permission_denied_hid_device()], non_hid: vec![] },
     false,
-    &["make release", "setcap cap_dac_override+ep", "Permission denied"],
-    &["70-hidra.rules", "Logitech"],
+    &["make install-daemon", "udevadm trigger --subsystem-match=hidraw", "Permission denied"],
+    &["setcap", "cap_dac_override", "70-hidra.rules", "Logitech"],
 )]
 #[case::vendor_without_version_default(
     DiscoveryResult { hid: vec![vendor_without_version_hid_device()], non_hid: vec![] },

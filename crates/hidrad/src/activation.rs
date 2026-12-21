@@ -2,10 +2,16 @@
 
 #[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
 use hidra_ipc::DEFAULT_SOCKET_PATH;
 
 #[cfg(target_os = "linux")]
@@ -111,12 +117,22 @@ pub fn resolve_listener(socket_path: Option<&Path>) -> std::io::Result<ListenerS
         std::fs::create_dir_all(parent)?;
     }
 
-    if std::fs::symlink_metadata(&path).is_ok() {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("refusing to remove non-socket path at {}", path.display()),
+                ));
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
 
     let listener = UnixListener::bind(&path)?;
@@ -155,5 +171,27 @@ mod tests {
         );
         assert_eq!(parse_systemd_listen_fds(None, Some("1"), 4242), None);
         assert_eq!(parse_systemd_listen_fds(Some("4242"), None, 4242), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_resolve_listener_refuses_to_remove_regular_file() {
+        let dir =
+            std::env::temp_dir().join(format!("hidrad-activation-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("not-a-socket.txt");
+        std::fs::write(&file_path, b"keep-me").expect("write regular file");
+
+        let err = match resolve_listener(Some(&file_path)) {
+            Ok(_) => panic!("expected AlreadyExists error for regular file"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&file_path).expect("regular file should still exist"),
+            b"keep-me"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,15 +1,24 @@
-//! Blocking UNIX domain socket accept loop with idle timeout and per-connection I/O timeouts.
+//! UNIX domain socket accept loop with bounded per-connection worker threads,
+//! idle timeout, and per-connection I/O timeouts.
 
+#[cfg(target_os = "linux")]
 use std::io::ErrorKind;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use hidra_ipc::{IpcRequest, read_frame, write_frame};
 
-use crate::auth::Authorizer;
 #[cfg(target_os = "linux")]
-use crate::auth::peer_credentials_from_stream;
+use crate::auth::{Authorizer, peer_credentials_from_stream};
+#[cfg(target_os = "linux")]
 use crate::handler::DaemonHandler;
 
 /// Default per-connection read/write timeout enforced by the daemon.
@@ -18,6 +27,10 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default idle timeout used when `hidrad` is started via systemd socket activation.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Maximum number of client connections handled concurrently.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
+#[cfg(target_os = "linux")]
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Runtime timeout configuration for [`run_server`].
@@ -38,11 +51,48 @@ impl Default for ServerConfig {
     }
 }
 
-/// Runs the `hidrad` accept loop on `listener`, dispatching each request to `handler`.
+#[cfg(target_os = "linux")]
+struct ConnectionGuard<'a> {
+    active_connections: &'a AtomicUsize,
+    last_activity: &'a Mutex<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> ConnectionGuard<'a> {
+    fn new(active_connections: &'a AtomicUsize, last_activity: &'a Mutex<Instant>) -> Self {
+        Self {
+            active_connections,
+            last_activity,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ConnectionGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+        self.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_acquire_connection_slot(active_connections: &AtomicUsize) -> bool {
+    active_connections
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_CONCURRENT_CONNECTIONS).then_some(current + 1)
+        })
+        .is_ok()
+}
+
+/// Runs the `hidrad` accept loop on `listener`, dispatching each client connection to a
+/// bounded worker thread backed by `handler`.
 ///
 /// The listener is placed in non-blocking mode so `config.idle_timeout` is enforced promptly
-/// between connections. Non-fatal per-client I/O or framing errors are logged to `stderr`
-/// without terminating the daemon.
+/// when no connections are active. Non-fatal per-client I/O or framing errors are logged to
+/// `stderr` without terminating the daemon.
 #[cfg(target_os = "linux")]
 pub fn run_server<A: Authorizer>(
     listener: UnixListener,
@@ -50,34 +100,63 @@ pub fn run_server<A: Authorizer>(
     config: ServerConfig,
 ) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
-    let mut last_activity = Instant::now();
+    let active_connections = AtomicUsize::new(0);
+    let last_activity = Mutex::new(Instant::now());
 
-    loop {
-        match listener.accept() {
-            Ok((stream, _addr)) => {
-                handle_connection(stream, handler, config.io_timeout);
-                last_activity = Instant::now();
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                if let Some(idle_timeout) = config.idle_timeout {
-                    let elapsed = last_activity.elapsed();
-                    if elapsed >= idle_timeout {
-                        return Ok(());
+    std::thread::scope(|scope| {
+        loop {
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    if !try_acquire_connection_slot(&active_connections) {
+                        eprintln!(
+                            "hidrad: rejecting client connection: max concurrent connections ({MAX_CONCURRENT_CONNECTIONS}) reached"
+                        );
+                        drop(stream);
+                        continue;
                     }
-                    let remaining = idle_timeout.saturating_sub(elapsed);
-                    std::thread::sleep(POLL_INTERVAL.min(remaining));
-                } else {
-                    std::thread::sleep(POLL_INTERVAL);
+
+                    *last_activity
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+
+                    let guard = ConnectionGuard::new(&active_connections, &last_activity);
+                    let io_timeout = config.io_timeout;
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("hidrad-conn".to_string())
+                        .spawn_scoped(scope, move || {
+                            let _guard = guard;
+                            handle_connection(stream, handler, io_timeout);
+                        })
+                    {
+                        eprintln!("hidrad: failed to spawn connection worker thread: {err}");
+                    }
                 }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if let Some(idle_timeout) = config.idle_timeout
+                        && active_connections.load(Ordering::Acquire) == 0
+                    {
+                        let elapsed = last_activity
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .elapsed();
+                        if elapsed >= idle_timeout {
+                            return Ok(());
+                        }
+                        let remaining = idle_timeout.saturating_sub(elapsed);
+                        std::thread::sleep(POLL_INTERVAL.min(remaining));
+                    } else {
+                        std::thread::sleep(POLL_INTERVAL);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::ConnectionAborted => {
+                    eprintln!("hidrad: client connection aborted before accept completed: {err}");
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == ErrorKind::ConnectionAborted => {
-                eprintln!("hidrad: client connection aborted before accept completed: {err}");
-                continue;
-            }
-            Err(err) => return Err(err),
         }
-    }
+    })
 }
 
 #[cfg(target_os = "linux")]

@@ -616,3 +616,44 @@ fn test_server_exits_cleanly_on_idle_timeout() {
         "expected server to exit promptly after ~150ms idle timeout, took {elapsed:?}"
     );
 }
+
+#[test]
+fn test_stalled_client_does_not_block_concurrent_ping() {
+    let tmp = TempSocketDir::new("concurrent-ping");
+    let socket_path = tmp.socket_path();
+    let daemon = spawn_test_daemon(
+        &socket_path,
+        AuthPolicy::AllowAll,
+        ServerConfig {
+            idle_timeout: Some(Duration::from_millis(200)),
+            io_timeout: Duration::from_secs(5),
+        },
+    );
+
+    // Connect a stalled client that never sends any bytes.
+    let stalled_stream = UnixStream::connect(&socket_path).expect("connect stalled client");
+    thread::sleep(Duration::from_millis(25));
+
+    // A concurrent second client must complete Ping immediately without waiting for the
+    // 5-second io_timeout on the stalled client.
+    let ping_start = Instant::now();
+    let client = UnixSocketClient::new(socket_path);
+    let pong = client
+        .ping()
+        .expect("concurrent Ping must succeed while another client is stalled");
+    assert_eq!(pong.protocol_version, PROTOCOL_VERSION);
+    assert!(
+        ping_start.elapsed() < Duration::from_secs(1),
+        "Ping was blocked by stalled client (took {:?})",
+        ping_start.elapsed()
+    );
+
+    // Release the stalled client so the server exits cleanly after its idle timeout.
+    drop(stalled_stream);
+
+    daemon
+        .handle
+        .join()
+        .expect("server thread panicked")
+        .expect("server should exit cleanly after stalled client disconnects");
+}

@@ -31,6 +31,7 @@ install-daemon:
 	udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw
 	systemctl daemon-reload
 	systemctl enable --now hidrad.socket
+	systemctl try-restart hidrad.service
 
 uninstall-daemon:
 	-systemctl disable --now hidrad.socket hidrad.service
