@@ -1,6 +1,8 @@
 mod fs;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -110,6 +112,71 @@ pub trait BackupStore: Send + Sync {
             })
     }
     fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError>;
+}
+
+/// In-memory [`BackupStore`] for stateless daemon validation and tests.
+#[derive(Debug, Default)]
+pub struct MemoryBackupStore {
+    snapshots: Mutex<HashMap<PathBuf, DeviceSnapshot>>,
+}
+
+impl MemoryBackupStore {
+    /// Creates an empty in-memory backup store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl BackupStore for MemoryBackupStore {
+    fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError> {
+        let path = PathBuf::from(format!("/memory/{}/latest.json", snapshot.device_id));
+        let mut guard = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(path.clone(), snapshot.clone());
+        Ok(path)
+    }
+
+    fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError> {
+        let guard = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(path).cloned().ok_or_else(|| BackupError::Io {
+            path: path.to_path_buf(),
+            message: "snapshot not found in memory store".to_string(),
+        })
+    }
+
+    fn latest(&self, device_id: &str) -> Result<BackupEntry, BackupError> {
+        self.list(device_id)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| BackupError::NotFound {
+                device_id: device_id.to_string(),
+            })
+    }
+
+    fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError> {
+        let guard = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries: Vec<BackupEntry> = guard
+            .iter()
+            .filter(|(_, snapshot)| snapshot.device_id == device_id)
+            .map(|(path, snapshot)| BackupEntry {
+                kind: BackupKind::Latest,
+                path: path.clone(),
+                device_id: snapshot.device_id.clone(),
+                captured_at: snapshot.captured_at.clone(),
+                schema_version: snapshot.schema_version,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
+    }
 }
 
 pub(crate) fn format_utc_iso_timestamp(now: SystemTime) -> String {

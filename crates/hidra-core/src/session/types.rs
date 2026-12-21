@@ -87,7 +87,7 @@ pub enum SessionError {
 }
 
 /// Summary produced after committing pending changes to a device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitReport {
     pub device_id: String,
     pub backup_path: PathBuf,
@@ -96,14 +96,14 @@ pub struct CommitReport {
 }
 
 /// Outcome of rolling back a configuration session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RollbackOutcome {
     DiscardedPending { count: usize },
     RestoredSnapshot { backup_path: Option<PathBuf> },
 }
 
 /// Summary produced after restoring a device configuration from a backup file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {
     pub device_id: String,
     pub restored_from: PathBuf,
@@ -112,14 +112,14 @@ pub struct RestoreReport {
 }
 
 /// JSON-serializable report for button listing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ButtonListReport {
     pub device_id: String,
     pub buttons: Vec<ButtonInfo>,
 }
 
 /// JSON-serializable report for backup listing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupListReport {
     pub device_id: String,
     pub backups: Vec<BackupEntry>,
