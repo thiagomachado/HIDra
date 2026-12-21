@@ -748,3 +748,125 @@ fn run_with_backends_and_store_executes_dpi_rate_profile_button_config_and_error
     assert!(perm_err.contains("permission denied"));
     assert!(perm_err.contains("make release"));
 }
+
+#[test]
+fn list_with_device_config_store_restores_idle_device_in_table_and_json() {
+    use hidra_core::backend::{HidBackend, HidTransport, TransportError};
+    use hidra_core::device_config::FsDeviceConfigStore;
+    use hidra_core::model::HidInterfaceInfo;
+
+    struct IdleReceiverBackend {
+        active: bool,
+    }
+
+    struct ScriptedTransport {
+        packets: std::collections::VecDeque<Result<Vec<u8>, TransportError>>,
+    }
+
+    impl HidTransport for ScriptedTransport {
+        fn write(&mut self, data: &[u8]) -> Result<usize, TransportError> {
+            Ok(data.len())
+        }
+
+        fn read_timeout(
+            &mut self,
+            buf: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, TransportError> {
+            match self.packets.pop_front() {
+                Some(Ok(pkt)) => {
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+                None => Err(TransportError::Timeout),
+            }
+        }
+    }
+
+    fn reply(dev_idx: u8, feat_idx: u8, func_id: u8, params: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0u8; 20];
+        pkt[0] = 0x11;
+        pkt[1] = dev_idx;
+        pkt[2] = feat_idx;
+        pkt[3] = ((func_id & 0x0F) << 4) | 0x0A;
+        pkt[4..4 + params.len()].copy_from_slice(params);
+        pkt
+    }
+
+    impl HidBackend for IdleReceiverBackend {
+        fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
+            Ok(vec![HidInterfaceInfo {
+                path: "/dev/hidraw9".into(),
+                vendor_id: 0x046d,
+                product_id: 0xc547,
+                serial_number: None,
+                manufacturer: Some("Logitech".into()),
+                product: Some("USB Receiver".into()),
+                usage_page: 0xff00,
+                usage: 0x0002,
+                interface_number: 2,
+            }])
+        }
+
+        fn physical_key(&self, _iface: &HidInterfaceInfo) -> Option<String> {
+            Some("/sys/devices/usb3/3-2.3".into())
+        }
+
+        fn open(&self, _path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
+            let mut packets = std::collections::VecDeque::new();
+            if self.active {
+                let name = b"PRO X SUPERLIGHT";
+                packets.push_back(Ok(reply(1, 0x00, 0x01, &[4, 5, 0x55])));
+                packets.push_back(Ok(reply(1, 0x00, 0x00, &[0x03])));
+                packets.push_back(Ok(reply(1, 0x03, 0x00, &[name.len() as u8])));
+                packets.push_back(Ok(reply(1, 0x03, 0x01, name)));
+                packets.push_back(Ok(reply(1, 0x03, 0x02, &[3])));
+                for _ in 0..5 {
+                    packets.push_back(Err(TransportError::Timeout));
+                }
+            } else {
+                for _ in 0..6 {
+                    packets.push_back(Err(TransportError::Timeout));
+                }
+            }
+            Ok(Box::new(ScriptedTransport { packets }))
+        }
+    }
+
+    let temp_dir = TempTestDir::new("cli-idle-config");
+    let config_store = FsDeviceConfigStore::new(temp_dir.path().join("devices.json"));
+    let non_hid = empty_non_hid_backend();
+
+    // 1. Active discovery persists metadata
+    let active_json = run_with_backends_and_device_config(
+        Cli::try_parse_from(["hidra", "list", "--json"]).unwrap(),
+        &IdleReceiverBackend { active: true },
+        &non_hid,
+        &config_store,
+    )
+    .unwrap();
+    assert!(active_json.contains("PRO X SUPERLIGHT"));
+
+    // 2. Idle discovery restores model and category in both table and JSON
+    let idle_table = run_with_backends_and_device_config(
+        Cli::try_parse_from(["hidra", "list"]).unwrap(),
+        &IdleReceiverBackend { active: false },
+        &non_hid,
+        &config_store,
+    )
+    .unwrap();
+    assert!(idle_table.contains("PRO X SUPERLIGHT"));
+    assert!(idle_table.contains("046d:c547@3-2.3:1"));
+
+    let idle_json = run_with_backends_and_device_config(
+        Cli::try_parse_from(["hidra", "list", "--json"]).unwrap(),
+        &IdleReceiverBackend { active: false },
+        &non_hid,
+        &config_store,
+    )
+    .unwrap();
+    assert!(idle_json.contains("PRO X SUPERLIGHT"));
+    assert!(idle_json.contains("\"device_type\": \"Mouse\""));
+}
