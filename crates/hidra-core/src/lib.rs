@@ -13,19 +13,22 @@ pub mod vendor;
 
 pub use backup::{
     BackupEntry, BackupError, BackupKind, BackupStore, ButtonMappingState, DeviceSnapshot,
-    FsBackupStore, RestoreSource, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot, VendorBlobSnapshot,
+    FsBackupStore, MemoryBackupStore, RestoreSource, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
+    VendorBlobSnapshot,
 };
 pub use capabilities::{DeviceCapability, DeviceInspection, DeviceTelemetry, InspectError};
 pub use device_config::{
     DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigError, DeviceConfigFile,
-    DeviceConfigStore, FsDeviceConfigStore, is_concrete_category,
+    DeviceConfigStore, FsDeviceConfigStore, MemoryDeviceConfigStore, is_concrete_category,
 };
 pub use discovery::{discover_devices, discover_devices_with_config};
 pub use inspect::{inspect_device, inspect_device_with, inspect_device_with_backends};
 pub use model::DiscoveryResult;
 pub use session::{
-    BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, ConfigSession,
-    RestoreReport, RollbackOutcome, SessionError, list_device_backups, list_device_backups_with,
+    BackupListReport, ButtonInfo, ButtonListReport, CapturedDeviceSnapshot, CommitReport,
+    ConfigChange, ConfigSession, RestoreReport, RestoreSnapshotResult, RollbackOutcome,
+    SessionError, capture_device_snapshot_with, list_device_backups, list_device_backups_with,
     list_device_buttons, list_device_buttons_with, resolve_button_spec, restore_device_config,
-    restore_device_config_with, run_device_changes, run_device_changes_with,
+    restore_device_config_with, restore_device_snapshot_with, run_device_changes,
+    run_device_changes_with,
 };

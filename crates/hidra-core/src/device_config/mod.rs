@@ -2,6 +2,7 @@ mod fs;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -86,4 +87,48 @@ pub enum DeviceConfigError {
 pub trait DeviceConfigStore: Send + Sync {
     fn load(&self) -> Result<Option<DeviceConfigFile>, DeviceConfigError>;
     fn save(&self, config: &DeviceConfigFile) -> Result<PathBuf, DeviceConfigError>;
+}
+
+/// In-memory [`DeviceConfigStore`] that tracks whether `save()` was called.
+#[derive(Debug)]
+pub struct MemoryDeviceConfigStore {
+    state: Mutex<(Option<DeviceConfigFile>, bool)>,
+}
+
+impl MemoryDeviceConfigStore {
+    /// Creates an in-memory device config store pre-seeded with `initial`.
+    pub fn new(initial: Option<DeviceConfigFile>) -> Self {
+        Self {
+            state: Mutex::new((initial, false)),
+        }
+    }
+
+    /// Consumes the store and returns the updated config only if `save()` was called.
+    pub fn into_updated(self) -> Option<DeviceConfigFile> {
+        let (config, dirty) = self
+            .state
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if dirty { config } else { None }
+    }
+}
+
+impl DeviceConfigStore for MemoryDeviceConfigStore {
+    fn load(&self) -> Result<Option<DeviceConfigFile>, DeviceConfigError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(guard.0.clone())
+    }
+
+    fn save(&self, config: &DeviceConfigFile) -> Result<PathBuf, DeviceConfigError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0 = Some(config.clone());
+        guard.1 = true;
+        Ok(PathBuf::from("/memory/devices.json"))
+    }
 }

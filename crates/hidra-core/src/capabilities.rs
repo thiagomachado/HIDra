@@ -4,7 +4,7 @@ use crate::backend::DiscoveryError;
 use crate::model::{HidDevice, NonHidDevice, ProbeWarning};
 
 /// Declarative capability supported by a physical device, including hardware limits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceCapability {
     Battery,
     Firmware,
@@ -30,7 +30,7 @@ pub enum DeviceCapability {
 }
 
 /// Charging state reported by a device battery sensor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatteryChargeState {
     Discharging,
     Charging,
@@ -42,7 +42,7 @@ pub enum BatteryChargeState {
 }
 
 /// Coarse battery level tier reported alongside or instead of percentage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatteryLevel {
     Critical,
     Low,
@@ -51,7 +51,7 @@ pub enum BatteryLevel {
 }
 
 /// Read-only battery telemetry snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatteryStatus {
     pub percentage: Option<u8>,
     pub level: Option<BatteryLevel>,
@@ -59,7 +59,7 @@ pub struct BatteryStatus {
 }
 
 /// Firmware entity category reported by a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FirmwareEntityType {
     Main,
     Bootloader,
@@ -72,7 +72,7 @@ pub enum FirmwareEntityType {
 }
 
 /// Version metadata for a single firmware or hardware component.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirmwareComponent {
     pub entity_type: FirmwareEntityType,
     pub prefix: Option<String>,
@@ -80,13 +80,13 @@ pub struct FirmwareComponent {
 }
 
 /// Firmware inventory reported by a device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirmwareInfo {
     pub components: Vec<FirmwareComponent>,
 }
 
 /// Active and default sensor DPI telemetry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DpiTelemetry {
     pub current: u16,
     pub default: Option<u16>,
@@ -101,7 +101,7 @@ pub enum ProfileMode {
 }
 
 /// Active profile/slot summary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileSummary {
     pub active_slot: Option<u8>,
     pub name: Option<String>,
@@ -109,7 +109,7 @@ pub struct ProfileSummary {
 }
 
 /// Aggregated read-only telemetry collected during device inspection.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceTelemetry {
     pub battery: Option<BatteryStatus>,
     pub firmware: Option<FirmwareInfo>,
@@ -127,14 +127,14 @@ pub struct InspectionDetails {
 }
 
 /// Target device metadata included in a [`DeviceInspection`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InspectedDevice {
     Hid(HidDevice),
     NonHid(NonHidDevice),
 }
 
 /// Complete inspection report for a single HID or non-HID device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInspection {
     pub device: InspectedDevice,
     pub capabilities: Vec<DeviceCapability>,

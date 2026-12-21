@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Raw HID interface metadata discovered from OS enumeration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HidInterfaceInfo {
     pub path: String,
     pub vendor_id: u16,
@@ -18,7 +18,7 @@ pub struct HidInterfaceInfo {
 pub const GENERIC_NON_HID_STATUS: &str = "Not configurable via HID";
 
 /// Communication protocol supported by a discovered physical device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceProtocol {
     UsbHid,
     XInput,
@@ -56,7 +56,7 @@ pub enum DeviceType {
 }
 
 /// Non-fatal warning encountered while probing a device via a vendor protocol.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProbeWarning {
     PermissionDenied,
     NoRespondingDevices,
@@ -65,7 +65,7 @@ pub enum ProbeWarning {
 }
 
 /// User-facing representation of a logical HID device or wireless receiver slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HidDevice {
     pub id: String,
     pub manufacturer: String,
@@ -80,7 +80,7 @@ pub struct HidDevice {
 }
 
 /// Multiple OS HID interfaces belonging to the same physical hardware device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalDeviceGroup {
     pub physical_key: String,
     pub vendor_id: u16,
@@ -91,7 +91,7 @@ pub struct PhysicalDeviceGroup {
 }
 
 /// Raw non-HID USB device metadata discovered from OS sysfs enumeration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbNonHidInfo {
     pub physical_key: String,
     pub path: String,
@@ -105,7 +105,7 @@ pub struct UsbNonHidInfo {
 }
 
 /// User-facing representation of a read-only non-HID device (such as an XInput controller).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonHidDevice {
     pub id: String,
     pub manufacturer: String,
@@ -121,7 +121,7 @@ pub struct NonHidDevice {
 }
 
 /// Combined discovery output separated into HID and read-only non-HID devices.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryResult {
     pub hid: Vec<HidDevice>,
     pub non_hid: Vec<NonHidDevice>,

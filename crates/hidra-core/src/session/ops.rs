@@ -1,5 +1,5 @@
 use crate::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
-use crate::backup::{BackupStore, FsBackupStore, RestoreSource};
+use crate::backup::{BackupStore, DeviceSnapshot, FsBackupStore, MemoryBackupStore, RestoreSource};
 use crate::capabilities::InspectError;
 use crate::discovery::discover_devices_with_groups;
 use crate::inspect::{ResolvedTarget, resolve_target};
@@ -190,4 +190,84 @@ pub fn restore_device_config(
         &registry,
         &backup_store,
     )
+}
+
+/// Device snapshot captured alongside its canonical resolved device ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedDeviceSnapshot {
+    pub device_id: String,
+    pub snapshot: DeviceSnapshot,
+}
+
+/// Result of restoring an in-memory [`DeviceSnapshot`] directly to hardware.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreSnapshotResult {
+    pub device_id: String,
+    pub notes: Vec<String>,
+}
+
+/// Captures the current configuration snapshot for `target` without persisting to disk.
+///
+/// When `validate_changes` is `Some(changes)`, every change is validated against the device's
+/// capabilities and button descriptors using an uncommitted [`ConfigSession`] before returning
+/// the snapshot.
+pub fn capture_device_snapshot_with(
+    target: &str,
+    validate_changes: Option<&[ConfigChange]>,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+) -> Result<CapturedDeviceSnapshot, SessionError> {
+    if let Some(changes) = validate_changes {
+        let backup_store = MemoryBackupStore::new();
+        let mut session = ConfigSession::begin_with(
+            target,
+            hid_backend,
+            non_hid_backend,
+            registry,
+            &backup_store,
+        )?;
+        for change in changes {
+            session.apply(change.clone())?;
+        }
+        return Ok(CapturedDeviceSnapshot {
+            device_id: session.device().id.clone(),
+            snapshot: session.initial_snapshot().clone(),
+        });
+    }
+
+    let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
+    let captured = registry.capture_snapshot(&entry.device, &entry.group, hid_backend)?;
+    Ok(CapturedDeviceSnapshot {
+        device_id: entry.device.id,
+        snapshot: captured.snapshot,
+    })
+}
+
+/// Restores an in-memory `snapshot` directly to `target` without touching any filesystem backup
+/// store, verifying vendor and product IDs before writing to hardware.
+pub fn restore_device_snapshot_with(
+    target: &str,
+    snapshot: &DeviceSnapshot,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+) -> Result<RestoreSnapshotResult, SessionError> {
+    let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
+    if snapshot.vendor_id != entry.device.vendor_id
+        || snapshot.product_id != entry.device.product_id
+    {
+        return Err(SessionError::BackupDeviceMismatch {
+            backup_vid: snapshot.vendor_id,
+            backup_pid: snapshot.product_id,
+            device_vid: entry.device.vendor_id,
+            device_pid: entry.device.product_id,
+        });
+    }
+
+    let notes = registry.restore_snapshot(&entry.device, &entry.group, snapshot, hid_backend)?;
+    Ok(RestoreSnapshotResult {
+        device_id: entry.device.id,
+        notes,
+    })
 }
