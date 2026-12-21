@@ -95,6 +95,10 @@ pub fn hardware_image(kind: HardwarePhoto) -> image::Handle {
     }
 }
 
+pub fn app_icon_png() -> &'static [u8] {
+    APP_ICON_PNG
+}
+
 pub fn window_icon() -> Option<Icon> {
     iced::window::icon::from_file_data(APP_ICON_PNG, None).ok()
 }
