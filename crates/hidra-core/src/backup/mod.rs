@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::capabilities::ProfileMode;
 
 pub use fs::FsBackupStore;
+pub(crate) use fs::resolve_state_dir;
 
 /// Schema version written into every [`DeviceSnapshot`] JSON backup.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
