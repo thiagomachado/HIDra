@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod backup;
 pub mod capabilities;
+pub mod device_config;
 pub mod discovery;
 pub mod grouping;
 pub mod inspect;
@@ -15,6 +16,10 @@ pub use backup::{
     FsBackupStore, RestoreSource, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot, VendorBlobSnapshot,
 };
 pub use capabilities::{DeviceCapability, DeviceInspection, DeviceTelemetry, InspectError};
+pub use device_config::{
+    DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigError, DeviceConfigFile,
+    DeviceConfigStore, FsDeviceConfigStore, is_concrete_category,
+};
 pub use discovery::discover_devices;
 pub use inspect::{inspect_device, inspect_device_with, inspect_device_with_backends};
 pub use model::DiscoveryResult;

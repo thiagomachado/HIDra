@@ -227,18 +227,20 @@ fn sanitize_device_id(id: &str) -> String {
     }
 }
 
-fn resolve_backup_root(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, BackupError> {
+pub(crate) fn resolve_state_dir(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("hidra").join("backups"));
+        return Some(PathBuf::from(xdg).join("hidra"));
     }
     if let Some(home) = home.filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("hidra")
-            .join("backups"));
+        return Some(PathBuf::from(home).join(".local").join("state").join("hidra"));
     }
-    Err(BackupError::UnavailableRoot)
+    None
+}
+
+fn resolve_backup_root(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, BackupError> {
+    resolve_state_dir(xdg, home)
+        .map(|dir| dir.join("backups"))
+        .ok_or(BackupError::UnavailableRoot)
 }
 
 #[cfg(test)]
