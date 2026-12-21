@@ -6,15 +6,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
+#[cfg(test)]
+use hidra_core::backend::{HidBackend, NonHidBackend};
 use hidra_core::backup::{BackupStore, FsBackupStore, RestoreSource};
-use hidra_core::capabilities::ProfileMode;
+use hidra_core::capabilities::{InspectedDevice, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::session::{
-    ConfigChange, list_device_backups_with, list_device_buttons_with, resolve_button_spec,
-    restore_device_config_with, run_device_changes_with,
+    BackupListReport, CommitReport, ConfigChange, RestoreReport, resolve_button_spec,
 };
-use hidra_core::vendor::VendorRegistry;
+#[cfg(test)]
+use hidra_ipc::LocalHidraServiceRef;
+use hidra_ipc::{HidraService, IpcError};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,6 +24,12 @@ use hidra_core::vendor::VendorRegistry;
     about = "Lightweight peripheral configurator and HID inspector"
 )]
 struct Cli {
+    #[arg(
+        long,
+        global = true,
+        help = "Bypass hidrad and access HID devices directly"
+    )]
+    direct: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -213,21 +221,25 @@ fn run_commit_command(
     target: &str,
     changes: &[ConfigChange],
     json: bool,
-    hid_backend: &dyn HidBackend,
-    non_hid_backend: &dyn NonHidBackend,
-    registry: &VendorRegistry,
+    service: &dyn HidraService,
     backup_store: Option<&dyn BackupStore>,
 ) -> Result<String, String> {
     let store = backup_store.ok_or_else(|| "Backup store is unavailable".to_string())?;
-    let report = run_device_changes_with(
-        target,
-        changes,
-        hid_backend,
-        non_hid_backend,
-        registry,
-        store,
-    )
-    .map_err(|err| format::format_session_error(&err))?;
+    let captured = service
+        .capture_snapshot(target, Some(changes))
+        .map_err(|err| format::format_ipc_error(&err))?;
+    let backup_path = store
+        .save(&captured.snapshot)
+        .map_err(|err| err.to_string())?;
+    let outcome = service
+        .apply_changes(target, changes)
+        .map_err(|err| format::format_ipc_error(&err))?;
+    let report = CommitReport {
+        device_id: outcome.device_id,
+        applied_changes: outcome.applied_changes,
+        backup_path,
+        notes: outcome.notes,
+    };
     if json {
         format::format_commit_report_json(&report)
             .map_err(|err| format!("Failed to serialize commit report as JSON: {err}"))
@@ -236,40 +248,32 @@ fn run_commit_command(
     }
 }
 
-fn run_with_backends_impl(
+fn run_with_service(
     cli: Cli,
-    hid_backend: &dyn HidBackend,
-    non_hid_backend: &dyn NonHidBackend,
+    service: &dyn HidraService,
     backup_store: Option<&dyn BackupStore>,
     device_config_store: Option<&dyn DeviceConfigStore>,
 ) -> Result<String, String> {
-    let registry = VendorRegistry::default();
     match cli.command {
         Commands::List { json, verbose } => {
-            let result = match device_config_store {
-                Some(store) => hidra_core::discovery::discover_devices_with_config(
-                    hid_backend,
-                    non_hid_backend,
-                    &registry,
-                    store,
-                ),
-                None => hidra_core::discovery::discover_devices_with_backends(
-                    hid_backend,
-                    non_hid_backend,
-                ),
+            let initial_config = device_config_store.and_then(|store| store.load().ok().flatten());
+            let outcome = service
+                .discover(initial_config)
+                .map_err(|err| format::format_ipc_error(&err))?;
+            if let (Some(store), Some(updated)) = (device_config_store, outcome.updated_config) {
+                let _ = store.save(&updated);
             }
-            .map_err(|err| err.to_string())?;
             if json {
-                format::format_json(&result)
+                format::format_json(&outcome.result)
                     .map_err(|err| format!("Failed to serialize device list as JSON: {err}"))
             } else {
-                Ok(format::format_table(&result, verbose))
+                Ok(format::format_table(&outcome.result, verbose))
             }
         }
         Commands::Inspect { target, json } => {
-            let inspection =
-                hidra_core::inspect_device_with_backends(&target, hid_backend, non_hid_backend)
-                    .map_err(|err| err.to_string())?;
+            let inspection = service
+                .inspect(&target)
+                .map_err(|err| format::format_ipc_error(&err))?;
             if json {
                 format::format_inspection_json(&inspection)
                     .map_err(|err| format!("Failed to serialize device inspection as JSON: {err}"))
@@ -280,8 +284,9 @@ fn run_with_backends_impl(
         Commands::Button {
             command: ButtonCommands::List { target, json },
         } => {
-            let report = list_device_buttons_with(&target, hid_backend, non_hid_backend, &registry)
-                .map_err(|err| format::format_session_error(&err))?;
+            let report = service
+                .list_buttons(&target)
+                .map_err(|err| format::format_ipc_error(&err))?;
             if json {
                 format::format_button_list_json(&report)
                     .map_err(|err| format!("Failed to serialize button list as JSON: {err}"))
@@ -295,9 +300,7 @@ fn run_with_backends_impl(
             &target,
             &[ConfigChange::SetDpi { dpi }],
             json,
-            hid_backend,
-            non_hid_backend,
-            &registry,
+            service,
             backup_store,
         ),
         Commands::Rate {
@@ -306,9 +309,7 @@ fn run_with_backends_impl(
             &target,
             &[ConfigChange::SetPollingRate { hz }],
             json,
-            hid_backend,
-            non_hid_backend,
-            &registry,
+            service,
             backup_store,
         ),
         Commands::Profile {
@@ -317,9 +318,7 @@ fn run_with_backends_impl(
             &target,
             &[ConfigChange::SwitchProfileSlot { slot }],
             json,
-            hid_backend,
-            non_hid_backend,
-            &registry,
+            service,
             backup_store,
         ),
         Commands::Profile {
@@ -328,9 +327,7 @@ fn run_with_backends_impl(
             &target,
             &[ConfigChange::SetProfileMode { mode: mode.into() }],
             json,
-            hid_backend,
-            non_hid_backend,
-            &registry,
+            service,
             backup_store,
         ),
         Commands::Button {
@@ -342,9 +339,9 @@ fn run_with_backends_impl(
                     json,
                 },
         } => {
-            let button_report =
-                list_device_buttons_with(&target, hid_backend, non_hid_backend, &registry)
-                    .map_err(|err| format::format_session_error(&err))?;
+            let button_report = service
+                .list_buttons(&target)
+                .map_err(|err| format::format_ipc_error(&err))?;
             let source_cid = resolve_button_spec(&from, &button_report.buttons)
                 .map_err(|err| format::format_session_error(&err))?;
             let target_cid = resolve_button_spec(&to, &button_report.buttons)
@@ -356,9 +353,7 @@ fn run_with_backends_impl(
                     target_cid,
                 }],
                 json,
-                hid_backend,
-                non_hid_backend,
-                &registry,
+                service,
                 backup_store,
             )
         }
@@ -370,18 +365,16 @@ fn run_with_backends_impl(
                     json,
                 },
         } => {
-            let button_report =
-                list_device_buttons_with(&target, hid_backend, non_hid_backend, &registry)
-                    .map_err(|err| format::format_session_error(&err))?;
+            let button_report = service
+                .list_buttons(&target)
+                .map_err(|err| format::format_ipc_error(&err))?;
             let source_cid = resolve_button_spec(&button, &button_report.buttons)
                 .map_err(|err| format::format_session_error(&err))?;
             run_commit_command(
                 &target,
                 &[ConfigChange::ResetButton { source_cid }],
                 json,
-                hid_backend,
-                non_hid_backend,
-                &registry,
+                service,
                 backup_store,
             )
         }
@@ -389,9 +382,29 @@ fn run_with_backends_impl(
             command: ConfigCommands::Backups { target, json },
         } => {
             let store = backup_store.ok_or_else(|| "Backup store is unavailable".to_string())?;
-            let report =
-                list_device_backups_with(&target, hid_backend, non_hid_backend, &registry, store)
-                    .map_err(|err| format::format_session_error(&err))?;
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return Err(format::format_ipc_error(&IpcError::NotFound {
+                    target: String::new(),
+                }));
+            }
+            let device_id = match service.inspect(trimmed) {
+                Ok(inspection) => match inspection.device {
+                    InspectedDevice::Hid(dev) => dev.id,
+                    InspectedDevice::NonHid(dev) => dev.id,
+                },
+                Err(IpcError::NotFound { .. }) => {
+                    if matches!(trimmed, "." | "..") {
+                        return Err(format::format_ipc_error(&IpcError::NotFound {
+                            target: trimmed.to_string(),
+                        }));
+                    }
+                    trimmed.to_string()
+                }
+                Err(err) => return Err(format::format_ipc_error(&err)),
+            };
+            let backups = store.list(&device_id).map_err(|err| err.to_string())?;
+            let report = BackupListReport { device_id, backups };
             if json {
                 format::format_backup_list_json(&report)
                     .map_err(|err| format!("Failed to serialize backup list as JSON: {err}"))
@@ -415,15 +428,51 @@ fn run_with_backends_impl(
                 (None, false) => RestoreSource::Latest,
                 (Some(_), true) => unreachable!("clap enforces --backup conflicts with --baseline"),
             };
-            let report = restore_device_config_with(
-                &target,
-                source,
-                hid_backend,
-                non_hid_backend,
-                &registry,
-                store,
-            )
-            .map_err(|err| format::format_session_error(&err))?;
+            let current = service
+                .capture_snapshot(&target, None)
+                .map_err(|err| format::format_ipc_error(&err))?;
+            let (restored_from, snapshot) = match source {
+                RestoreSource::Path(path) => (
+                    path.to_path_buf(),
+                    store.load(path).map_err(|err| err.to_string())?,
+                ),
+                RestoreSource::Baseline => {
+                    let entry = store
+                        .baseline(&current.device_id)
+                        .map_err(|err| err.to_string())?;
+                    let loaded = store.load(&entry.path).map_err(|err| err.to_string())?;
+                    (entry.path, loaded)
+                }
+                RestoreSource::Latest => {
+                    let entry = store
+                        .latest(&current.device_id)
+                        .map_err(|err| err.to_string())?;
+                    let loaded = store.load(&entry.path).map_err(|err| err.to_string())?;
+                    (entry.path, loaded)
+                }
+            };
+            if snapshot.vendor_id != current.snapshot.vendor_id
+                || snapshot.product_id != current.snapshot.product_id
+            {
+                return Err(format::format_ipc_error(&IpcError::BackupDeviceMismatch {
+                    backup_vid: snapshot.vendor_id,
+                    backup_pid: snapshot.product_id,
+                    device_vid: current.snapshot.vendor_id,
+                    device_pid: current.snapshot.product_id,
+                }));
+            }
+            let safety_backup_path = store
+                .save(&current.snapshot)
+                .map_err(|err| err.to_string())?;
+            let outcome = service
+                .restore_snapshot(&target, &snapshot)
+                .map_err(|err| format::format_ipc_error(&err))?;
+            let report = RestoreReport {
+                device_id: outcome.device_id,
+                restored_from,
+                safety_backup_path,
+                notes: outcome.notes,
+            };
             if json {
                 format::format_restore_report_json(&report)
                     .map_err(|err| format!("Failed to serialize restore report as JSON: {err}"))
@@ -432,6 +481,18 @@ fn run_with_backends_impl(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn run_with_backends_impl(
+    cli: Cli,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    backup_store: Option<&dyn BackupStore>,
+    device_config_store: Option<&dyn DeviceConfigStore>,
+) -> Result<String, String> {
+    let service = LocalHidraServiceRef::new(hid_backend, non_hid_backend);
+    run_with_service(cli, &service, backup_store, device_config_store)
 }
 
 #[cfg(test)]
@@ -475,23 +536,16 @@ fn run_with_backends(
 }
 
 fn run(cli: Cli) -> Result<String, String> {
-    let hid_backend = HidapiBackend::new().map_err(|err| err.to_string())?;
-    let non_hid_backend = default_non_hid_backend();
+    let service =
+        hidra_ipc::resolve_service(cli.direct).map_err(|err| format::format_ipc_error(&err))?;
     if command_requires_backup_store(&cli.command) {
         let backup_store = FsBackupStore::open_default().map_err(|err| err.to_string())?;
-        run_with_backends_impl(
-            cli,
-            &hid_backend,
-            non_hid_backend.as_ref(),
-            Some(&backup_store),
-            None,
-        )
+        run_with_service(cli, service.as_ref(), Some(&backup_store), None)
     } else {
         let device_config_store = FsDeviceConfigStore::open_default().ok();
-        run_with_backends_impl(
+        run_with_service(
             cli,
-            &hid_backend,
-            non_hid_backend.as_ref(),
+            service.as_ref(),
             None,
             device_config_store
                 .as_ref()

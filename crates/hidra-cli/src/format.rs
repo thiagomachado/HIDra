@@ -11,6 +11,7 @@ use hidra_core::session::{
     BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, RestoreReport,
     SessionError,
 };
+use hidra_ipc::IpcError;
 
 const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Run `make release` (or grant capabilities via `sudo setcap cap_dac_override+ep <binary>`, or run with elevated privileges) to enable full device queries.";
 
@@ -662,6 +663,18 @@ pub fn format_session_error(err: &SessionError) -> String {
     if matches!(
         err,
         SessionError::Transport(TransportError::PermissionDenied)
+    ) {
+        format!("{err}\n\n{PERMISSION_DENIED_HINT}")
+    } else {
+        err.to_string()
+    }
+}
+
+/// Formats an [`IpcError`] for CLI output, appending permission guidance when appropriate.
+pub fn format_ipc_error(err: &IpcError) -> String {
+    if matches!(
+        err,
+        IpcError::Transport(msg) if msg.to_ascii_lowercase().contains("permission denied")
     ) {
         format!("{err}\n\n{PERMISSION_DENIED_HINT}")
     } else {
