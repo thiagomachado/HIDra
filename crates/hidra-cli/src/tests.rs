@@ -870,3 +870,224 @@ fn list_with_device_config_store_restores_idle_device_in_table_and_json() {
     assert!(idle_json.contains("PRO X SUPERLIGHT"));
     assert!(idle_json.contains("\"device_type\": \"Mouse\""));
 }
+
+#[test]
+fn test_cli_parses_global_direct_flag() {
+    let default_cli = Cli::try_parse_from(["hidra", "list"]).unwrap();
+    assert!(!default_cli.direct);
+
+    let before_subcommand = Cli::try_parse_from(["hidra", "--direct", "list"]).unwrap();
+    assert!(before_subcommand.direct);
+
+    let after_subcommand = Cli::try_parse_from(["hidra", "list", "--direct"]).unwrap();
+    assert!(after_subcommand.direct);
+}
+
+#[test]
+fn test_cli_write_validation_failure_does_not_save_backup() {
+    let state = Arc::new(Mutex::new(MockMouseState {
+        dpi: 800,
+        rate_idx: 3,
+        profile_slot: 1,
+        profile_mode: ProfileMode::Onboard,
+        buttons: vec![],
+        permission_denied_on_open: false,
+    }));
+    let hid = MockLogitechBackend { state };
+    let non_hid = empty_non_hid_backend();
+    let service = hidra_ipc::LocalHidraServiceRef::new(&hid, &non_hid);
+    let temp_dir = TempTestDir::new("validation-no-backup");
+    let store = FsBackupStore::new(temp_dir.path().to_path_buf());
+    let dev_id = "046d:c094@usb-mouse-1";
+
+    let err = run_with_service(
+        Cli::try_parse_from(["hidra", "dpi", "set", dev_id, "40000"]).unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("validation failed"), "unexpected error: {err}");
+    assert!(
+        store.list(dev_id).unwrap().is_empty(),
+        "validation failure must not write any backups"
+    );
+}
+
+#[test]
+fn test_cli_restore_mismatch_does_not_save_safety_backup() {
+    use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
+
+    let state = Arc::new(Mutex::new(MockMouseState {
+        dpi: 1600,
+        rate_idx: 3,
+        profile_slot: 1,
+        profile_mode: ProfileMode::Onboard,
+        buttons: vec![],
+        permission_denied_on_open: false,
+    }));
+    let hid = MockLogitechBackend { state };
+    let non_hid = empty_non_hid_backend();
+    let service = hidra_ipc::LocalHidraServiceRef::new(&hid, &non_hid);
+    let temp_dir = TempTestDir::new("restore-mismatch-no-safety");
+    let store = FsBackupStore::new(temp_dir.path().to_path_buf());
+    let dev_id = "046d:c094@usb-mouse-1";
+
+    let existing_snapshot = DeviceSnapshot {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        device_id: dev_id.to_string(),
+        vendor_id: 0x046d,
+        product_id: 0xc094,
+        manufacturer: "Logitech".to_string(),
+        model: "G PRO X SUPERLIGHT".to_string(),
+        captured_at: "2026-01-01T00:00:00.000Z".to_string(),
+        structured: StructuredSnapshot {
+            dpi: Some(800),
+            ..StructuredSnapshot::default()
+        },
+        vendor_blob: None,
+    };
+    let latest_path = store.save(&existing_snapshot).unwrap();
+    let before_bytes = std::fs::read(&latest_path).unwrap();
+
+    let mismatched_snapshot = DeviceSnapshot {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        device_id: "1234:5678@other".to_string(),
+        vendor_id: 0x1234,
+        product_id: 0x5678,
+        manufacturer: "Other".to_string(),
+        model: "Other Mouse".to_string(),
+        captured_at: "2026-01-02T00:00:00.000Z".to_string(),
+        structured: StructuredSnapshot::default(),
+        vendor_blob: None,
+    };
+    let mismatched_path = temp_dir.path().join("mismatched.json");
+    std::fs::write(
+        &mismatched_path,
+        serde_json::to_vec_pretty(&mismatched_snapshot).unwrap(),
+    )
+    .unwrap();
+
+    let err = run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "config",
+            "restore",
+            dev_id,
+            "--backup",
+            mismatched_path.to_str().unwrap(),
+        ])
+        .unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("backup mismatch"), "unexpected error: {err}");
+    let after_bytes = std::fs::read(&latest_path).unwrap();
+    assert_eq!(
+        before_bytes, after_bytes,
+        "mismatched restore must not overwrite latest.json"
+    );
+}
+
+#[test]
+fn test_cli_list_persists_updated_device_config_in_client() {
+    use hidra_core::device_config::{
+        DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigFile, FsDeviceConfigStore,
+    };
+    use hidra_core::model::{DeviceType, DiscoveryResult};
+    use hidra_ipc::{DiscoverOutcome, HidraService, IpcError, PongInfo};
+    use std::collections::BTreeMap;
+
+    struct MockDiscoverService {
+        updated_config: DeviceConfigFile,
+    }
+
+    impl HidraService for MockDiscoverService {
+        fn ping(&self) -> Result<PongInfo, IpcError> {
+            unimplemented!()
+        }
+
+        fn discover(
+            &self,
+            _device_config: Option<DeviceConfigFile>,
+        ) -> Result<DiscoverOutcome, IpcError> {
+            Ok(DiscoverOutcome {
+                result: DiscoveryResult {
+                    hid: vec![],
+                    non_hid: vec![],
+                },
+                updated_config: Some(self.updated_config.clone()),
+            })
+        }
+
+        fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+            unimplemented!()
+        }
+
+        fn list_buttons(&self, _target: &str) -> Result<hidra_core::ButtonListReport, IpcError> {
+            unimplemented!()
+        }
+
+        fn capture_snapshot(
+            &self,
+            _target: &str,
+            _validate_changes: Option<&[ConfigChange]>,
+        ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+            unimplemented!()
+        }
+
+        fn apply_changes(
+            &self,
+            _target: &str,
+            _changes: &[ConfigChange],
+        ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
+            unimplemented!()
+        }
+
+        fn restore_snapshot(
+            &self,
+            _target: &str,
+            _snapshot: &hidra_core::DeviceSnapshot,
+        ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
+            unimplemented!()
+        }
+    }
+
+    let mut devices = BTreeMap::new();
+    devices.insert(
+        "046d:c547@3-2.3:1".to_string(),
+        DeviceConfigEntry {
+            vendor_id: 0x046d,
+            product_id: 0xc547,
+            topology_key: "3-2.3".to_string(),
+            slot: Some(1),
+            detected_category: Some(DeviceType::Mouse),
+            category_override: None,
+            last_model: Some("PRO X SUPERLIGHT".to_string()),
+            last_manufacturer: Some("Logitech".to_string()),
+            last_seen_at: "2026-01-01T00:00:00.000Z".to_string(),
+        },
+    );
+    let expected_cfg = DeviceConfigFile {
+        schema_version: DEVICE_CONFIG_SCHEMA_VERSION,
+        devices,
+    };
+
+    let service = MockDiscoverService {
+        updated_config: expected_cfg.clone(),
+    };
+    let temp_dir = TempTestDir::new("cli-client-config-persist");
+    let config_store = FsDeviceConfigStore::new(temp_dir.path().join("devices.json"));
+
+    let out = run_with_service(
+        Cli::try_parse_from(["hidra", "list"]).unwrap(),
+        &service,
+        None,
+        Some(&config_store),
+    )
+    .unwrap();
+    assert_eq!(out, "No devices found.\n");
+    assert_eq!(config_store.load().unwrap(), Some(expected_cfg));
+}

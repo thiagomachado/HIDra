@@ -1,6 +1,8 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
 use crate::theme::ThemeMode;
+use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
+use hidra_ipc::HidraService;
 
 pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
 pub const INITIAL_WINDOW_HEIGHT: f32 = 760.0;
@@ -123,10 +125,34 @@ impl AppState {
     }
 }
 
+fn discover_via_service(
+    service: &dyn HidraService,
+    config_store: Option<&dyn DeviceConfigStore>,
+) -> Result<DiscoveryResult, String> {
+    let initial_config = config_store.and_then(|store| store.load().ok().flatten());
+    let outcome = service
+        .discover(initial_config)
+        .map_err(|err| err.to_string())?;
+    if let (Some(store), Some(updated)) = (config_store, outcome.updated_config) {
+        let _ = store.save(&updated);
+    }
+    Ok(outcome.result)
+}
+
 async fn run_discovery() -> Result<DiscoveryResult, String> {
-    match tokio::task::spawn_blocking(hidra_core::discover_devices).await {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(err)) => Err(err.to_string()),
+    match tokio::task::spawn_blocking(|| {
+        let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
+        let config_store = FsDeviceConfigStore::open_default().ok();
+        discover_via_service(
+            service.as_ref(),
+            config_store
+                .as_ref()
+                .map(|store| store as &dyn DeviceConfigStore),
+        )
+    })
+    .await
+    {
+        Ok(result) => result,
         Err(join_err) => Err(format!("Discovery task failed: {join_err}")),
     }
 }
@@ -351,5 +377,118 @@ mod tests {
         assert_eq!(state.window_width, before_width);
         assert_eq!(state.discovery, before_discovery);
         assert_eq!(state.is_refreshing, before_refreshing);
+    }
+
+    #[test]
+    fn test_run_discovery_with_service_persists_updated_config() {
+        use hidra_core::device_config::{
+            DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigFile, DeviceConfigStore,
+            MemoryDeviceConfigStore,
+        };
+        use hidra_ipc::{DiscoverOutcome, HidraService, IpcError, PongInfo};
+        use std::collections::BTreeMap;
+
+        struct MockUiService {
+            outcome: Result<DiscoverOutcome, IpcError>,
+        }
+
+        impl HidraService for MockUiService {
+            fn ping(&self) -> Result<PongInfo, IpcError> {
+                unimplemented!()
+            }
+
+            fn discover(
+                &self,
+                _device_config: Option<DeviceConfigFile>,
+            ) -> Result<DiscoverOutcome, IpcError> {
+                self.outcome.clone()
+            }
+
+            fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+                unimplemented!()
+            }
+
+            fn list_buttons(
+                &self,
+                _target: &str,
+            ) -> Result<hidra_core::ButtonListReport, IpcError> {
+                unimplemented!()
+            }
+
+            fn capture_snapshot(
+                &self,
+                _target: &str,
+                _validate_changes: Option<&[hidra_core::ConfigChange]>,
+            ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+                unimplemented!()
+            }
+
+            fn apply_changes(
+                &self,
+                _target: &str,
+                _changes: &[hidra_core::ConfigChange],
+            ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
+                unimplemented!()
+            }
+
+            fn restore_snapshot(
+                &self,
+                _target: &str,
+                _snapshot: &hidra_core::DeviceSnapshot,
+            ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
+                unimplemented!()
+            }
+        }
+
+        let mut devices = BTreeMap::new();
+        devices.insert(
+            "046d:c547@3-2.3:1".to_string(),
+            DeviceConfigEntry {
+                vendor_id: 0x046d,
+                product_id: 0xc547,
+                topology_key: "3-2.3".to_string(),
+                slot: Some(1),
+                detected_category: Some(DeviceType::Mouse),
+                category_override: None,
+                last_model: Some("PRO X SUPERLIGHT".to_string()),
+                last_manufacturer: Some("Logitech".to_string()),
+                last_seen_at: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        );
+        let updated_cfg = DeviceConfigFile {
+            schema_version: DEVICE_CONFIG_SCHEMA_VERSION,
+            devices,
+        };
+        let expected_result = DiscoveryResult {
+            hid: vec![sample_hid(
+                "046d:c547@3-2.3:1",
+                "Logitech",
+                "PRO X SUPERLIGHT",
+                Some(DeviceType::Mouse),
+                None,
+            )],
+            non_hid: vec![],
+        };
+
+        let ok_service = MockUiService {
+            outcome: Ok(DiscoverOutcome {
+                result: expected_result.clone(),
+                updated_config: Some(updated_cfg.clone()),
+            }),
+        };
+        let config_store = MemoryDeviceConfigStore::new(None);
+        let actual = discover_via_service(&ok_service, Some(&config_store)).unwrap();
+        assert_eq!(actual, expected_result);
+        assert_eq!(config_store.load().unwrap(), Some(updated_cfg));
+
+        let err_service = MockUiService {
+            outcome: Err(IpcError::ConnectionFailed {
+                socket_path: "/run/hidrad/hidrad.sock".to_string(),
+                message: "No such file or directory".to_string(),
+            }),
+        };
+        let err = discover_via_service(&err_service, None).unwrap_err();
+        assert!(err.contains("hidrad.socket"), "unexpected error: {err}");
+        assert!(err.contains("--direct"), "unexpected error: {err}");
     }
 }
