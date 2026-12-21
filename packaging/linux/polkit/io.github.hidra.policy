@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>HIDra</vendor>
+  <vendor_url>https://github.com/tmachado/HIDra</vendor_url>
+
+  <action id="io.github.hidra.read">
+    <description>Inspect HIDra-managed devices</description>
+    <message>Authentication is required to inspect connected HID devices</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.hidra.configure">
+    <description>Configure HIDra-managed devices</description>
+    <message>Authentication is required to modify HID device configuration</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
