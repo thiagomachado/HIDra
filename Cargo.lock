@@ -1589,6 +1589,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hidrad"
+version = "0.1.0"
+dependencies = [
+ "hidra-core",
+ "hidra-ipc",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zbus",
+]
+
+[[package]]
 name = "iced"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
