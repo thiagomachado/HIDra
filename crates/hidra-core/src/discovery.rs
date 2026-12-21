@@ -1,8 +1,11 @@
+mod enrichment;
+
 use std::collections::HashSet;
 
 use crate::backend::{
     DiscoveryError, HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend,
 };
+use crate::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use crate::grouping::group_interfaces;
 use crate::model::{
     DeviceProtocol, DeviceType, DiscoveryResult, GENERIC_NON_HID_STATUS, HidDevice, NonHidDevice,
@@ -74,17 +77,23 @@ fn fallback_non_hid_device(info: &UsbNonHidInfo, registry: &VendorRegistry) -> N
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct DiscoveredHidEntry {
     pub device: HidDevice,
     pub group: PhysicalDeviceGroup,
 }
 
-pub(crate) struct DiscoveryWithGroups {
-    pub hid: Vec<DiscoveredHidEntry>,
-    pub non_hid: Vec<NonHidDevice>,
+pub(crate) struct DiscoveredNonHidEntry {
+    pub device: NonHidDevice,
+    pub physical_key: String,
 }
 
-fn extract_topology_token(vendor_id: u16, product_id: u16, physical_key: &str) -> &str {
+pub(crate) struct DiscoveryWithGroups {
+    pub hid: Vec<DiscoveredHidEntry>,
+    pub non_hid: Vec<DiscoveredNonHidEntry>,
+}
+
+pub(crate) fn extract_topology_token(vendor_id: u16, product_id: u16, physical_key: &str) -> &str {
     let trimmed = physical_key.trim();
     if trimmed.contains('/') {
         return trimmed
@@ -121,7 +130,7 @@ pub(crate) fn build_device_id(
     id
 }
 
-fn assign_unique_id(seen: &mut HashSet<String>, base_id: String) -> String {
+pub(crate) fn assign_unique_id(seen: &mut HashSet<String>, base_id: String) -> String {
     if seen.insert(base_id.clone()) {
         return base_id;
     }
@@ -188,7 +197,10 @@ pub(crate) fn discover_devices_with_groups(
             None,
         );
         device.id = assign_unique_id(&mut seen_ids, base_id);
-        non_hid.push(device);
+        non_hid.push(DiscoveredNonHidEntry {
+            device,
+            physical_key: info.physical_key,
+        });
     }
 
     Ok(DiscoveryWithGroups { hid, non_hid })
@@ -207,7 +219,35 @@ pub fn discover_devices_with(
             .into_iter()
             .map(|entry| entry.device)
             .collect(),
-        non_hid: discovered.non_hid,
+        non_hid: discovered
+            .non_hid
+            .into_iter()
+            .map(|entry| entry.device)
+            .collect(),
+    })
+}
+
+/// Discovers physical HID and read-only non-HID devices using the supplied backends, `registry`,
+/// and `config_store` to persist recognized categories and restore idle devices.
+pub fn discover_devices_with_config(
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+    config_store: &dyn DeviceConfigStore,
+) -> Result<DiscoveryResult, DiscoveryError> {
+    let mut discovered = discover_devices_with_groups(hid_backend, non_hid_backend, registry)?;
+    enrichment::enrich_discovery(&mut discovered, config_store);
+    Ok(DiscoveryResult {
+        hid: discovered
+            .hid
+            .into_iter()
+            .map(|entry| entry.device)
+            .collect(),
+        non_hid: discovered
+            .non_hid
+            .into_iter()
+            .map(|entry| entry.device)
+            .collect(),
     })
 }
 
@@ -220,12 +260,18 @@ pub fn discover_devices_with_backends(
     discover_devices_with(hid_backend, non_hid_backend, &VendorRegistry::default())
 }
 
-/// Discovers connected HID and read-only non-HID devices via the platform backends and the
-/// default vendor driver registry.
+/// Discovers connected HID and read-only non-HID devices via the platform backends, the
+/// default vendor driver registry, and the default persistent device config store (best-effort).
 pub fn discover_devices() -> Result<DiscoveryResult, DiscoveryError> {
     let hid_backend = HidapiBackend::new()?;
     let non_hid_backend = default_non_hid_backend();
-    discover_devices_with_backends(&hid_backend, non_hid_backend.as_ref())
+    let registry = VendorRegistry::default();
+    match FsDeviceConfigStore::open_default() {
+        Ok(store) => {
+            discover_devices_with_config(&hid_backend, non_hid_backend.as_ref(), &registry, &store)
+        }
+        Err(_) => discover_devices_with(&hid_backend, non_hid_backend.as_ref(), &registry),
+    }
 }
 
 #[cfg(test)]

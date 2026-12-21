@@ -20,7 +20,7 @@ pub use device_config::{
     DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigError, DeviceConfigFile,
     DeviceConfigStore, FsDeviceConfigStore, is_concrete_category,
 };
-pub use discovery::discover_devices;
+pub use discovery::{discover_devices, discover_devices_with_config};
 pub use inspect::{inspect_device, inspect_device_with, inspect_device_with_backends};
 pub use model::DiscoveryResult;
 pub use session::{
