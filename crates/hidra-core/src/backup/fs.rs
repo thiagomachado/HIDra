@@ -232,7 +232,12 @@ pub(crate) fn resolve_state_dir(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Op
         return Some(PathBuf::from(xdg).join("hidra"));
     }
     if let Some(home) = home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(home).join(".local").join("state").join("hidra"));
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("hidra"),
+        );
     }
     None
 }

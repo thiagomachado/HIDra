@@ -160,7 +160,10 @@ fn effective_category_prefers_override_and_state_eq_ignores_last_seen_at() {
 
     let mut with_override = base.clone();
     with_override.category_override = Some(DeviceType::Trackball);
-    assert_eq!(with_override.effective_category(), Some(DeviceType::Trackball));
+    assert_eq!(
+        with_override.effective_category(),
+        Some(DeviceType::Trackball)
+    );
     assert!(!base.state_eq(&with_override));
 
     let mut changed_model = base.clone();

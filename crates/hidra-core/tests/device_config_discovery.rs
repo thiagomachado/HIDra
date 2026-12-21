@@ -191,11 +191,8 @@ fn logitech_permission_denied_is_not_restored_as_idle() {
     let active_backend = logitech_receiver_backend(phys, "/dev/hidraw2", Ok(active_packets));
     discover_devices_with_config(&active_backend, &noop_non_hid(), &registry, &store).unwrap();
 
-    let denied_backend = logitech_receiver_backend(
-        phys,
-        "/dev/hidraw2",
-        Err(TransportError::PermissionDenied),
-    );
+    let denied_backend =
+        logitech_receiver_backend(phys, "/dev/hidraw2", Err(TransportError::PermissionDenied));
     let res =
         discover_devices_with_config(&denied_backend, &noop_non_hid(), &registry, &store).unwrap();
     assert_eq!(res.hid.len(), 1);

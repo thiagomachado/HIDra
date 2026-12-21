@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backup::resolve_state_dir;
 
-use super::{
-    DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigError, DeviceConfigFile, DeviceConfigStore,
-};
+use super::{DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigError, DeviceConfigFile, DeviceConfigStore};
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 

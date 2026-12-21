@@ -52,7 +52,8 @@ fn upsert_concrete_entry(
 ) -> Option<DeviceType> {
     let existing = config.devices.get(device_id);
     let category_override = existing.and_then(|e| e.category_override);
-    let last_model = meaningful_model(model).or_else(|| existing.and_then(|e| e.last_model.clone()));
+    let last_model =
+        meaningful_model(model).or_else(|| existing.and_then(|e| e.last_model.clone()));
     let last_manufacturer = meaningful_manufacturer(manufacturer)
         .or_else(|| existing.and_then(|e| e.last_manufacturer.clone()));
 
@@ -65,9 +66,7 @@ fn upsert_concrete_entry(
         category_override,
         last_model,
         last_manufacturer,
-        last_seen_at: existing
-            .map(|e| e.last_seen_at.clone())
-            .unwrap_or_default(),
+        last_seen_at: existing.map(|e| e.last_seen_at.clone()).unwrap_or_default(),
     };
 
     let superseded_by_sibling = slot.is_none()
@@ -145,7 +144,10 @@ fn restore_hid_from_entry(
     }
 }
 
-pub(crate) fn enrich_discovery(discovered: &mut DiscoveryWithGroups, store: &dyn DeviceConfigStore) {
+pub(crate) fn enrich_discovery(
+    discovered: &mut DiscoveryWithGroups,
+    store: &dyn DeviceConfigStore,
+) {
     let mut config = match store.load() {
         Ok(Some(cfg)) => cfg,
         Ok(None) => DeviceConfigFile::default(),
@@ -267,7 +269,8 @@ pub(crate) fn enrich_discovery(discovered: &mut DiscoveryWithGroups, store: &dyn
                         && cfg.effective_category().is_some()
                 })
                 .collect();
-            matches.sort_by(|(id_a, a), (id_b, b)| a.slot.cmp(&b.slot).then_with(|| id_a.cmp(id_b)));
+            matches
+                .sort_by(|(id_a, a), (id_b, b)| a.slot.cmp(&b.slot).then_with(|| id_a.cmp(id_b)));
 
             if !matches.is_empty() {
                 let fallback = entries.remove(0);
@@ -382,9 +385,7 @@ mod tests {
         DeviceConfigEntry, DeviceConfigError, DeviceConfigFile, DeviceConfigStore,
     };
     use crate::discovery::{DiscoveredHidEntry, DiscoveredNonHidEntry, DiscoveryWithGroups};
-    use crate::model::{
-        DeviceProtocol, DeviceType, HidDevice, PhysicalDeviceGroup, ProbeWarning,
-    };
+    use crate::model::{DeviceProtocol, DeviceType, HidDevice, PhysicalDeviceGroup, ProbeWarning};
 
     use super::enrich_discovery;
 
@@ -665,7 +666,10 @@ mod tests {
         assert_eq!(discovered.hid.len(), 2);
         assert_eq!(discovered.hid[0].device.id, "046d:c547@3-2.3:1");
         assert_eq!(discovered.hid[1].device.id, "046d:c547@3-2.3:1#2");
-        assert_eq!(discovered.hid[1].device.device_type, Some(DeviceType::Mouse));
+        assert_eq!(
+            discovered.hid[1].device.device_type,
+            Some(DeviceType::Mouse)
+        );
     }
 
     #[test]
