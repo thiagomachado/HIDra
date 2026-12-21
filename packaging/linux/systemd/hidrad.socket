@@ -1,0 +1,12 @@
+[Unit]
+Description=HIDra hardware daemon socket
+
+[Socket]
+ListenStream=/run/hidrad/hidrad.sock
+RuntimeDirectory=hidrad
+SocketUser=hidrad
+SocketGroup=hidrad
+SocketMode=0666
+
+[Install]
+WantedBy=sockets.target

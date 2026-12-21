@@ -1,0 +1,33 @@
+[Unit]
+Description=HIDra hardware daemon
+Requires=hidrad.socket
+After=hidrad.socket dbus.service
+
+[Service]
+Type=simple
+User=hidrad
+Group=hidrad
+ExecStart=/usr/local/bin/hidrad
+
+# Hardware access restricted solely to hidraw devices
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+
+# Filesystem & privilege hardening (must keep /proc/<pid>/stat readable for Polkit)
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ReadOnlyPaths=/sys/bus/usb/devices /sys/devices
+
+[Install]
+Also=hidrad.socket
