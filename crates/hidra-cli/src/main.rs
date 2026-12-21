@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
 use hidra_core::backup::{BackupStore, FsBackupStore, RestoreSource};
 use hidra_core::capabilities::ProfileMode;
+use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::session::{
     ConfigChange, list_device_backups_with, list_device_buttons_with, resolve_button_spec,
     restore_device_config_with, run_device_changes_with,
@@ -240,13 +241,24 @@ fn run_with_backends_impl(
     hid_backend: &dyn HidBackend,
     non_hid_backend: &dyn NonHidBackend,
     backup_store: Option<&dyn BackupStore>,
+    device_config_store: Option<&dyn DeviceConfigStore>,
 ) -> Result<String, String> {
     let registry = VendorRegistry::default();
     match cli.command {
         Commands::List { json, verbose } => {
-            let result =
-                hidra_core::discovery::discover_devices_with_backends(hid_backend, non_hid_backend)
-                    .map_err(|err| err.to_string())?;
+            let result = match device_config_store {
+                Some(store) => hidra_core::discovery::discover_devices_with_config(
+                    hid_backend,
+                    non_hid_backend,
+                    &registry,
+                    store,
+                ),
+                None => hidra_core::discovery::discover_devices_with_backends(
+                    hid_backend,
+                    non_hid_backend,
+                ),
+            }
+            .map_err(|err| err.to_string())?;
             if json {
                 format::format_json(&result)
                     .map_err(|err| format!("Failed to serialize device list as JSON: {err}"))
@@ -422,15 +434,33 @@ fn run_with_backends_impl(
     }
 }
 
+#[cfg(test)]
 fn run_with_backends_and_store(
     cli: Cli,
     hid_backend: &dyn HidBackend,
     non_hid_backend: &dyn NonHidBackend,
     backup_store: &dyn BackupStore,
 ) -> Result<String, String> {
-    run_with_backends_impl(cli, hid_backend, non_hid_backend, Some(backup_store))
+    run_with_backends_impl(cli, hid_backend, non_hid_backend, Some(backup_store), None)
 }
 
+#[cfg(test)]
+fn run_with_backends_and_device_config(
+    cli: Cli,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    device_config_store: &dyn DeviceConfigStore,
+) -> Result<String, String> {
+    run_with_backends_impl(
+        cli,
+        hid_backend,
+        non_hid_backend,
+        None,
+        Some(device_config_store),
+    )
+}
+
+#[cfg(test)]
 fn run_with_backends(
     cli: Cli,
     hid_backend: &dyn HidBackend,
@@ -440,14 +470,34 @@ fn run_with_backends(
         let backup_store = FsBackupStore::open_default().map_err(|err| err.to_string())?;
         run_with_backends_and_store(cli, hid_backend, non_hid_backend, &backup_store)
     } else {
-        run_with_backends_impl(cli, hid_backend, non_hid_backend, None)
+        run_with_backends_impl(cli, hid_backend, non_hid_backend, None, None)
     }
 }
 
 fn run(cli: Cli) -> Result<String, String> {
     let hid_backend = HidapiBackend::new().map_err(|err| err.to_string())?;
     let non_hid_backend = default_non_hid_backend();
-    run_with_backends(cli, &hid_backend, non_hid_backend.as_ref())
+    if command_requires_backup_store(&cli.command) {
+        let backup_store = FsBackupStore::open_default().map_err(|err| err.to_string())?;
+        run_with_backends_impl(
+            cli,
+            &hid_backend,
+            non_hid_backend.as_ref(),
+            Some(&backup_store),
+            None,
+        )
+    } else {
+        let device_config_store = FsDeviceConfigStore::open_default().ok();
+        run_with_backends_impl(
+            cli,
+            &hid_backend,
+            non_hid_backend.as_ref(),
+            None,
+            device_config_store
+                .as_ref()
+                .map(|store| store as &dyn DeviceConfigStore),
+        )
+    }
 }
 
 fn main() -> ExitCode {

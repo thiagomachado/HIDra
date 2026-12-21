@@ -433,6 +433,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hid_entry(
         id: &str,
         physical_key: &str,
