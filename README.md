@@ -2,15 +2,27 @@
 
 HIDra (Human Interface Device Replacement App) is a lightweight, open-source peripheral configurator written in Rust. Built via protocol reverse-engineering to replace bloated vendor software with fast, native control over mice, keyboards, and headsets.
 
-## Build and Permissions
+## Build and Daemon Installation (Linux)
 
-Build the release binaries (`hidra` CLI and `hidra-ui` desktop app) and grant them the `cap_dac_override+ep` capability so HIDra can query any `/dev/hidraw*` device without vendor-specific udev rules:
+Build the release binaries (`hidra` CLI, `hidra-ui` desktop app, and `hidrad` hardware daemon) without any elevated capabilities on the client binaries:
 
 ```bash
 make release
 ```
 
-This runs `cargo build --release --workspace` as your normal user and then applies `sudo setcap cap_dac_override+ep` to `target/release/hidra` and `target/release/hidra-ui`.
+On Linux, install and enable the isolated `hidrad` systemd socket-activated daemon (dedicated `hidrad` user/group, generic `hidraw` udev rule, systemd hardening, and Polkit policy):
+
+```bash
+sudo make install-daemon
+```
+
+`hidrad` starts automatically on demand via `/run/hidrad/hidrad.sock` whenever `hidra-ui` or `hidra` connects, and exits after 5 minutes of inactivity. Neither `hidra` nor `hidra-ui` needs `sudo` or `setcap`.
+
+To remove the daemon and system files:
+
+```bash
+sudo make uninstall-daemon
+```
 
 ## Usage
 
@@ -37,6 +49,8 @@ Output the device list as JSON:
 ```bash
 ./target/release/hidra list --json
 ```
+
+For local development without `hidrad`, pass `--direct` to the CLI or set `HIDRA_DIRECT=1` (Windows and macOS run in-process by default).
 
 ## Development
 
