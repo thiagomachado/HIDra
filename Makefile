@@ -15,6 +15,7 @@ setup:
 release:
 	cargo build --release --workspace
 	sudo setcap cap_dac_override+ep target/release/hidra
+#	sudo setcap cap_dac_override+ep target/release/hidra-ui
 # 	Do not grant CAP_DAC_OVERRIDE to the GUI binary (hidra-ui).
 
 test:
