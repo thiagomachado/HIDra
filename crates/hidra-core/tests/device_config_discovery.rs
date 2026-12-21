@@ -263,7 +263,7 @@ fn eightbitdo_xinput_non_hid_active_then_pid_idle_restores_and_prefers_latest_se
             category_override: None,
             last_model: Some("Older HID Model".to_string()),
             last_manufacturer: Some("8BitDo".to_string()),
-            last_seen_at: "2026-12-20T10:00:00.000Z".to_string(),
+            last_seen_at: "2020-01-01T10:00:00.000Z".to_string(),
         },
     );
     store.save(&seeded).unwrap();

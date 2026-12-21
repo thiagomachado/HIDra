@@ -70,7 +70,17 @@ fn upsert_concrete_entry(
             .unwrap_or_default(),
     };
 
-    let changed = existing.is_none_or(|prev| !prev.state_eq(&candidate));
+    let superseded_by_sibling = slot.is_none()
+        && config.devices.iter().any(|(other_id, other)| {
+            other_id != device_id
+                && other.vendor_id == vendor_id
+                && other.topology_key == candidate.topology_key
+                && other.slot.is_none()
+                && (other.last_seen_at.as_str(), other_id.as_str())
+                    > (candidate.last_seen_at.as_str(), device_id)
+        });
+
+    let changed = existing.is_none_or(|prev| !prev.state_eq(&candidate)) || superseded_by_sibling;
     if changed {
         let mut updated = candidate;
         updated.last_seen_at = format_utc_iso_timestamp(SystemTime::now());
@@ -274,6 +284,10 @@ pub(crate) fn enrich_discovery(discovered: &mut DiscoveryWithGroups, store: &dyn
                 }
                 continue;
             }
+
+            // Non-slotted device that timed out or didn't respond: fall back to exact device ID.
+            let dev = &mut entries[0].device;
+            apply_exact_fallback(&config, &dev.id, &mut dev.device_type, &mut dev.model);
         }
 
         // Case 2: Partially awake multi-slot receiver (e.g. Logitech Unifying/Bolt).
@@ -680,5 +694,134 @@ mod tests {
 
         assert_eq!(discovered.hid[0].device, before);
         assert_eq!(store.save_count(), 0);
+    }
+
+    #[test]
+    fn switching_a_to_b_to_a_on_same_port_bumps_last_seen_and_restores_a_when_idle() {
+        let mut seeded = DeviceConfigFile::default();
+        seeded.devices.insert(
+            "2dc8:3012@1-4.1".to_string(),
+            DeviceConfigEntry {
+                vendor_id: 0x2dc8,
+                product_id: 0x3012,
+                topology_key: "1-4.1".to_string(),
+                slot: None,
+                detected_category: Some(DeviceType::Gamepad),
+                category_override: None,
+                last_model: Some("Mode A Gamepad".to_string()),
+                last_manufacturer: Some("Logitech".to_string()),
+                last_seen_at: "2020-01-01T00:00:00.000Z".to_string(),
+            },
+        );
+        seeded.devices.insert(
+            "2dc8:3106@1-4.1".to_string(),
+            DeviceConfigEntry {
+                vendor_id: 0x2dc8,
+                product_id: 0x3106,
+                topology_key: "1-4.1".to_string(),
+                slot: None,
+                detected_category: Some(DeviceType::Gamepad),
+                category_override: None,
+                last_model: Some("Mode B XInput".to_string()),
+                last_manufacturer: Some("Logitech".to_string()),
+                last_seen_at: "2020-01-02T00:00:00.000Z".to_string(),
+            },
+        );
+        let store = InMemoryDeviceConfigStore::with_file(seeded);
+
+        // User switches back to Mode A (unchanged state, but B currently has newer last_seen_at)
+        let mut back_to_a = DiscoveryWithGroups {
+            hid: vec![hid_entry(
+                "2dc8:3012@1-4.1",
+                "/sys/devices/usb1/1-4.1",
+                0x2dc8,
+                0x3012,
+                "Mode A Gamepad",
+                Some(DeviceType::Gamepad),
+                None,
+                None,
+            )],
+            non_hid: vec![],
+        };
+        enrich_discovery(&mut back_to_a, &store);
+        assert_eq!(store.save_count(), 1);
+
+        // Repeated scan of Mode A must still be a zero-write no-op
+        let mut repeat_a = DiscoveryWithGroups {
+            hid: vec![hid_entry(
+                "2dc8:3012@1-4.1",
+                "/sys/devices/usb1/1-4.1",
+                0x2dc8,
+                0x3012,
+                "Mode A Gamepad",
+                Some(DeviceType::Gamepad),
+                None,
+                None,
+            )],
+            non_hid: vec![],
+        };
+        enrich_discovery(&mut repeat_a, &store);
+        assert_eq!(store.save_count(), 1);
+
+        // Dongle goes idle -> must restore Mode A (not stale Mode B)
+        let mut idle = DiscoveryWithGroups {
+            hid: vec![hid_entry(
+                "2dc8:3109@1-4.1",
+                "/sys/devices/usb1/1-4.1",
+                0x2dc8,
+                0x3109,
+                "Receiver (Idle)",
+                Some(DeviceType::Receiver),
+                None,
+                None,
+            )],
+            non_hid: vec![],
+        };
+        enrich_discovery(&mut idle, &store);
+        assert_eq!(idle.hid[0].device.device_type, Some(DeviceType::Gamepad));
+        assert_eq!(idle.hid[0].device.model, "Mode A Gamepad");
+    }
+
+    #[test]
+    fn non_slotted_device_timeout_restores_exact_saved_entry() {
+        let mut seeded = DeviceConfigFile::default();
+        seeded.devices.insert(
+            "046d:c092@3-2.9".to_string(),
+            DeviceConfigEntry {
+                vendor_id: 0x046d,
+                product_id: 0xc092,
+                topology_key: "3-2.9".to_string(),
+                slot: None,
+                detected_category: Some(DeviceType::Mouse),
+                category_override: None,
+                last_model: Some("G203 LIGHTSYNC".to_string()),
+                last_manufacturer: Some("Logitech".to_string()),
+                last_seen_at: "2020-01-01T00:00:00.000Z".to_string(),
+            },
+        );
+        let store = InMemoryDeviceConfigStore::with_file(seeded);
+
+        let mut timed_out = DiscoveryWithGroups {
+            hid: vec![hid_entry(
+                "046d:c092@3-2.9",
+                "/sys/devices/usb3/3-2.9",
+                0x046d,
+                0xc092,
+                "Unknown Device",
+                None,
+                None,
+                Some(ProbeWarning::ProbeTimeout),
+            )],
+            non_hid: vec![],
+        };
+
+        enrich_discovery(&mut timed_out, &store);
+
+        assert_eq!(timed_out.hid[0].device.device_type, Some(DeviceType::Mouse));
+        assert_eq!(timed_out.hid[0].device.model, "G203 LIGHTSYNC");
+        assert_eq!(
+            timed_out.hid[0].device.warning,
+            Some(ProbeWarning::ProbeTimeout)
+        );
     }
 }
