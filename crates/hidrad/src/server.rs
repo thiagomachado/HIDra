@@ -80,11 +80,19 @@ impl Drop for ConnectionGuard<'_> {
 
 #[cfg(target_os = "linux")]
 fn try_acquire_connection_slot(active_connections: &AtomicUsize) -> bool {
-    active_connections
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            (current < MAX_CONCURRENT_CONNECTIONS).then_some(current + 1)
-        })
-        .is_ok()
+    let mut current = active_connections.load(Ordering::Acquire);
+    while current < MAX_CONCURRENT_CONNECTIONS {
+        match active_connections.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+    false
 }
 
 /// Runs the `hidrad` accept loop on `listener`, dispatching each client connection to a
