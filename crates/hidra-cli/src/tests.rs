@@ -746,7 +746,8 @@ fn run_with_backends_and_store_executes_dpi_rate_profile_button_config_and_error
     )
     .unwrap_err();
     assert!(perm_err.contains("permission denied"));
-    assert!(perm_err.contains("make release"));
+    assert!(perm_err.contains("make install-daemon"));
+    assert!(!perm_err.contains("setcap"));
 }
 
 #[test]
@@ -1090,4 +1091,200 @@ fn test_cli_list_persists_updated_device_config_in_client() {
     .unwrap();
     assert_eq!(out, "No devices found.\n");
     assert_eq!(config_store.load().unwrap(), Some(expected_cfg));
+}
+
+#[test]
+fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
+    use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
+    use hidra_core::session::{ButtonInfo, ButtonListReport};
+    use hidra_ipc::{
+        ApplyChangesOutcome, DiscoverOutcome, HidraService, IpcError, PongInfo,
+        RestoreSnapshotOutcome,
+    };
+
+    const CANONICAL_ID: &str = "046d:c547@3-2.3:1";
+    const ALIAS_TARGET: &str = "/dev/hidraw0";
+
+    struct RecordingService {
+        list_buttons_targets: Mutex<Vec<String>>,
+        capture_targets: Mutex<Vec<String>>,
+        apply_targets: Mutex<Vec<String>>,
+        restore_targets: Mutex<Vec<String>>,
+    }
+
+    impl RecordingService {
+        fn new() -> Self {
+            Self {
+                list_buttons_targets: Mutex::new(Vec::new()),
+                capture_targets: Mutex::new(Vec::new()),
+                apply_targets: Mutex::new(Vec::new()),
+                restore_targets: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sample_snapshot() -> DeviceSnapshot {
+            DeviceSnapshot {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                device_id: CANONICAL_ID.to_string(),
+                vendor_id: 0x046d,
+                product_id: 0xc547,
+                manufacturer: "Logitech".to_string(),
+                model: "PRO X SUPERLIGHT".to_string(),
+                captured_at: "2026-12-21T15:00:00.000Z".to_string(),
+                structured: StructuredSnapshot {
+                    dpi: Some(800),
+                    ..StructuredSnapshot::default()
+                },
+                vendor_blob: None,
+            }
+        }
+    }
+
+    impl HidraService for RecordingService {
+        fn ping(&self) -> Result<PongInfo, IpcError> {
+            unimplemented!()
+        }
+
+        fn discover(
+            &self,
+            _device_config: Option<hidra_core::DeviceConfigFile>,
+        ) -> Result<DiscoverOutcome, IpcError> {
+            unimplemented!()
+        }
+
+        fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+            unimplemented!()
+        }
+
+        fn list_buttons(&self, target: &str) -> Result<ButtonListReport, IpcError> {
+            self.list_buttons_targets
+                .lock()
+                .unwrap()
+                .push(target.to_string());
+            Ok(ButtonListReport {
+                device_id: CANONICAL_ID.to_string(),
+                buttons: vec![
+                    ButtonInfo {
+                        cid: 0x0053,
+                        name: Some("back".to_string()),
+                        task_id: Some(0x003E),
+                        remappable: true,
+                        group: 2,
+                        group_mask: 0x03,
+                        reporting_flags: 0,
+                        remapped_to: None,
+                    },
+                    ButtonInfo {
+                        cid: 0x0056,
+                        name: Some("forward".to_string()),
+                        task_id: Some(0x003F),
+                        remappable: true,
+                        group: 2,
+                        group_mask: 0x03,
+                        reporting_flags: 0,
+                        remapped_to: None,
+                    },
+                ],
+            })
+        }
+
+        fn capture_snapshot(
+            &self,
+            target: &str,
+            _validate_changes: Option<&[ConfigChange]>,
+        ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+            self.capture_targets
+                .lock()
+                .unwrap()
+                .push(target.to_string());
+            Ok(hidra_core::CapturedDeviceSnapshot {
+                device_id: CANONICAL_ID.to_string(),
+                snapshot: Self::sample_snapshot(),
+            })
+        }
+
+        fn apply_changes(
+            &self,
+            target: &str,
+            changes: &[ConfigChange],
+        ) -> Result<ApplyChangesOutcome, IpcError> {
+            self.apply_targets.lock().unwrap().push(target.to_string());
+            Ok(ApplyChangesOutcome {
+                device_id: target.to_string(),
+                applied_changes: changes.to_vec(),
+                notes: vec![],
+            })
+        }
+
+        fn restore_snapshot(
+            &self,
+            target: &str,
+            _snapshot: &DeviceSnapshot,
+        ) -> Result<RestoreSnapshotOutcome, IpcError> {
+            self.restore_targets
+                .lock()
+                .unwrap()
+                .push(target.to_string());
+            Ok(RestoreSnapshotOutcome {
+                device_id: target.to_string(),
+                notes: vec![],
+            })
+        }
+    }
+
+    let service = RecordingService::new();
+    let temp_dir = TempTestDir::new("canonical-device-id-pinning");
+    let store = FsBackupStore::new(temp_dir.path().to_path_buf());
+
+    // 1. dpi set with alias target pins canonical ID for apply_changes
+    let dpi_out = run_with_service(
+        Cli::try_parse_from(["hidra", "dpi", "set", ALIAS_TARGET, "1600"]).unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap();
+    assert!(dpi_out.contains(&format!("Updated {CANONICAL_ID}")));
+    assert_eq!(*service.capture_targets.lock().unwrap(), vec![ALIAS_TARGET]);
+    assert_eq!(*service.apply_targets.lock().unwrap(), vec![CANONICAL_ID]);
+
+    // 2. config restore with alias target pins canonical ID for restore_snapshot
+    let restore_out = run_with_service(
+        Cli::try_parse_from(["hidra", "config", "restore", ALIAS_TARGET]).unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap();
+    assert!(restore_out.contains(&format!("Restored {CANONICAL_ID}")));
+    assert_eq!(*service.restore_targets.lock().unwrap(), vec![CANONICAL_ID]);
+
+    // 3. button map & reset with alias target pin canonical ID for capture_snapshot and apply_changes
+    run_with_service(
+        Cli::try_parse_from(["hidra", "button", "map", ALIAS_TARGET, "back", "forward"]).unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap();
+    run_with_service(
+        Cli::try_parse_from(["hidra", "button", "reset", ALIAS_TARGET, "back"]).unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        *service.list_buttons_targets.lock().unwrap(),
+        vec![ALIAS_TARGET, ALIAS_TARGET]
+    );
+    assert_eq!(
+        *service.capture_targets.lock().unwrap(),
+        vec![ALIAS_TARGET, ALIAS_TARGET, CANONICAL_ID, CANONICAL_ID]
+    );
+    assert_eq!(
+        *service.apply_targets.lock().unwrap(),
+        vec![CANONICAL_ID, CANONICAL_ID, CANONICAL_ID]
+    );
 }

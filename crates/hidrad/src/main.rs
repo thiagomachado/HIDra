@@ -37,7 +37,11 @@ where
             let value = iter
                 .next()
                 .ok_or_else(|| "missing value for --socket".to_string())?;
-            opts.socket = Some(PathBuf::from(value.as_ref()));
+            let value = value.as_ref();
+            if value.is_empty() {
+                return Err("missing value for --socket".to_string());
+            }
+            opts.socket = Some(PathBuf::from(value));
         } else if let Some(value) = arg.strip_prefix("--socket=") {
             if value.is_empty() {
                 return Err("missing value for --socket".to_string());
@@ -168,6 +172,8 @@ mod tests {
     #[test]
     fn test_parse_args_rejects_invalid_input() {
         assert!(parse_args(["--socket"]).is_err());
+        assert!(parse_args(["--socket", ""]).is_err());
+        assert!(parse_args(["--socket="]).is_err());
         assert!(parse_args(["--idle-timeout-secs", "abc"]).is_err());
         assert!(parse_args(["--unknown"]).is_err());
     }

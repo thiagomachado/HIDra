@@ -232,7 +232,7 @@ fn run_commit_command(
         .save(&captured.snapshot)
         .map_err(|err| err.to_string())?;
     let outcome = service
-        .apply_changes(target, changes)
+        .apply_changes(&captured.device_id, changes)
         .map_err(|err| format::format_ipc_error(&err))?;
     let report = CommitReport {
         device_id: outcome.device_id,
@@ -347,7 +347,7 @@ fn run_with_service(
             let target_cid = resolve_button_spec(&to, &button_report.buttons)
                 .map_err(|err| format::format_session_error(&err))?;
             run_commit_command(
-                &target,
+                &button_report.device_id,
                 &[ConfigChange::RemapButton {
                     source_cid,
                     target_cid,
@@ -371,7 +371,7 @@ fn run_with_service(
             let source_cid = resolve_button_spec(&button, &button_report.buttons)
                 .map_err(|err| format::format_session_error(&err))?;
             run_commit_command(
-                &target,
+                &button_report.device_id,
                 &[ConfigChange::ResetButton { source_cid }],
                 json,
                 service,
@@ -465,7 +465,7 @@ fn run_with_service(
                 .save(&current.snapshot)
                 .map_err(|err| err.to_string())?;
             let outcome = service
-                .restore_snapshot(&target, &snapshot)
+                .restore_snapshot(&current.device_id, &snapshot)
                 .map_err(|err| format::format_ipc_error(&err))?;
             let report = RestoreReport {
                 device_id: outcome.device_id,

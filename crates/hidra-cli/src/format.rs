@@ -13,7 +13,7 @@ use hidra_core::session::{
 };
 use hidra_ipc::IpcError;
 
-const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Run `make release` (or grant capabilities via `sudo setcap cap_dac_override+ep <binary>`, or run with elevated privileges) to enable full device queries.";
+const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Install and enable the hidrad daemon (`sudo make install-daemon`) or reload udev rules (`sudo udevadm trigger --subsystem-match=hidraw`) to enable full device queries.";
 
 fn format_protocol(protocol: &DeviceProtocol, verbose: bool) -> String {
     match protocol {

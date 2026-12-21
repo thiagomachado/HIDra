@@ -222,16 +222,22 @@ fn permission_banner<'a>(palette: Palette) -> Element<'a, Message> {
         span("Limited device access: ")
             .font(font_ui(Weight::Semibold))
             .color(palette.status_warn),
-        span("some HID devices could not be probed. Build with ")
+        span("some HID devices could not be probed. Install and enable the ")
             .font(font_ui(Weight::Normal))
             .color(palette.text_secondary),
-        span("make release")
+        span("hidrad")
             .font(font_mono(Weight::Normal))
             .color(palette.text_primary),
-        span(" or run ")
+        span(" daemon with ")
             .font(font_ui(Weight::Normal))
             .color(palette.text_secondary),
-        span("sudo setcap cap_dac_override+ep target/release/hidra-ui")
+        span("sudo make install-daemon")
+            .font(font_mono(Weight::Normal))
+            .color(palette.text_primary),
+        span(" and reload udev rules with ")
+            .font(font_ui(Weight::Normal))
+            .color(palette.text_secondary),
+        span("sudo udevadm trigger --subsystem-match=hidraw")
             .font(font_mono(Weight::Normal))
             .color(palette.text_primary),
         span(".")
