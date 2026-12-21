@@ -128,6 +128,15 @@ fn polkit_policy_defines_read_and_configure_actions() {
             "io.github.hidra.policy missing '{required}':\n{contents}"
         );
     }
+    assert_eq!(
+        contents
+            .matches(
+                r#"<annotate key="org.freedesktop.policykit.owner">unix-user:hidrad</annotate>"#
+            )
+            .count(),
+        2,
+        "both Polkit actions must declare unix-user:hidrad as action owner:\n{contents}"
+    );
 }
 
 #[test]
