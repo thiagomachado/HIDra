@@ -19,8 +19,14 @@ pub(crate) fn resolve_target(
     if let Some(pos) = discovered.hid.iter().position(|e| e.device.id == target) {
         return Ok(ResolvedTarget::Hid(discovered.hid.swap_remove(pos)));
     }
-    if let Some(pos) = discovered.non_hid.iter().position(|d| d.id == target) {
-        return Ok(ResolvedTarget::NonHid(discovered.non_hid.swap_remove(pos)));
+    if let Some(pos) = discovered
+        .non_hid
+        .iter()
+        .position(|entry| entry.device.id == target)
+    {
+        return Ok(ResolvedTarget::NonHid(
+            discovered.non_hid.swap_remove(pos).device,
+        ));
     }
 
     if let Some((path_part, slot_str)) = target.rsplit_once(':')
@@ -66,8 +72,8 @@ pub(crate) fn resolve_target(
             matches.push(MatchIndex::Hid(idx));
         }
     }
-    for (idx, dev) in discovered.non_hid.iter().enumerate() {
-        if dev.path == target {
+    for (idx, entry) in discovered.non_hid.iter().enumerate() {
+        if entry.device.path == target {
             matches.push(MatchIndex::NonHid(idx));
         }
     }
@@ -78,16 +84,16 @@ pub(crate) fn resolve_target(
         }),
         1 => match matches.pop().expect("single match") {
             MatchIndex::Hid(idx) => Ok(ResolvedTarget::Hid(discovered.hid.swap_remove(idx))),
-            MatchIndex::NonHid(idx) => {
-                Ok(ResolvedTarget::NonHid(discovered.non_hid.swap_remove(idx)))
-            }
+            MatchIndex::NonHid(idx) => Ok(ResolvedTarget::NonHid(
+                discovered.non_hid.swap_remove(idx).device,
+            )),
         },
         _ => {
             let candidates = matches
                 .into_iter()
                 .map(|m| match m {
                     MatchIndex::Hid(idx) => discovered.hid[idx].device.id.clone(),
-                    MatchIndex::NonHid(idx) => discovered.non_hid[idx].id.clone(),
+                    MatchIndex::NonHid(idx) => discovered.non_hid[idx].device.id.clone(),
                 })
                 .collect();
             Err(InspectError::AmbiguousTarget {
