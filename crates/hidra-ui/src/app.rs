@@ -48,7 +48,7 @@ pub enum Message {
     InspectionFinished {
         device_id: String,
         request_id: u64,
-        result: Result<DeviceInspection, String>,
+        result: Result<Box<DeviceInspection>, String>,
     },
 }
 
@@ -217,7 +217,7 @@ impl AppState {
                     return false;
                 }
                 *inspection = match result {
-                    Ok(data) => InspectionState::Loaded(Box::new(data)),
+                    Ok(data) => InspectionState::Loaded(data),
                     Err(err) => InspectionState::Error(err),
                 };
                 true
@@ -227,8 +227,8 @@ impl AppState {
 
     /// Updates application state and returns any asynchronous task to execute.
     pub fn update(&mut self, message: Message) -> iced::Task<Message> {
-        let is_home_refresh =
-            matches!(message, Message::RefreshRequested) && matches!(self.screen, ActiveScreen::Home);
+        let is_home_refresh = matches!(message, Message::RefreshRequested)
+            && matches!(self.screen, ActiveScreen::Home);
         let may_start_inspect = matches!(
             message,
             Message::SelectDevice(_) | Message::RefreshRequested
@@ -316,7 +316,7 @@ async fn run_inspection(device_id: String, request_id: u64) -> Message {
     let target = device_id.clone();
     let result = match tokio::task::spawn_blocking(move || {
         let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
-        inspect_via_service(service.as_ref(), &target)
+        inspect_via_service(service.as_ref(), &target).map(Box::new)
     })
     .await
     {
@@ -630,7 +630,7 @@ mod tests {
         assert!(state.apply_message(Message::InspectionFinished {
             device_id: "mouse:1".to_owned(),
             request_id: 1,
-            result: Ok(sample_inspection("mouse:1")),
+            result: Ok(Box::new(sample_inspection("mouse:1"))),
         }));
         assert!(!state.apply_message(Message::SelectDevice("mouse:1".into())));
 
@@ -674,14 +674,14 @@ mod tests {
         assert!(!state.apply_message(Message::InspectionFinished {
             device_id: "mouse:1".to_owned(),
             request_id: 1,
-            result: Ok(sample_inspection("mouse:1")),
+            result: Ok(Box::new(sample_inspection("mouse:1"))),
         }));
 
         // Wrong request_id for mouse:2
         assert!(!state.apply_message(Message::InspectionFinished {
             device_id: "mouse:2".to_owned(),
             request_id: 99,
-            result: Ok(sample_inspection("mouse:2")),
+            result: Ok(Box::new(sample_inspection("mouse:2"))),
         }));
 
         // Navigate back Home, then delayed response for mouse:2 arrives
@@ -689,7 +689,7 @@ mod tests {
         assert!(!state.apply_message(Message::InspectionFinished {
             device_id: "mouse:2".to_owned(),
             request_id: 2,
-            result: Ok(sample_inspection("mouse:2")),
+            result: Ok(Box::new(sample_inspection("mouse:2"))),
         }));
         assert_eq!(state.screen, ActiveScreen::Home);
     }
@@ -706,7 +706,7 @@ mod tests {
         assert!(state.apply_message(Message::InspectionFinished {
             device_id: "mouse:1".to_owned(),
             request_id: 1,
-            result: Ok(sample_inspection("mouse:1")),
+            result: Ok(Box::new(sample_inspection("mouse:1"))),
         }));
         assert!(state.apply_message(Message::RefreshRequested));
         assert_eq!(
