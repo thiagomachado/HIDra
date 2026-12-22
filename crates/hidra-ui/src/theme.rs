@@ -408,6 +408,7 @@ pub fn segmented_tab_style(
                 ..base
             },
             button::Status::Hovered | button::Status::Pressed => base,
+            button::Status::Disabled if active => base,
             button::Status::Disabled => disabled_button_style(base),
         }
     }
@@ -660,6 +661,12 @@ mod tests {
         let seg_active = segmented_tab_style(palette, true)(&theme, button::Status::Active);
         assert_eq!(seg_active.background, Some(palette.surface_2.into()));
         assert_eq!(seg_active.text_color, palette.text_primary);
+
+        let seg_active_static =
+            segmented_tab_style(palette, true)(&theme, button::Status::Disabled);
+        assert_eq!(seg_active_static.background, Some(palette.surface_2.into()));
+        assert_eq!(seg_active_static.text_color, palette.text_primary);
+        assert_eq!(seg_active_static.text_color.a, 1.0);
 
         let seg_disabled = segmented_tab_style(palette, false)(&theme, button::Status::Disabled);
         assert!(seg_disabled.text_color.a < 1.0);
