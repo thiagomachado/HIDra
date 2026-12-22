@@ -1,5 +1,6 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
 use crate::theme::ThemeMode;
+use hidra_core::capabilities::DeviceInspection;
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
 use hidra_ipc::HidraService;
@@ -19,6 +20,23 @@ pub enum DiscoveryState {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectionState {
+    Loading,
+    Loaded(Box<DeviceInspection>),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveScreen {
+    Home,
+    MouseDetail {
+        device_id: String,
+        request_id: u64,
+        inspection: InspectionState,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     RefreshRequested,
@@ -26,6 +44,12 @@ pub enum Message {
     ToggleTheme,
     WindowResized(f32),
     SelectDevice(String),
+    NavigateHome,
+    InspectionFinished {
+        device_id: String,
+        request_id: u64,
+        result: Result<DeviceInspection, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +58,8 @@ pub struct AppState {
     pub window_width: f32,
     pub discovery: DiscoveryState,
     pub is_refreshing: bool,
+    pub screen: ActiveScreen,
+    next_inspection_request_id: u64,
 }
 
 impl AppState {
@@ -44,6 +70,8 @@ impl AppState {
             window_width: INITIAL_WINDOW_WIDTH,
             discovery: DiscoveryState::Loading,
             is_refreshing: true,
+            screen: ActiveScreen::Home,
+            next_inspection_request_id: 0,
         }
     }
 
@@ -65,16 +93,65 @@ impl AppState {
         self.theme.iced_theme()
     }
 
+    /// Returns the currently discovered devices, or an empty slice if not yet loaded.
+    pub fn discovered_devices(&self) -> &[DeviceCardModel] {
+        match &self.discovery {
+            DiscoveryState::Loaded { devices, .. } => devices,
+            DiscoveryState::Loading | DiscoveryState::Error(_) => &[],
+        }
+    }
+
+    /// Looks up a discovered device by ID.
+    pub fn find_device(&self, id: &str) -> Option<&DeviceCardModel> {
+        self.discovered_devices().iter().find(|dev| dev.id == id)
+    }
+
+    /// Returns `true` when the active screen is currently awaiting a device inspection.
+    pub fn is_inspecting(&self) -> bool {
+        matches!(
+            self.screen,
+            ActiveScreen::MouseDetail {
+                inspection: InspectionState::Loading,
+                ..
+            }
+        )
+    }
+
+    fn start_mouse_inspection(&mut self, device_id: String) -> u64 {
+        self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
+        let request_id = self.next_inspection_request_id;
+        self.screen = ActiveScreen::MouseDetail {
+            device_id,
+            request_id,
+            inspection: InspectionState::Loading,
+        };
+        request_id
+    }
+
     /// Applies a pure state transition for `message`, returning `true` if accepted/applied.
     pub fn apply_message(&mut self, message: Message) -> bool {
         match message {
-            Message::RefreshRequested => {
-                if self.is_refreshing {
-                    return false;
+            Message::RefreshRequested => match &self.screen {
+                ActiveScreen::Home => {
+                    if self.is_refreshing {
+                        return false;
+                    }
+                    self.is_refreshing = true;
+                    true
                 }
-                self.is_refreshing = true;
-                true
-            }
+                ActiveScreen::MouseDetail {
+                    device_id,
+                    inspection,
+                    ..
+                } => {
+                    if matches!(inspection, InspectionState::Loading) {
+                        return false;
+                    }
+                    let id = device_id.clone();
+                    self.start_mouse_inspection(id);
+                    true
+                }
+            },
             Message::DiscoveryFinished(Ok(result)) => {
                 self.is_refreshing = false;
                 self.discovery = DiscoveryState::Loaded {
@@ -99,19 +176,83 @@ impl AppState {
                 self.window_width = width;
                 true
             }
-            Message::SelectDevice(_id) => false,
+            Message::SelectDevice(id) => {
+                if !self.find_device(&id).is_some_and(DeviceCardModel::is_mouse) {
+                    return false;
+                }
+                if let ActiveScreen::MouseDetail {
+                    device_id,
+                    inspection,
+                    ..
+                } = &self.screen
+                    && device_id == &id
+                    && !matches!(inspection, InspectionState::Error(_))
+                {
+                    return false;
+                }
+                self.start_mouse_inspection(id);
+                true
+            }
+            Message::NavigateHome => {
+                if matches!(self.screen, ActiveScreen::Home) {
+                    return false;
+                }
+                self.screen = ActiveScreen::Home;
+                true
+            }
+            Message::InspectionFinished {
+                device_id,
+                request_id,
+                result,
+            } => {
+                let ActiveScreen::MouseDetail {
+                    device_id: active_id,
+                    request_id: active_req_id,
+                    inspection,
+                } = &mut self.screen
+                else {
+                    return false;
+                };
+                if *active_id != device_id || *active_req_id != request_id {
+                    return false;
+                }
+                *inspection = match result {
+                    Ok(data) => InspectionState::Loaded(Box::new(data)),
+                    Err(err) => InspectionState::Error(err),
+                };
+                true
+            }
         }
     }
 
     /// Updates application state and returns any asynchronous task to execute.
     pub fn update(&mut self, message: Message) -> iced::Task<Message> {
-        let should_discover = matches!(message, Message::RefreshRequested);
+        let is_home_refresh =
+            matches!(message, Message::RefreshRequested) && matches!(self.screen, ActiveScreen::Home);
+        let may_start_inspect = matches!(
+            message,
+            Message::SelectDevice(_) | Message::RefreshRequested
+        );
         let applied = self.apply_message(message);
-        if should_discover && applied {
-            iced::Task::perform(run_discovery(), Message::DiscoveryFinished)
-        } else {
-            iced::Task::none()
+        if !applied {
+            return iced::Task::none();
         }
+        if is_home_refresh {
+            return iced::Task::perform(run_discovery(), Message::DiscoveryFinished);
+        }
+        if may_start_inspect
+            && let ActiveScreen::MouseDetail {
+                device_id,
+                request_id,
+                inspection: InspectionState::Loading,
+            } = &self.screen
+        {
+            return iced::Task::perform(
+                run_inspection(device_id.clone(), *request_id),
+                std::convert::identity,
+            );
+        }
+        iced::Task::none()
     }
 
     /// Renders the active application view.
@@ -139,6 +280,13 @@ fn discover_via_service(
     Ok(outcome.result)
 }
 
+fn inspect_via_service(
+    service: &dyn HidraService,
+    device_id: &str,
+) -> Result<DeviceInspection, String> {
+    service.inspect(device_id).map_err(|err| err.to_string())
+}
+
 async fn run_discovery() -> Result<DiscoveryResult, String> {
     match tokio::task::spawn_blocking(|| {
         let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
@@ -154,6 +302,24 @@ async fn run_discovery() -> Result<DiscoveryResult, String> {
     {
         Ok(result) => result,
         Err(join_err) => Err(format!("Discovery task failed: {join_err}")),
+    }
+}
+
+async fn run_inspection(device_id: String, request_id: u64) -> Message {
+    let target = device_id.clone();
+    let result = match tokio::task::spawn_blocking(move || {
+        let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
+        inspect_via_service(service.as_ref(), &target)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join_err) => Err(format!("Inspection task failed: {join_err}")),
+    };
+    Message::InspectionFinished {
+        device_id,
+        request_id,
+        result,
     }
 }
 
@@ -377,20 +543,257 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_select_device_is_safe_noop() {
-        let mut state = AppState::initial_state();
-        let before_theme = state.theme;
-        let before_width = state.window_width;
-        let before_discovery = state.discovery.clone();
-        let before_refreshing = state.is_refreshing;
+    fn sample_inspection(id: &str) -> hidra_core::DeviceInspection {
+        hidra_core::DeviceInspection {
+            device: hidra_core::capabilities::InspectedDevice::Hid(sample_hid(
+                id,
+                "Acme",
+                "Wireless Mouse",
+                Some(DeviceType::Mouse),
+                None,
+            )),
+            capabilities: vec![],
+            telemetry: hidra_core::capabilities::DeviceTelemetry::default(),
+            warnings: vec![],
+        }
+    }
 
-        let changed = state.apply_message(Message::SelectDevice("hid:1".into()));
-        assert!(!changed);
-        assert_eq!(state.theme, before_theme);
-        assert_eq!(state.window_width, before_width);
-        assert_eq!(state.discovery, before_discovery);
-        assert_eq!(state.is_refreshing, before_refreshing);
+    fn loaded_state_with_mice() -> AppState {
+        let mut state = AppState::initial_state();
+        let result = DiscoveryResult {
+            hid: vec![
+                sample_hid("mouse:1", "Acme", "Mouse A", Some(DeviceType::Mouse), None),
+                sample_hid("mouse:2", "Acme", "Mouse B", Some(DeviceType::Mouse), None),
+                sample_hid(
+                    "kbd:1",
+                    "Acme",
+                    "Keyboard",
+                    Some(DeviceType::Keyboard),
+                    None,
+                ),
+                sample_hid("raw:1", "Acme", "Generic", None, None),
+            ],
+            non_hid: vec![sample_non_hid(
+                "pad:1",
+                "Acme",
+                "Gamepad",
+                Some(DeviceType::Gamepad),
+            )],
+        };
+        assert!(state.apply_message(Message::DiscoveryFinished(Ok(result))));
+        state
+    }
+
+    #[test]
+    fn test_select_mouse_navigates_to_mouse_detail_and_starts_loading() {
+        let mut state = loaded_state_with_mice();
+        assert_eq!(state.screen, ActiveScreen::Home);
+
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+        assert_eq!(
+            state.screen,
+            ActiveScreen::MouseDetail {
+                device_id: "mouse:1".to_owned(),
+                request_id: 1,
+                inspection: InspectionState::Loading,
+            }
+        );
+        assert!(state.is_inspecting());
+    }
+
+    #[test]
+    fn test_select_non_mouse_or_unknown_device_is_noop() {
+        let mut state = loaded_state_with_mice();
+
+        for target in ["kbd:1", "pad:1", "raw:1", "unknown:99"] {
+            assert!(!state.apply_message(Message::SelectDevice(target.into())));
+            assert_eq!(state.screen, ActiveScreen::Home);
+        }
+    }
+
+    #[test]
+    fn test_select_same_mouse_noop_unless_error() {
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+
+        // While Loading -> no-op
+        assert!(!state.apply_message(Message::SelectDevice("mouse:1".into())));
+
+        // While Loaded -> no-op
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(sample_inspection("mouse:1")),
+        }));
+        assert!(!state.apply_message(Message::SelectDevice("mouse:1".into())));
+
+        // While Error -> retries with incremented request_id
+        assert!(state.apply_message(Message::RefreshRequested));
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err("disconnected".to_owned()),
+        }));
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+        assert_eq!(
+            state.screen,
+            ActiveScreen::MouseDetail {
+                device_id: "mouse:1".to_owned(),
+                request_id: 3,
+                inspection: InspectionState::Loading,
+            }
+        );
+    }
+
+    #[test]
+    fn test_navigate_home_returns_to_home_screen() {
+        let mut state = loaded_state_with_mice();
+        assert!(!state.apply_message(Message::NavigateHome));
+
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+        assert!(state.apply_message(Message::NavigateHome));
+        assert_eq!(state.screen, ActiveScreen::Home);
+    }
+
+    #[test]
+    fn test_stale_inspection_finished_is_ignored() {
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+
+        // Switch quickly to mouse:2 (request_id = 2)
+        assert!(state.apply_message(Message::SelectDevice("mouse:2".into())));
+
+        // Delayed response for mouse:1 (wrong device_id & request_id)
+        assert!(!state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(sample_inspection("mouse:1")),
+        }));
+
+        // Wrong request_id for mouse:2
+        assert!(!state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:2".to_owned(),
+            request_id: 99,
+            result: Ok(sample_inspection("mouse:2")),
+        }));
+
+        // Navigate back Home, then delayed response for mouse:2 arrives
+        assert!(state.apply_message(Message::NavigateHome));
+        assert!(!state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:2".to_owned(),
+            request_id: 2,
+            result: Ok(sample_inspection("mouse:2")),
+        }));
+        assert_eq!(state.screen, ActiveScreen::Home);
+    }
+
+    #[test]
+    fn test_refresh_on_mouse_detail_retriggers_inspect_only_when_not_loading() {
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+
+        // Already Loading -> ignored
+        assert!(!state.apply_message(Message::RefreshRequested));
+
+        // After Loaded -> retriggers with request_id 2
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(sample_inspection("mouse:1")),
+        }));
+        assert!(state.apply_message(Message::RefreshRequested));
+        assert_eq!(
+            state.screen,
+            ActiveScreen::MouseDetail {
+                device_id: "mouse:1".to_owned(),
+                request_id: 2,
+                inspection: InspectionState::Loading,
+            }
+        );
+
+        // After Error -> retriggers with request_id 3
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err("timeout".to_owned()),
+        }));
+        assert!(state.apply_message(Message::RefreshRequested));
+        assert_eq!(
+            state.screen,
+            ActiveScreen::MouseDetail {
+                device_id: "mouse:1".to_owned(),
+                request_id: 3,
+                inspection: InspectionState::Loading,
+            }
+        );
+    }
+
+    #[test]
+    fn test_inspect_via_service_returns_inspection_or_formatted_error() {
+        use hidra_ipc::{DiscoverOutcome, HidraService, IpcError, PongInfo};
+
+        struct InspectMockService {
+            result: Result<hidra_core::DeviceInspection, IpcError>,
+        }
+
+        impl HidraService for InspectMockService {
+            fn ping(&self) -> Result<PongInfo, IpcError> {
+                unimplemented!()
+            }
+            fn discover(
+                &self,
+                _device_config: Option<hidra_core::DeviceConfigFile>,
+            ) -> Result<DiscoverOutcome, IpcError> {
+                unimplemented!()
+            }
+            fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+                self.result.clone()
+            }
+            fn list_buttons(
+                &self,
+                _target: &str,
+            ) -> Result<hidra_core::ButtonListReport, IpcError> {
+                unimplemented!()
+            }
+            fn capture_snapshot(
+                &self,
+                _target: &str,
+                _validate_changes: Option<&[hidra_core::ConfigChange]>,
+            ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+                unimplemented!()
+            }
+            fn apply_changes(
+                &self,
+                _target: &str,
+                _changes: &[hidra_core::ConfigChange],
+            ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
+                unimplemented!()
+            }
+            fn restore_snapshot(
+                &self,
+                _target: &str,
+                _snapshot: &hidra_core::DeviceSnapshot,
+            ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
+                unimplemented!()
+            }
+        }
+
+        let expected = sample_inspection("mouse:1");
+        let ok_service = InspectMockService {
+            result: Ok(expected.clone()),
+        };
+        assert_eq!(
+            inspect_via_service(&ok_service, "mouse:1").unwrap(),
+            expected
+        );
+
+        let err_service = InspectMockService {
+            result: Err(IpcError::NotFound {
+                target: "mouse:1".to_owned(),
+            }),
+        };
+        let err = inspect_via_service(&err_service, "mouse:1").unwrap_err();
+        assert!(err.contains("mouse:1"), "unexpected error: {err}");
     }
 
     #[test]
