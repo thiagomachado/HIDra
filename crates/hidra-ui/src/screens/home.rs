@@ -466,40 +466,31 @@ mod tests {
     #[case(ThemeMode::Dark)]
     #[case(ThemeMode::Light)]
     fn test_view_renders_all_states_in_dark_and_light(#[case] theme: ThemeMode) {
-        let states = [
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Loading,
-                is_refreshing: true,
-            },
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Loaded {
-                    devices: vec![],
-                    has_permission_denied: false,
-                },
-                is_refreshing: false,
-            },
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Loaded {
-                    devices: sample_devices(),
-                    has_permission_denied: true,
-                },
-                is_refreshing: false,
-            },
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Error("USB error".to_owned()),
-                is_refreshing: false,
-            },
-        ];
+        let mut loading = AppState::initial_state();
+        loading.theme = theme;
 
-        for state in &states {
+        let mut empty = AppState::initial_state();
+        empty.theme = theme;
+        empty.discovery = DiscoveryState::Loaded {
+            devices: vec![],
+            has_permission_denied: false,
+        };
+        empty.is_refreshing = false;
+
+        let mut loaded = AppState::initial_state();
+        loaded.theme = theme;
+        loaded.discovery = DiscoveryState::Loaded {
+            devices: sample_devices(),
+            has_permission_denied: true,
+        };
+        loaded.is_refreshing = false;
+
+        let mut err = AppState::initial_state();
+        err.theme = theme;
+        err.discovery = DiscoveryState::Error("USB error".to_owned());
+        err.is_refreshing = false;
+
+        for state in [&loading, &empty, &loaded, &err] {
             let _element = view(state);
         }
     }
