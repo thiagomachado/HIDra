@@ -371,7 +371,7 @@ fn center_stage<'a>(
     .into()
 }
 
-fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, Message> {
+fn stage_header_identity<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, Message> {
     let thumb = container(
         image(hardware_image(HardwarePhoto::Mouse))
             .width(Length::Fill)
@@ -398,7 +398,8 @@ fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, M
         text(model.header_meta.join("  ·  "))
             .font(font_ui(Weight::Normal))
             .size(12)
-            .color(palette.text_secondary),
+            .color(palette.text_secondary)
+            .wrapping(Wrapping::None),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -418,16 +419,29 @@ fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, M
         );
     }
 
-    let title_block = column![
-        text(model.name.clone())
-            .font(font_display(Weight::Semibold))
-            .size(18)
-            .color(palette.text_primary)
-            .wrapping(Wrapping::None),
-        meta_row,
-    ]
-    .spacing(4);
+    let title_block = container(
+        column![
+            text(model.name.clone())
+                .font(font_display(Weight::Semibold))
+                .size(18)
+                .color(palette.text_primary)
+                .wrapping(Wrapping::None),
+            meta_row,
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .clip(true);
 
+    row![thumb, title_block]
+        .spacing(14)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, Message> {
     let mapping_tab = button(
         text("Mapping")
             .font(font_ui(Weight::Medium))
@@ -456,15 +470,10 @@ fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, M
     .style(segmented_bar_style(palette));
 
     container(
-        row![
-            row![thumb, title_block]
-                .spacing(14)
-                .align_y(Alignment::Center),
-            Space::new().width(Length::Fill),
-            sub_tabs,
-        ]
-        .width(Length::Fill)
-        .align_y(Alignment::Center),
+        row![stage_header_identity(model, palette), sub_tabs]
+            .spacing(16)
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .padding(Padding::from([18, 28]))
@@ -1112,5 +1121,16 @@ mod tests {
         };
 
         let _el = state.view();
+    }
+
+    #[test]
+    fn test_stage_header_left_slot_fills_available_width_without_squeezing_tabs() {
+        let mut long_insp = full_inspection();
+        if let InspectedDevice::Hid(ref mut dev) = long_insp.device {
+            dev.model = "Ultra Long Wireless Gaming Mouse Pro Max Edition v2".to_owned();
+        }
+        let model = MouseDetailModel::from_inspection(&long_insp);
+        let left = stage_header_identity(&model, ThemeMode::Dark.palette());
+        assert_eq!(left.as_widget().size().width, Length::Fill);
     }
 }
