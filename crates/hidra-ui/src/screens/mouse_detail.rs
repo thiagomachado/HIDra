@@ -29,15 +29,9 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let palette = state.theme.palette();
     let model = resolve_model(state, device_id, inspection);
-    let is_loading = matches!(inspection, InspectionState::Loading);
+    let is_loading = state.is_inspecting() || matches!(inspection, InspectionState::Loading);
 
-    let top_bar = header_bar(
-        state,
-        model.name.clone(),
-        is_loading,
-        "Inspecting…",
-        true,
-    );
+    let top_bar = header_bar(state, model.name.clone(), is_loading, "Inspecting…", true);
 
     let body = row![
         left_rail(state, device_id, &model, palette),
@@ -111,15 +105,11 @@ fn left_rail<'a>(
     model: &MouseDetailModel,
     palette: Palette,
 ) -> Element<'a, Message> {
-    let home_btn = button(
-        text("←  Home (Hub)")
-            .font(font_ui(Weight::Medium))
-            .size(13),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([9, 12]))
-    .style(rail_item_style(palette, false))
-    .on_press(Message::NavigateHome);
+    let home_btn = button(text("←  Home (Hub)").font(font_ui(Weight::Medium)).size(13))
+        .width(Length::Fill)
+        .padding(Padding::from([9, 12]))
+        .style(rail_item_style(palette, false))
+        .on_press(Message::NavigateHome);
 
     let top_section = container(home_btn)
         .width(Length::Fill)
@@ -141,12 +131,8 @@ fn left_rail<'a>(
         } else {
             None
         };
-        device_list = device_list.push(rail_device_item(
-            device,
-            is_active,
-            active_battery,
-            palette,
-        ));
+        device_list =
+            device_list.push(rail_device_item(device, is_active, active_battery, palette));
     }
 
     let list_scroll = scrollable(
@@ -265,13 +251,8 @@ fn rail_device_item<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let on_press = if device.is_mouse() && !is_active {
-        Some(Message::SelectDevice(device.id.clone()))
-    } else if is_active {
-        Some(Message::SelectDevice(device.id.clone()))
-    } else {
-        None
-    };
+    let on_press =
+        (device.is_mouse() || is_active).then(|| Message::SelectDevice(device.id.clone()));
 
     button(item_body)
         .width(Length::Fill)
@@ -565,7 +546,12 @@ fn dpi_section<'a>(dpi: &DpiSectionView, palette: Palette) -> Element<'a, Messag
         inner = inner.push(top_row);
 
         if let Some(range) = &dpi.range {
-            inner = inner.push(dpi_progress_bar(range.min, range.max, range.fill_ratio, palette));
+            inner = inner.push(dpi_progress_bar(
+                range.min,
+                range.max,
+                range.fill_ratio,
+                palette,
+            ));
         }
 
         container(inner)
@@ -783,10 +769,11 @@ fn right_inspector<'a>(
 
             if let Some(profile) = &model.profile {
                 col = col.push(horizontal_rule(palette.border));
-                let mut prof_col = column![inspector_section_title("ON-BOARD PROFILE", palette)]
-                    .spacing(6);
+                let mut prof_col =
+                    column![inspector_section_title("ON-BOARD PROFILE", palette)].spacing(6);
                 if let Some(slot) = &profile.slot_label {
-                    prof_col = prof_col.push(inspector_kv("Active Slot", slot.clone(), palette, true));
+                    prof_col =
+                        prof_col.push(inspector_kv("Active Slot", slot.clone(), palette, true));
                 }
                 if let Some(name) = &profile.name {
                     prof_col = prof_col.push(inspector_kv("Name", name.clone(), palette, false));
@@ -1091,7 +1078,10 @@ mod tests {
 
         let states = [
             ("mouse:1", InspectionState::Loading),
-            ("mouse:1", InspectionState::Loaded(Box::new(full_inspection()))),
+            (
+                "mouse:1",
+                InspectionState::Loaded(Box::new(full_inspection())),
+            ),
             (
                 "mouse:2",
                 InspectionState::Loaded(Box::new(generic_inspection())),

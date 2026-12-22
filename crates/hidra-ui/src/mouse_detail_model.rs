@@ -160,10 +160,7 @@ impl MouseDetailModel {
         let protocol_short = short_protocol_label(protocol);
         let protocol_detailed = detailed_protocol_label(protocol);
         let battery = inspection.telemetry.battery.as_ref().map(build_battery);
-        let dpi = build_dpi_section(
-            inspection.telemetry.dpi.as_ref(),
-            &inspection.capabilities,
-        );
+        let dpi = build_dpi_section(inspection.telemetry.dpi.as_ref(), &inspection.capabilities);
         let polling = build_polling_section(
             inspection.telemetry.polling_rate_hz,
             &inspection.capabilities,
@@ -346,10 +343,9 @@ fn build_dpi_section(
     let range = match (min, max) {
         (Some(lo), Some(hi)) => {
             let fill_ratio = match current {
-                Some(cur) if hi > lo => {
-                    ((f32::from(cur) - f32::from(lo)) / (f32::from(hi) - f32::from(lo)))
-                        .clamp(0.0, 1.0)
-                }
+                Some(cur) if hi > lo => ((f32::from(cur) - f32::from(lo))
+                    / (f32::from(hi) - f32::from(lo)))
+                .clamp(0.0, 1.0),
                 _ => 0.0,
             };
             Some(DpiRangeView {
@@ -850,12 +846,37 @@ mod tests {
     }
 
     #[rstest]
-    #[case(Some(84), Some(BatteryLevel::Good), BatteryChargeState::Discharging, BatterySeverity::Ok)]
+    #[case(
+        Some(84),
+        Some(BatteryLevel::Good),
+        BatteryChargeState::Discharging,
+        BatterySeverity::Ok
+    )]
     #[case(Some(20), None, BatteryChargeState::Discharging, BatterySeverity::Warn)]
-    #[case(Some(50), Some(BatteryLevel::Low), BatteryChargeState::Discharging, BatterySeverity::Warn)]
-    #[case(Some(10), Some(BatteryLevel::Critical), BatteryChargeState::Discharging, BatterySeverity::Err)]
-    #[case(Some(80), Some(BatteryLevel::Good), BatteryChargeState::Error, BatterySeverity::Err)]
-    #[case(Some(15), Some(BatteryLevel::Low), BatteryChargeState::Charging, BatterySeverity::Ok)]
+    #[case(
+        Some(50),
+        Some(BatteryLevel::Low),
+        BatteryChargeState::Discharging,
+        BatterySeverity::Warn
+    )]
+    #[case(
+        Some(10),
+        Some(BatteryLevel::Critical),
+        BatteryChargeState::Discharging,
+        BatterySeverity::Err
+    )]
+    #[case(
+        Some(80),
+        Some(BatteryLevel::Good),
+        BatteryChargeState::Error,
+        BatterySeverity::Err
+    )]
+    #[case(
+        Some(15),
+        Some(BatteryLevel::Low),
+        BatteryChargeState::Charging,
+        BatterySeverity::Ok
+    )]
     fn test_battery_severity_mapping(
         #[case] percentage: Option<u8>,
         #[case] level: Option<BatteryLevel>,
