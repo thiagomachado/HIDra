@@ -106,7 +106,7 @@ fn left_rail<'a>(
     palette: Palette,
 ) -> Element<'a, Message> {
     let mut device_list = column![
-        text("CONNECTED PERIPHERALS")
+        text("CONNECTED DEVICES")
             .font(font_ui(Weight::Semibold))
             .size(11)
             .color(palette.text_muted),
