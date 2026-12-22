@@ -2,19 +2,19 @@ use iced::border::Radius;
 use iced::font::Weight;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Space, button, column, container, image, rich_text, row, rule, scrollable, span, svg, text,
+    Space, button, column, container, image, rich_text, row, scrollable, span, svg, text,
 };
-use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
+use iced::{Alignment, Border, ContentFit, Element, Length, Padding};
 
 use crate::app::{AppState, DiscoveryState, Message};
 use crate::assets::{brand_mark_color, brand_mark_mono, hardware_image};
 use crate::model::{DeviceCardModel, DeviceMediaKind, columns_for_width, connected_devices_label};
+use crate::screens::chrome::{header_bar, horizontal_rule};
 use crate::theme::{
-    Palette, card_button_style, font_display, font_mono, font_ui, header_container_style,
-    media_slot_style, permission_banner_style, primary_button_style, secondary_button_style,
+    Palette, card_button_style, font_display, font_mono, font_ui, media_slot_style,
+    permission_banner_style, primary_button_style,
 };
 
-const HEADER_HEIGHT: f32 = 52.0;
 const CONTENT_MAX_WIDTH: f32 = 1040.0;
 const GRID_SPACING: f32 = 20.0;
 const CARD_MEDIA_HEIGHT: f32 = 220.0;
@@ -81,84 +81,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    column![header_bar(state, palette), scroll]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-fn horizontal_rule<'a>(color: Color) -> Element<'a, Message> {
-    rule::horizontal(1)
-        .style(move |_theme| rule::Style {
-            color,
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-            snap: true,
-        })
-        .into()
-}
-
-fn header_bar(state: &AppState, palette: Palette) -> Element<'_, Message> {
-    let dark = state.theme.is_dark();
-
-    let breadcrumb = row![
-        svg(brand_mark_color(dark)).width(16).height(16),
-        text("HIDra")
-            .font(font_display(Weight::Bold))
-            .size(15)
-            .color(palette.text_primary),
-        text("/")
-            .font(font_ui(Weight::Normal))
-            .size(13)
-            .color(palette.text_muted),
-        text("Home")
-            .font(font_ui(Weight::Medium))
-            .size(13)
-            .color(palette.text_secondary),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let (refresh_label, refresh_msg) = if state.is_refreshing {
-        ("Scanning…", None)
-    } else {
-        ("Refresh", Some(Message::RefreshRequested))
-    };
-
-    let refresh_btn = button(text(refresh_label).font(font_ui(Weight::Medium)).size(13))
-        .padding(Padding::from([7, 14]))
-        .style(secondary_button_style(palette))
-        .on_press_maybe(refresh_msg);
-
-    let theme_btn = button(
-        text(state.theme.toggle_label())
-            .font(font_ui(Weight::Medium))
-            .size(13),
-    )
-    .padding(Padding::from([7, 14]))
-    .style(secondary_button_style(palette))
-    .on_press(Message::ToggleTheme);
-
-    let bar_row = row![
-        breadcrumb,
-        Space::new().width(Length::Fill),
-        row![refresh_btn, theme_btn]
-            .spacing(8)
-            .align_y(Alignment::Center),
+    column![
+        header_bar(state, "Home", state.is_refreshing, "Scanning…", false),
+        scroll
     ]
     .width(Length::Fill)
-    .align_y(Alignment::Center);
-
-    let bar = container(bar_row)
-        .width(Length::Fill)
-        .height(Length::Fixed(HEADER_HEIGHT - 1.0))
-        .padding(Padding::from([0, 24]))
-        .align_y(Alignment::Center)
-        .style(header_container_style(palette));
-
-    column![bar, horizontal_rule(palette.border)]
-        .width(Length::Fill)
-        .into()
+    .height(Length::Fill)
+    .into()
 }
 
 fn brand_hero(state: &AppState, palette: Palette) -> Element<'_, Message> {
