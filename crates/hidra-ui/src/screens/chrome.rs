@@ -46,15 +46,18 @@ pub fn header_bar<'a>(
     let palette: Palette = state.theme.palette();
     let dark = state.theme.is_dark();
 
-    let brand_content = row![
-        svg(brand_mark_color(dark)).width(16).height(16),
+    let brand_text = if home_clickable {
+        text("HIDra").font(font_display(Weight::Bold)).size(15)
+    } else {
         text("HIDra")
             .font(font_display(Weight::Bold))
             .size(15)
-            .color(palette.text_primary),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+            .color(palette.text_primary)
+    };
+
+    let brand_content = row![svg(brand_mark_color(dark)).width(16).height(16), brand_text]
+        .spacing(8)
+        .align_y(Alignment::Center);
 
     let brand_node: Element<'a, Message> = if home_clickable {
         button(brand_content)
@@ -66,19 +69,30 @@ pub fn header_bar<'a>(
         brand_content.into()
     };
 
-    let breadcrumb = row![
-        brand_node,
-        text("/")
-            .font(font_ui(Weight::Normal))
-            .size(13)
-            .color(palette.text_muted),
-        text(context_label.into())
-            .font(font_ui(Weight::Medium))
-            .size(13)
-            .color(palette.text_secondary),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let mut breadcrumb = row![].spacing(8).align_y(Alignment::Center);
+
+    if home_clickable {
+        let back_btn = button(text("←").font(font_ui(Weight::Medium)).size(14))
+            .padding(Padding::from([5, 10]))
+            .style(secondary_button_style(palette))
+            .on_press(Message::NavigateHome);
+        breadcrumb = breadcrumb.push(back_btn);
+    }
+
+    breadcrumb = breadcrumb
+        .push(brand_node)
+        .push(
+            text("/")
+                .font(font_ui(Weight::Normal))
+                .size(13)
+                .color(palette.text_muted),
+        )
+        .push(
+            text(context_label.into())
+                .font(font_ui(Weight::Medium))
+                .size(13)
+                .color(palette.text_secondary),
+        );
 
     let (refresh_label, refresh_msg) = if is_busy {
         (busy_label, None)
