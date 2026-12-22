@@ -408,25 +408,55 @@ mod tests {
     }
 
     fn sample_devices() -> Vec<DeviceCardModel> {
+        use hidra_core::model::{DeviceProtocol, DeviceType};
+
         vec![
             DeviceCardModel {
                 id: "dev:1".to_owned(),
                 name: "Wireless Mouse".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0001,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Mouse),
+                slot: None,
+                path: "/dev/hidraw0".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
             },
             DeviceCardModel {
                 id: "dev:2".to_owned(),
                 name: "Mechanical Keyboard".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0002,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Keyboard),
+                slot: None,
+                path: "/dev/hidraw1".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Keyboard),
             },
             DeviceCardModel {
                 id: "dev:3".to_owned(),
                 name: "Studio Microphone".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0003,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Microphone),
+                slot: None,
+                path: "/dev/hidraw2".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mic),
             },
             DeviceCardModel {
                 id: "dev:4".to_owned(),
                 name: "Wireless Receiver".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0004,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Receiver),
+                slot: None,
+                path: "/dev/hidraw3".to_owned(),
                 media_kind: DeviceMediaKind::GenericMark,
             },
         ]

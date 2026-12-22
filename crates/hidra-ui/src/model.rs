@@ -1,5 +1,5 @@
 use crate::assets::HardwarePhoto;
-use hidra_core::model::{DeviceType, DiscoveryResult, ProbeWarning};
+use hidra_core::model::{DeviceProtocol, DeviceType, DiscoveryResult, ProbeWarning};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMediaKind {
@@ -11,7 +11,41 @@ pub enum DeviceMediaKind {
 pub struct DeviceCardModel {
     pub id: String,
     pub name: String,
+    pub manufacturer: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub protocol: DeviceProtocol,
+    pub device_type: Option<DeviceType>,
+    pub slot: Option<u8>,
+    pub path: String,
     pub media_kind: DeviceMediaKind,
+}
+
+impl DeviceCardModel {
+    /// Returns `true` when this device is categorized as a mouse.
+    pub fn is_mouse(&self) -> bool {
+        self.device_type == Some(DeviceType::Mouse)
+    }
+
+    /// Formats the device protocol as a concise UI label.
+    pub fn short_protocol_label(&self) -> String {
+        short_protocol_label(&self.protocol)
+    }
+
+    /// Formats the USB vendor and product IDs as `0xVVVV:0xPPPP`.
+    pub fn vid_pid_label(&self) -> String {
+        format!("0x{:04x}:0x{:04x}", self.vendor_id, self.product_id)
+    }
+}
+
+/// Formats a [`DeviceProtocol`] as a concise UI label (without protocol version).
+pub fn short_protocol_label(protocol: &DeviceProtocol) -> String {
+    match protocol {
+        DeviceProtocol::Vendor { name, .. } => name.clone(),
+        DeviceProtocol::UsbHid => "USB/HID".to_owned(),
+        DeviceProtocol::XInput => "XInput".to_owned(),
+        DeviceProtocol::UsbVideo => "USB/Video".to_owned(),
+    }
 }
 
 /// Maps a logical device type to its home-screen card media representation.
@@ -48,7 +82,7 @@ pub fn media_kind_for(device_type: Option<DeviceType>) -> DeviceMediaKind {
     }
 }
 
-fn resolve_display_name(model: &str, manufacturer: &str) -> String {
+pub(crate) fn resolve_display_name(model: &str, manufacturer: &str) -> String {
     let model = model.trim();
     if !model.is_empty() {
         return model.to_owned();
@@ -62,31 +96,34 @@ fn resolve_display_name(model: &str, manufacturer: &str) -> String {
     "Unknown Device".to_owned()
 }
 
-fn build_card(
-    id: &str,
-    model: &str,
-    manufacturer: &str,
-    device_type: Option<DeviceType>,
-) -> DeviceCardModel {
-    DeviceCardModel {
-        id: id.to_owned(),
-        name: resolve_display_name(model, manufacturer),
-        media_kind: media_kind_for(device_type),
-    }
-}
-
 /// Converts a discovery snapshot into ordered device card models:
 /// categorized devices (with dedicated hardware photos) first, then generic/uncategorized
 /// devices, preserving HID-before-non-HID relative order within each group.
 pub fn cards_from_discovery(result: &DiscoveryResult) -> Vec<DeviceCardModel> {
-    let hid_cards = result
-        .hid
-        .iter()
-        .map(|dev| build_card(&dev.id, &dev.model, &dev.manufacturer, dev.device_type));
-    let non_hid_cards = result
-        .non_hid
-        .iter()
-        .map(|dev| build_card(&dev.id, &dev.model, &dev.manufacturer, dev.device_type));
+    let hid_cards = result.hid.iter().map(|dev| DeviceCardModel {
+        id: dev.id.clone(),
+        name: resolve_display_name(&dev.model, &dev.manufacturer),
+        manufacturer: dev.manufacturer.clone(),
+        vendor_id: dev.vendor_id,
+        product_id: dev.product_id,
+        protocol: dev.protocol.clone(),
+        device_type: dev.device_type,
+        slot: dev.slot,
+        path: dev.path.clone(),
+        media_kind: media_kind_for(dev.device_type),
+    });
+    let non_hid_cards = result.non_hid.iter().map(|dev| DeviceCardModel {
+        id: dev.id.clone(),
+        name: resolve_display_name(&dev.model, &dev.manufacturer),
+        manufacturer: dev.manufacturer.clone(),
+        vendor_id: dev.vendor_id,
+        product_id: dev.product_id,
+        protocol: dev.protocol.clone(),
+        device_type: dev.device_type,
+        slot: None,
+        path: dev.path.clone(),
+        media_kind: media_kind_for(dev.device_type),
+    });
     let mut cards: Vec<DeviceCardModel> = hid_cards.chain(non_hid_cards).collect();
     cards.sort_by_key(|card| matches!(card.media_kind, DeviceMediaKind::GenericMark));
     cards
@@ -270,33 +307,24 @@ mod tests {
 
         let cards = cards_from_discovery(&result);
         assert_eq!(
-            cards,
+            cards
+                .iter()
+                .map(|c| (c.id.as_str(), c.name.as_str(), c.media_kind))
+                .collect::<Vec<_>>(),
             vec![
-                DeviceCardModel {
-                    id: "hid-2".to_owned(),
-                    name: "Wireless Mouse".to_owned(),
-                    media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
-                },
-                DeviceCardModel {
-                    id: "non-hid-2".to_owned(),
-                    name: "USB Gamepad".to_owned(),
-                    media_kind: DeviceMediaKind::Photo(HardwarePhoto::Gamepad),
-                },
-                DeviceCardModel {
-                    id: "hid-1".to_owned(),
-                    name: "Wireless Receiver".to_owned(),
-                    media_kind: DeviceMediaKind::GenericMark,
-                },
-                DeviceCardModel {
-                    id: "hid-3".to_owned(),
-                    name: "Generic Interface".to_owned(),
-                    media_kind: DeviceMediaKind::GenericMark,
-                },
-                DeviceCardModel {
-                    id: "non-hid-1".to_owned(),
-                    name: "Unknown Dongle".to_owned(),
-                    media_kind: DeviceMediaKind::GenericMark,
-                },
+                (
+                    "hid-2",
+                    "Wireless Mouse",
+                    DeviceMediaKind::Photo(HardwarePhoto::Mouse)
+                ),
+                (
+                    "non-hid-2",
+                    "USB Gamepad",
+                    DeviceMediaKind::Photo(HardwarePhoto::Gamepad)
+                ),
+                ("hid-1", "Wireless Receiver", DeviceMediaKind::GenericMark),
+                ("hid-3", "Generic Interface", DeviceMediaKind::GenericMark),
+                ("non-hid-1", "Unknown Dongle", DeviceMediaKind::GenericMark),
             ]
         );
     }
@@ -389,5 +417,48 @@ mod tests {
         #[case] expected: usize,
     ) {
         assert_eq!(columns_for_width(width), expected);
+    }
+
+    #[rstest]
+    #[case(Some(DeviceType::Mouse), true)]
+    #[case(Some(DeviceType::Trackball), false)]
+    #[case(Some(DeviceType::Touchpad), false)]
+    #[case(Some(DeviceType::Keyboard), false)]
+    #[case(None, false)]
+    fn test_device_card_is_mouse(#[case] device_type: Option<DeviceType>, #[case] expected: bool) {
+        let result = DiscoveryResult {
+            hid: vec![sample_hid("h1", "Acme", "Device", device_type, None)],
+            non_hid: vec![],
+        };
+        let card = &cards_from_discovery(&result)[0];
+        assert_eq!(card.is_mouse(), expected);
+    }
+
+    #[test]
+    fn test_device_card_vid_pid_and_short_protocol_labels() {
+        let mut vendor_dev = sample_hid("h1", "Acme", "Mouse", Some(DeviceType::Mouse), None);
+        vendor_dev.vendor_id = 0x046d;
+        vendor_dev.product_id = 0xc547;
+        vendor_dev.protocol = DeviceProtocol::Vendor {
+            name: "HID++".to_owned(),
+            version: Some("HID++ 4.5".to_owned()),
+        };
+
+        let usb_dev = sample_hid("h2", "Acme", "USB Mouse", Some(DeviceType::Mouse), None);
+        let xinput_dev = sample_non_hid("n1", "Acme", "Pad", Some(DeviceType::Gamepad));
+        let mut video_dev = sample_non_hid("n2", "Acme", "Cam", Some(DeviceType::Webcam));
+        video_dev.protocol = DeviceProtocol::UsbVideo;
+
+        let result = DiscoveryResult {
+            hid: vec![vendor_dev, usb_dev],
+            non_hid: vec![xinput_dev, video_dev],
+        };
+        let cards = cards_from_discovery(&result);
+
+        assert_eq!(cards[0].vid_pid_label(), "0x046d:0xc547");
+        assert_eq!(cards[0].short_protocol_label(), "HID++");
+        assert_eq!(cards[1].short_protocol_label(), "USB/HID");
+        assert_eq!(cards[2].short_protocol_label(), "XInput");
+        assert_eq!(cards[3].short_protocol_label(), "USB/Video");
     }
 }
