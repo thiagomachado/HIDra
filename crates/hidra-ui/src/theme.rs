@@ -290,6 +290,191 @@ pub fn secondary_button_style(
     }
 }
 
+/// Container style for the 240 px left navigation rail.
+pub fn rail_container_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.surface_1.into()),
+        text_color: Some(palette.text_primary),
+        ..container::Style::default()
+    }
+}
+
+/// Container style for the 300 px right hardware inspector panel.
+pub fn inspector_container_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.surface_1.into()),
+        text_color: Some(palette.text_primary),
+        ..container::Style::default()
+    }
+}
+
+/// Button style for items inside the left navigation rail (`Home (Hub)` and peripherals).
+pub fn rail_item_style(
+    palette: Palette,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base = if active {
+            button::Style {
+                background: Some(palette.surface_2.into()),
+                text_color: palette.text_primary,
+                border: bordered(palette.border, 8.0),
+                ..button::Style::default()
+            }
+        } else {
+            button::Style {
+                background: None,
+                text_color: palette.text_secondary,
+                border: Border::default().rounded(8.0),
+                ..button::Style::default()
+            }
+        };
+
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered | button::Status::Pressed => button::Style {
+                background: Some(palette.surface_2.into()),
+                text_color: palette.text_primary,
+                border: bordered(palette.border, 8.0),
+                ..base
+            },
+            button::Status::Disabled => button::Style {
+                background: None,
+                text_color: palette.text_muted,
+                border: Border::default().rounded(8.0),
+                ..base
+            },
+        }
+    }
+}
+
+/// Transparent button style for clickable header breadcrumbs (`HIDra`).
+pub fn breadcrumb_button_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base = button::Style {
+            background: None,
+            text_color: palette.text_primary,
+            border: Border::default().rounded(6.0),
+            ..button::Style::default()
+        };
+
+        match status {
+            button::Status::Active | button::Status::Disabled => base,
+            button::Status::Hovered | button::Status::Pressed => button::Style {
+                text_color: palette.accent,
+                ..base
+            },
+        }
+    }
+}
+
+/// Container style for the segmented sub-tab wrapper (`Mapping | Sensor & DPI`).
+pub fn segmented_bar_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.surface_1.into()),
+        border: bordered(palette.border, 8.0),
+        ..container::Style::default()
+    }
+}
+
+/// Button style for a single tab inside the segmented sub-tab control.
+pub fn segmented_tab_style(
+    palette: Palette,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base = if active {
+            button::Style {
+                background: Some(palette.surface_2.into()),
+                text_color: palette.text_primary,
+                border: Border::default().rounded(6.0),
+                ..button::Style::default()
+            }
+        } else {
+            button::Style {
+                background: None,
+                text_color: palette.text_secondary,
+                border: Border::default().rounded(6.0),
+                ..button::Style::default()
+            }
+        };
+
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered | button::Status::Pressed if !active => button::Style {
+                text_color: palette.text_primary,
+                ..base
+            },
+            button::Status::Hovered | button::Status::Pressed => base,
+            button::Status::Disabled => disabled_button_style(base),
+        }
+    }
+}
+
+/// Container style for primary read-only sections (DPI card, Polling Rate wrapper).
+pub fn section_card_style(
+    palette: Palette,
+    highlighted: bool,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.surface_1.into()),
+        text_color: Some(palette.text_primary),
+        border: bordered(
+            if highlighted {
+                palette.accent
+            } else {
+                palette.border
+            },
+            10.0,
+        ),
+        ..container::Style::default()
+    }
+}
+
+/// Container style for read-only selectable-look tiles (Polling Rate Hz, DPI presets).
+pub fn read_only_tile_style(
+    palette: Palette,
+    active: bool,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| {
+        if active {
+            container::Style {
+                background: Some(palette.surface_2.into()),
+                text_color: Some(palette.accent),
+                border: bordered(palette.accent, 8.0),
+                ..container::Style::default()
+            }
+        } else {
+            container::Style {
+                background: Some(palette.surface_1.into()),
+                text_color: Some(palette.text_secondary),
+                border: bordered(palette.border, 8.0),
+                ..container::Style::default()
+            }
+        }
+    }
+}
+
+/// Container style for the read-only DPI progress bar track.
+pub fn dpi_track_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.surface_2.into()),
+        border: Border::default().rounded(4.0),
+        ..container::Style::default()
+    }
+}
+
+/// Container style for the read-only DPI progress bar filled portion.
+pub fn dpi_fill_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.accent.into()),
+        border: Border::default().rounded(4.0),
+        ..container::Style::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +622,69 @@ mod tests {
 
         let secondary_disabled = secondary_button_style(palette)(&theme, button::Status::Disabled);
         assert!(secondary_disabled.text_color.a < 1.0);
+    }
+
+    #[rstest]
+    #[case(ThemeMode::Dark)]
+    #[case(ThemeMode::Light)]
+    fn test_detail_screen_style_builders(#[case] mode: ThemeMode) {
+        let palette = mode.palette();
+        let theme = mode.iced_theme();
+
+        let rail = rail_container_style(palette)(&theme);
+        assert_eq!(rail.background, Some(palette.surface_1.into()));
+
+        let inspector = inspector_container_style(palette)(&theme);
+        assert_eq!(inspector.background, Some(palette.surface_1.into()));
+
+        let rail_active = rail_item_style(palette, true)(&theme, button::Status::Active);
+        assert_eq!(rail_active.background, Some(palette.surface_2.into()));
+        assert_eq!(rail_active.border.color, palette.border);
+        assert_eq!(rail_active.text_color, palette.text_primary);
+
+        let rail_inactive = rail_item_style(palette, false)(&theme, button::Status::Active);
+        assert_eq!(rail_inactive.background, None);
+        assert_eq!(rail_inactive.text_color, palette.text_secondary);
+
+        let rail_disabled = rail_item_style(palette, false)(&theme, button::Status::Disabled);
+        assert_eq!(rail_disabled.text_color, palette.text_muted);
+
+        let crumb = breadcrumb_button_style(palette)(&theme, button::Status::Active);
+        assert_eq!(crumb.background, None);
+        assert_eq!(crumb.text_color, palette.text_primary);
+
+        let seg_bar = segmented_bar_style(palette)(&theme);
+        assert_eq!(seg_bar.background, Some(palette.surface_1.into()));
+        assert_eq!(seg_bar.border.color, palette.border);
+
+        let seg_active = segmented_tab_style(palette, true)(&theme, button::Status::Active);
+        assert_eq!(seg_active.background, Some(palette.surface_2.into()));
+        assert_eq!(seg_active.text_color, palette.text_primary);
+
+        let seg_disabled = segmented_tab_style(palette, false)(&theme, button::Status::Disabled);
+        assert!(seg_disabled.text_color.a < 1.0);
+
+        let section_normal = section_card_style(palette, false)(&theme);
+        assert_eq!(section_normal.background, Some(palette.surface_1.into()));
+        assert_eq!(section_normal.border.color, palette.border);
+
+        let section_hi = section_card_style(palette, true)(&theme);
+        assert_eq!(section_hi.border.color, palette.accent);
+
+        let tile_active = read_only_tile_style(palette, true)(&theme);
+        assert_eq!(tile_active.background, Some(palette.surface_2.into()));
+        assert_eq!(tile_active.border.color, palette.accent);
+        assert_eq!(tile_active.text_color, Some(palette.accent));
+
+        let tile_inactive = read_only_tile_style(palette, false)(&theme);
+        assert_eq!(tile_inactive.background, Some(palette.surface_1.into()));
+        assert_eq!(tile_inactive.border.color, palette.border);
+        assert_eq!(tile_inactive.text_color, Some(palette.text_secondary));
+
+        let track = dpi_track_style(palette)(&theme);
+        assert_eq!(track.background, Some(palette.surface_2.into()));
+
+        let fill = dpi_fill_style(palette)(&theme);
+        assert_eq!(fill.background, Some(palette.accent.into()));
     }
 }
