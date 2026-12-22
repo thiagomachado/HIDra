@@ -38,7 +38,7 @@ pub fn vertical_rule<'a>(color: Color) -> Element<'a, Message> {
 /// Renders the shared 52 px application header bar with breadcrumb, Refresh, and Theme toggle.
 pub fn header_bar<'a>(
     state: &'a AppState,
-    context_label: &'a str,
+    context_label: impl Into<String>,
     is_busy: bool,
     busy_label: &'a str,
     home_clickable: bool,
@@ -72,7 +72,7 @@ pub fn header_bar<'a>(
             .font(font_ui(Weight::Normal))
             .size(13)
             .color(palette.text_muted),
-        text(context_label)
+        text(context_label.into())
             .font(font_ui(Weight::Medium))
             .size(13)
             .color(palette.text_secondary),

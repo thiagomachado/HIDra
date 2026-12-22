@@ -257,7 +257,14 @@ impl AppState {
 
     /// Renders the active application view.
     pub fn view(&self) -> iced::Element<'_, Message> {
-        crate::screens::home::view(self)
+        match &self.screen {
+            ActiveScreen::Home => crate::screens::home::view(self),
+            ActiveScreen::MouseDetail {
+                device_id,
+                inspection,
+                ..
+            } => crate::screens::mouse_detail::view(self, device_id, inspection),
+        }
     }
 
     /// Subscribes to window resize events for responsive grid column updates.
