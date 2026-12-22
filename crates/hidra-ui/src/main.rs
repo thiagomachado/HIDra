@@ -2,6 +2,7 @@ mod app;
 mod assets;
 mod desktop;
 mod model;
+mod mouse_detail_model;
 mod screens;
 mod theme;
 

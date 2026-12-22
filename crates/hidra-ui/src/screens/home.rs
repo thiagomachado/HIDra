@@ -2,19 +2,19 @@ use iced::border::Radius;
 use iced::font::Weight;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Space, button, column, container, image, rich_text, row, rule, scrollable, span, svg, text,
+    Space, button, column, container, image, rich_text, row, scrollable, span, svg, text,
 };
-use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
+use iced::{Alignment, Border, ContentFit, Element, Length, Padding};
 
 use crate::app::{AppState, DiscoveryState, Message};
 use crate::assets::{brand_mark_color, brand_mark_mono, hardware_image};
 use crate::model::{DeviceCardModel, DeviceMediaKind, columns_for_width, connected_devices_label};
+use crate::screens::chrome::{header_bar, horizontal_rule};
 use crate::theme::{
-    Palette, card_button_style, font_display, font_mono, font_ui, header_container_style,
-    media_slot_style, permission_banner_style, primary_button_style, secondary_button_style,
+    Palette, card_button_style, font_display, font_mono, font_ui, media_slot_style,
+    permission_banner_style, primary_button_style,
 };
 
-const HEADER_HEIGHT: f32 = 52.0;
 const CONTENT_MAX_WIDTH: f32 = 1040.0;
 const GRID_SPACING: f32 = 20.0;
 const CARD_MEDIA_HEIGHT: f32 = 220.0;
@@ -81,84 +81,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    column![header_bar(state, palette), scroll]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-fn horizontal_rule<'a>(color: Color) -> Element<'a, Message> {
-    rule::horizontal(1)
-        .style(move |_theme| rule::Style {
-            color,
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-            snap: true,
-        })
-        .into()
-}
-
-fn header_bar(state: &AppState, palette: Palette) -> Element<'_, Message> {
-    let dark = state.theme.is_dark();
-
-    let breadcrumb = row![
-        svg(brand_mark_color(dark)).width(16).height(16),
-        text("HIDra")
-            .font(font_display(Weight::Bold))
-            .size(15)
-            .color(palette.text_primary),
-        text("/")
-            .font(font_ui(Weight::Normal))
-            .size(13)
-            .color(palette.text_muted),
-        text("Home")
-            .font(font_ui(Weight::Medium))
-            .size(13)
-            .color(palette.text_secondary),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let (refresh_label, refresh_msg) = if state.is_refreshing {
-        ("Scanning…", None)
-    } else {
-        ("Refresh", Some(Message::RefreshRequested))
-    };
-
-    let refresh_btn = button(text(refresh_label).font(font_ui(Weight::Medium)).size(13))
-        .padding(Padding::from([7, 14]))
-        .style(secondary_button_style(palette))
-        .on_press_maybe(refresh_msg);
-
-    let theme_btn = button(
-        text(state.theme.toggle_label())
-            .font(font_ui(Weight::Medium))
-            .size(13),
-    )
-    .padding(Padding::from([7, 14]))
-    .style(secondary_button_style(palette))
-    .on_press(Message::ToggleTheme);
-
-    let bar_row = row![
-        breadcrumb,
-        Space::new().width(Length::Fill),
-        row![refresh_btn, theme_btn]
-            .spacing(8)
-            .align_y(Alignment::Center),
+    column![
+        header_bar(state, "Home", state.is_refreshing, "Scanning…", false),
+        scroll
     ]
     .width(Length::Fill)
-    .align_y(Alignment::Center);
-
-    let bar = container(bar_row)
-        .width(Length::Fill)
-        .height(Length::Fixed(HEADER_HEIGHT - 1.0))
-        .padding(Padding::from([0, 24]))
-        .align_y(Alignment::Center)
-        .style(header_container_style(palette));
-
-    column![bar, horizontal_rule(palette.border)]
-        .width(Length::Fill)
-        .into()
+    .height(Length::Fill)
+    .into()
 }
 
 fn brand_hero(state: &AppState, palette: Palette) -> Element<'_, Message> {
@@ -408,25 +337,55 @@ mod tests {
     }
 
     fn sample_devices() -> Vec<DeviceCardModel> {
+        use hidra_core::model::{DeviceProtocol, DeviceType};
+
         vec![
             DeviceCardModel {
                 id: "dev:1".to_owned(),
                 name: "Wireless Mouse".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0001,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Mouse),
+                slot: None,
+                path: "/dev/hidraw0".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
             },
             DeviceCardModel {
                 id: "dev:2".to_owned(),
                 name: "Mechanical Keyboard".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0002,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Keyboard),
+                slot: None,
+                path: "/dev/hidraw1".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Keyboard),
             },
             DeviceCardModel {
                 id: "dev:3".to_owned(),
                 name: "Studio Microphone".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0003,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Microphone),
+                slot: None,
+                path: "/dev/hidraw2".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mic),
             },
             DeviceCardModel {
                 id: "dev:4".to_owned(),
                 name: "Wireless Receiver".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x0004,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Receiver),
+                slot: None,
+                path: "/dev/hidraw3".to_owned(),
                 media_kind: DeviceMediaKind::GenericMark,
             },
         ]
@@ -436,40 +395,31 @@ mod tests {
     #[case(ThemeMode::Dark)]
     #[case(ThemeMode::Light)]
     fn test_view_renders_all_states_in_dark_and_light(#[case] theme: ThemeMode) {
-        let states = [
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Loading,
-                is_refreshing: true,
-            },
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Loaded {
-                    devices: vec![],
-                    has_permission_denied: false,
-                },
-                is_refreshing: false,
-            },
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Loaded {
-                    devices: sample_devices(),
-                    has_permission_denied: true,
-                },
-                is_refreshing: false,
-            },
-            AppState {
-                theme,
-                window_width: 1280.0,
-                discovery: DiscoveryState::Error("USB error".to_owned()),
-                is_refreshing: false,
-            },
-        ];
+        let mut loading = AppState::initial_state();
+        loading.theme = theme;
 
-        for state in &states {
+        let mut empty = AppState::initial_state();
+        empty.theme = theme;
+        empty.discovery = DiscoveryState::Loaded {
+            devices: vec![],
+            has_permission_denied: false,
+        };
+        empty.is_refreshing = false;
+
+        let mut loaded = AppState::initial_state();
+        loaded.theme = theme;
+        loaded.discovery = DiscoveryState::Loaded {
+            devices: sample_devices(),
+            has_permission_denied: true,
+        };
+        loaded.is_refreshing = false;
+
+        let mut err = AppState::initial_state();
+        err.theme = theme;
+        err.discovery = DiscoveryState::Error("USB error".to_owned());
+        err.is_refreshing = false;
+
+        for state in [&loading, &empty, &loaded, &err] {
             let _element = view(state);
         }
     }

@@ -1,0 +1,929 @@
+use hidra_core::capabilities::{
+    BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
+    FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode, ProfileSummary,
+};
+use hidra_core::model::{DeviceProtocol, ProbeWarning};
+
+use crate::model::{DeviceCardModel, resolve_display_name, short_protocol_label};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatterySeverity {
+    Ok,
+    Warn,
+    Err,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryView {
+    pub short_label: String,
+    pub detail_label: String,
+    pub level_label: Option<String>,
+    pub severity: BatterySeverity,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DpiRangeView {
+    pub min: u16,
+    pub max: u16,
+    pub step: Option<u16>,
+    pub fill_ratio: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DpiPresetItem {
+    pub dpi: u16,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DpiSectionView {
+    pub current: Option<u16>,
+    pub default: Option<u16>,
+    pub range: Option<DpiRangeView>,
+    pub presets: Vec<DpiPresetItem>,
+    pub subtitle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollingRateItem {
+    pub hz: u16,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PollingSectionView {
+    pub current_hz: Option<u16>,
+    pub supported: Vec<PollingRateItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileView {
+    pub slot_label: Option<String>,
+    pub name: Option<String>,
+    pub mode_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmwareRow {
+    pub entity_label: String,
+    pub version_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfoView {
+    pub manufacturer: Option<String>,
+    pub protocol_short: String,
+    pub protocol_detailed: String,
+    pub vid_pid: String,
+    pub path: String,
+    pub slot_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MouseDetailModel {
+    pub id: String,
+    pub name: String,
+    pub header_meta: Vec<String>,
+    pub battery: Option<BatteryView>,
+    pub dpi: DpiSectionView,
+    pub polling: PollingSectionView,
+    pub profile: Option<ProfileView>,
+    pub onboard_slot_footer: Option<String>,
+    pub firmware_footer: Option<String>,
+    pub firmware_rows: Vec<FirmwareRow>,
+    pub device_info: DeviceInfoView,
+    pub capabilities: Vec<String>,
+    pub warnings: Vec<String>,
+    pub stage_footer_items: Vec<String>,
+}
+
+impl MouseDetailModel {
+    /// Builds a fallback view-model from discovery metadata while `inspect` is loading or failed.
+    pub fn from_summary(card: &DeviceCardModel) -> Self {
+        let protocol_short = card.short_protocol_label();
+        let protocol_detailed = detailed_protocol_label(&card.protocol);
+        let manufacturer = non_empty_trimmed(&card.manufacturer);
+        let slot_label = format_device_slot(card.slot);
+
+        Self {
+            id: card.id.clone(),
+            name: card.name.clone(),
+            header_meta: vec!["Mouse".to_owned(), protocol_short.clone()],
+            battery: None,
+            dpi: DpiSectionView::default(),
+            polling: PollingSectionView::default(),
+            profile: None,
+            onboard_slot_footer: None,
+            firmware_footer: None,
+            firmware_rows: vec![],
+            device_info: DeviceInfoView {
+                manufacturer,
+                protocol_short: protocol_short.clone(),
+                protocol_detailed,
+                vid_pid: card.vid_pid_label(),
+                path: card.path.clone(),
+                slot_label,
+            },
+            capabilities: vec![],
+            warnings: vec![],
+            stage_footer_items: vec![format!("Protocol: {protocol_short}")],
+        }
+    }
+
+    /// Builds a complete read-only view-model from a [`DeviceInspection`].
+    pub fn from_inspection(inspection: &DeviceInspection) -> Self {
+        let (id, manufacturer_raw, model_raw, vendor_id, product_id, protocol, path, slot) =
+            match &inspection.device {
+                InspectedDevice::Hid(dev) => (
+                    &dev.id,
+                    &dev.manufacturer,
+                    &dev.model,
+                    dev.vendor_id,
+                    dev.product_id,
+                    &dev.protocol,
+                    &dev.path,
+                    dev.slot,
+                ),
+                InspectedDevice::NonHid(dev) => (
+                    &dev.id,
+                    &dev.manufacturer,
+                    &dev.model,
+                    dev.vendor_id,
+                    dev.product_id,
+                    &dev.protocol,
+                    &dev.path,
+                    None,
+                ),
+            };
+
+        let name = resolve_display_name(model_raw, manufacturer_raw);
+        let protocol_short = short_protocol_label(protocol);
+        let protocol_detailed = detailed_protocol_label(protocol);
+        let battery = inspection.telemetry.battery.as_ref().map(build_battery);
+        let dpi = build_dpi_section(inspection.telemetry.dpi.as_ref(), &inspection.capabilities);
+        let polling = build_polling_section(
+            inspection.telemetry.polling_rate_hz,
+            &inspection.capabilities,
+        );
+        let slot_count = inspection.capabilities.iter().find_map(|cap| match cap {
+            DeviceCapability::OnboardProfiles { slot_count } => *slot_count,
+            _ => None,
+        });
+        let profile = inspection
+            .telemetry
+            .profile
+            .as_ref()
+            .and_then(|summary| build_profile(summary, slot_count));
+        let onboard_slot_footer = inspection
+            .telemetry
+            .profile
+            .as_ref()
+            .and_then(|summary| summary.active_slot)
+            .map(|active| match slot_count {
+                Some(total) => format!("Slot {active}/{total}"),
+                None => format!("Slot {active}"),
+            });
+
+        let (firmware_footer, firmware_rows) = inspection
+            .telemetry
+            .firmware
+            .as_ref()
+            .map(|fw| build_firmware(&fw.components))
+            .unwrap_or_else(|| (None, vec![]));
+
+        let capabilities = inspection
+            .capabilities
+            .iter()
+            .map(format_capability)
+            .collect();
+        let warnings = inspection.warnings.iter().map(format_warning).collect();
+
+        let stage_footer_items = build_stage_footer(
+            dpi.current,
+            polling.current_hz,
+            inspection.telemetry.profile.as_ref(),
+            &protocol_short,
+        );
+
+        Self {
+            id: id.clone(),
+            name,
+            header_meta: vec!["Mouse".to_owned(), protocol_short.clone()],
+            battery,
+            dpi,
+            polling,
+            profile,
+            onboard_slot_footer,
+            firmware_footer,
+            firmware_rows,
+            device_info: DeviceInfoView {
+                manufacturer: non_empty_trimmed(manufacturer_raw),
+                protocol_short,
+                protocol_detailed,
+                vid_pid: format!("0x{vendor_id:04x}:0x{product_id:04x}"),
+                path: path.clone(),
+                slot_label: format_device_slot(slot),
+            },
+            capabilities,
+            warnings,
+            stage_footer_items,
+        }
+    }
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn format_device_slot(slot: Option<u8>) -> Option<String> {
+    match slot {
+        Some(s) if s != 0xFF => Some(format!("Slot {s}")),
+        _ => None,
+    }
+}
+
+fn detailed_protocol_label(protocol: &DeviceProtocol) -> String {
+    match protocol {
+        DeviceProtocol::Vendor { name, version } => version.clone().unwrap_or_else(|| name.clone()),
+        _ => short_protocol_label(protocol),
+    }
+}
+
+fn format_battery_level(level: BatteryLevel) -> &'static str {
+    match level {
+        BatteryLevel::Critical => "Critical",
+        BatteryLevel::Low => "Low",
+        BatteryLevel::Good => "Good",
+        BatteryLevel::Full => "Full",
+    }
+}
+
+fn format_charging_state(state: BatteryChargeState) -> String {
+    match state {
+        BatteryChargeState::Discharging => "Discharging".to_owned(),
+        BatteryChargeState::Charging => "Charging".to_owned(),
+        BatteryChargeState::SlowCharging => "Slow charging".to_owned(),
+        BatteryChargeState::Full => "Full".to_owned(),
+        BatteryChargeState::AlmostFull => "Almost full".to_owned(),
+        BatteryChargeState::Error => "Error".to_owned(),
+        BatteryChargeState::Unknown(code) => format!("Unknown ({code})"),
+    }
+}
+
+fn battery_severity(status: &BatteryStatus) -> BatterySeverity {
+    if matches!(status.charging_state, BatteryChargeState::Error) {
+        return BatterySeverity::Err;
+    }
+    if matches!(
+        status.charging_state,
+        BatteryChargeState::Charging | BatteryChargeState::SlowCharging | BatteryChargeState::Full
+    ) {
+        return BatterySeverity::Ok;
+    }
+    if matches!(status.level, Some(BatteryLevel::Critical)) {
+        return BatterySeverity::Err;
+    }
+    if matches!(status.level, Some(BatteryLevel::Low))
+        || status.percentage.is_some_and(|pct| pct <= 20)
+    {
+        return BatterySeverity::Warn;
+    }
+    BatterySeverity::Ok
+}
+
+fn build_battery(status: &BatteryStatus) -> BatteryView {
+    let charge = format_charging_state(status.charging_state);
+    let short_label = match (status.percentage, status.level) {
+        (Some(pct), _) => format!("{pct}%"),
+        (None, Some(level)) => format_battery_level(level).to_owned(),
+        (None, None) => charge.clone(),
+    };
+    let detail_label = match (status.percentage, status.level) {
+        (Some(pct), _) => format!("{pct}% · {charge}"),
+        (None, Some(level)) => format!("{} · {charge}", format_battery_level(level)),
+        (None, None) => charge,
+    };
+
+    BatteryView {
+        short_label,
+        detail_label,
+        level_label: status.level.map(|lvl| format_battery_level(lvl).to_owned()),
+        severity: battery_severity(status),
+    }
+}
+
+fn build_dpi_section(
+    telemetry: Option<&hidra_core::capabilities::DpiTelemetry>,
+    capabilities: &[DeviceCapability],
+) -> DpiSectionView {
+    let current = telemetry.map(|d| d.current);
+    let default = telemetry.and_then(|d| d.default);
+
+    let dpi_cap = capabilities.iter().find_map(|cap| match cap {
+        DeviceCapability::Dpi {
+            min,
+            max,
+            step,
+            presets,
+        } => Some((*min, *max, *step, presets.as_slice())),
+        _ => None,
+    });
+
+    let Some((min, max, step, presets_slice)) = dpi_cap else {
+        return DpiSectionView {
+            current,
+            default,
+            range: None,
+            presets: vec![],
+            subtitle: None,
+        };
+    };
+
+    let range = match (min, max) {
+        (Some(lo), Some(hi)) => {
+            let fill_ratio = match current {
+                Some(cur) if hi > lo => ((f32::from(cur) - f32::from(lo))
+                    / (f32::from(hi) - f32::from(lo)))
+                .clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            Some(DpiRangeView {
+                min: lo,
+                max: hi,
+                step,
+                fill_ratio,
+            })
+        }
+        _ => None,
+    };
+
+    let presets: Vec<DpiPresetItem> = presets_slice
+        .iter()
+        .map(|&dpi| DpiPresetItem {
+            dpi,
+            is_active: current == Some(dpi),
+        })
+        .collect();
+
+    let subtitle = match (min, max, step, presets.is_empty()) {
+        (Some(lo), Some(hi), Some(st), _) => Some(format!("Range {lo}–{hi} DPI · Step {st}")),
+        (Some(lo), Some(hi), None, _) => Some(format!("Range {lo}–{hi} DPI")),
+        (_, _, _, false) => Some("Supported hardware presets".to_owned()),
+        _ => None,
+    };
+
+    DpiSectionView {
+        current,
+        default,
+        range,
+        presets,
+        subtitle,
+    }
+}
+
+fn build_polling_section(
+    current_hz: Option<u16>,
+    capabilities: &[DeviceCapability],
+) -> PollingSectionView {
+    let supported = capabilities
+        .iter()
+        .find_map(|cap| match cap {
+            DeviceCapability::PollingRate { supported_hz } => Some(supported_hz.as_slice()),
+            _ => None,
+        })
+        .unwrap_or(&[])
+        .iter()
+        .map(|&hz| PollingRateItem {
+            hz,
+            is_active: current_hz == Some(hz),
+        })
+        .collect();
+
+    PollingSectionView {
+        current_hz,
+        supported,
+    }
+}
+
+fn format_profile_mode(mode: ProfileMode) -> String {
+    match mode {
+        ProfileMode::Onboard => "Onboard".to_owned(),
+        ProfileMode::Host => "Host".to_owned(),
+        ProfileMode::Unknown(code) => format!("Unknown ({code})"),
+    }
+}
+
+fn build_profile(summary: &ProfileSummary, slot_count: Option<u8>) -> Option<ProfileView> {
+    let slot_label = summary.active_slot.map(|active| match slot_count {
+        Some(total) => format!("Slot {active} / {total}"),
+        None => format!("Slot {active}"),
+    });
+    let name = summary.name.as_deref().and_then(non_empty_trimmed);
+    let mode_label = summary.mode.map(format_profile_mode);
+
+    if slot_label.is_none() && name.is_none() && mode_label.is_none() {
+        return None;
+    }
+
+    Some(ProfileView {
+        slot_label,
+        name,
+        mode_label,
+    })
+}
+
+fn format_firmware_entity(entity_type: FirmwareEntityType) -> String {
+    match entity_type {
+        FirmwareEntityType::Main => "Main".to_owned(),
+        FirmwareEntityType::Bootloader => "Bootloader".to_owned(),
+        FirmwareEntityType::Hardware => "Hardware".to_owned(),
+        FirmwareEntityType::Touchpad => "Touchpad".to_owned(),
+        FirmwareEntityType::OpticalSensor => "Optical Sensor".to_owned(),
+        FirmwareEntityType::SoftDevice => "SoftDevice".to_owned(),
+        FirmwareEntityType::RfCompanion => "RF Companion".to_owned(),
+        FirmwareEntityType::Other(code) => format!("Other ({code})"),
+    }
+}
+
+fn build_firmware(components: &[FirmwareComponent]) -> (Option<String>, Vec<FirmwareRow>) {
+    let primary_version = components
+        .iter()
+        .find(|c| c.entity_type == FirmwareEntityType::Main)
+        .or_else(|| components.first())
+        .map(|c| c.version.clone());
+
+    let rows = components
+        .iter()
+        .map(|c| {
+            let version_label = match c.prefix.as_deref().and_then(non_empty_trimmed) {
+                Some(prefix) => format!("{prefix} {}", c.version),
+                None => c.version.clone(),
+            };
+            FirmwareRow {
+                entity_label: format_firmware_entity(c.entity_type),
+                version_label,
+            }
+        })
+        .collect();
+
+    (primary_version, rows)
+}
+
+fn format_u16_list(values: &[u16]) -> String {
+    values
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_capability(cap: &DeviceCapability) -> String {
+    match cap {
+        DeviceCapability::Battery => "Battery".to_owned(),
+        DeviceCapability::Firmware => "Firmware".to_owned(),
+        DeviceCapability::Dpi {
+            min,
+            max,
+            step,
+            presets,
+        } => {
+            if !presets.is_empty() {
+                format!("DPI (presets: {})", format_u16_list(presets))
+            } else if let (Some(lo), Some(hi)) = (min, max) {
+                if let Some(step) = step {
+                    format!("DPI ({lo}–{hi}, step {step})")
+                } else {
+                    format!("DPI ({lo}–{hi})")
+                }
+            } else if let Some(lo) = min {
+                format!("DPI (min {lo})")
+            } else if let Some(hi) = max {
+                format!("DPI (max {hi})")
+            } else {
+                "DPI".to_owned()
+            }
+        }
+        DeviceCapability::PollingRate { supported_hz } => {
+            if supported_hz.is_empty() {
+                "Polling Rate".to_owned()
+            } else {
+                format!("Polling Rate ({} Hz)", format_u16_list(supported_hz))
+            }
+        }
+        DeviceCapability::OnboardProfiles { slot_count } => match slot_count {
+            Some(1) => "Onboard Profiles (1 slot)".to_owned(),
+            Some(count) => format!("Onboard Profiles ({count} slots)"),
+            None => "Onboard Profiles".to_owned(),
+        },
+        DeviceCapability::ButtonMapping => "Button Mapping".to_owned(),
+        DeviceCapability::Lighting => "Lighting".to_owned(),
+        DeviceCapability::StickConfig => "Stick Configuration".to_owned(),
+        DeviceCapability::TriggerConfig => "Trigger Configuration".to_owned(),
+        DeviceCapability::RumbleConfig => "Rumble Configuration".to_owned(),
+        DeviceCapability::GyroConfig => "Gyro Configuration".to_owned(),
+        DeviceCapability::Macros => "Macros".to_owned(),
+    }
+}
+
+fn format_warning(warning: &ProbeWarning) -> String {
+    match warning {
+        ProbeWarning::PermissionDenied => "Permission denied when querying device".to_owned(),
+        ProbeWarning::NoRespondingDevices => "No responding device".to_owned(),
+        ProbeWarning::ProbeTimeout => "Device probe timed out".to_owned(),
+        ProbeWarning::ProtocolError(msg) => format!("Protocol error: {msg}"),
+    }
+}
+
+fn build_stage_footer(
+    dpi_current: Option<u16>,
+    polling_hz: Option<u16>,
+    profile: Option<&ProfileSummary>,
+    protocol_short: &str,
+) -> Vec<String> {
+    let mut items = Vec::new();
+    if let Some(dpi) = dpi_current {
+        items.push(format!("Active DPI: {dpi}"));
+    }
+    if let Some(hz) = polling_hz {
+        items.push(format!("Polling: {hz} Hz"));
+    }
+    if let Some(summary) = profile {
+        let mut parts = Vec::new();
+        if let Some(slot) = summary.active_slot {
+            parts.push(format!("Slot {slot}"));
+        }
+        if let Some(mode) = summary.mode {
+            let mode_str = format_profile_mode(mode);
+            if parts.is_empty() {
+                parts.push(mode_str);
+            } else {
+                parts.push(format!("({mode_str})"));
+            }
+        }
+        if !parts.is_empty() {
+            items.push(format!("Profile: {}", parts.join(" ")));
+        }
+    }
+    if items.is_empty() {
+        items.push(format!("Protocol: {protocol_short}"));
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::HardwarePhoto;
+    use crate::model::{DeviceCardModel, DeviceMediaKind};
+    use hidra_core::capabilities::{
+        BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
+        DeviceTelemetry, DpiTelemetry, FirmwareComponent, FirmwareEntityType, FirmwareInfo,
+        InspectedDevice, ProfileMode, ProfileSummary,
+    };
+    use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice, ProbeWarning};
+    use rstest::rstest;
+
+    fn sample_hid_mouse(slot: Option<u8>, protocol: DeviceProtocol) -> HidDevice {
+        HidDevice {
+            id: "dev:mouse-1".to_owned(),
+            manufacturer: "Acme".to_owned(),
+            model: "Aero Pro Wireless".to_owned(),
+            vendor_id: 0x1234,
+            product_id: 0x5678,
+            protocol,
+            device_type: Some(DeviceType::Mouse),
+            slot,
+            path: "/dev/hidraw2".to_owned(),
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn test_from_inspection_full_mouse_populates_all_sections() {
+        let inspection = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(
+                Some(1),
+                DeviceProtocol::Vendor {
+                    name: "VendorProto".to_owned(),
+                    version: Some("VendorProto 4.5".to_owned()),
+                },
+            )),
+            capabilities: vec![
+                DeviceCapability::Battery,
+                DeviceCapability::Firmware,
+                DeviceCapability::Dpi {
+                    min: Some(100),
+                    max: Some(25600),
+                    step: Some(50),
+                    presets: vec![400, 800, 1600, 3200],
+                },
+                DeviceCapability::PollingRate {
+                    supported_hz: vec![125, 250, 500, 1000],
+                },
+                DeviceCapability::OnboardProfiles {
+                    slot_count: Some(4),
+                },
+                DeviceCapability::ButtonMapping,
+            ],
+            telemetry: DeviceTelemetry {
+                battery: Some(BatteryStatus {
+                    percentage: Some(84),
+                    level: Some(BatteryLevel::Good),
+                    charging_state: BatteryChargeState::Discharging,
+                }),
+                firmware: Some(FirmwareInfo {
+                    components: vec![
+                        FirmwareComponent {
+                            entity_type: FirmwareEntityType::Bootloader,
+                            prefix: Some("BOT".to_owned()),
+                            version: "1.0.0".to_owned(),
+                        },
+                        FirmwareComponent {
+                            entity_type: FirmwareEntityType::Main,
+                            prefix: Some("MPK".to_owned()),
+                            version: "24.1.15".to_owned(),
+                        },
+                        FirmwareComponent {
+                            entity_type: FirmwareEntityType::OpticalSensor,
+                            prefix: None,
+                            version: "1.0.2".to_owned(),
+                        },
+                    ],
+                }),
+                dpi: Some(DpiTelemetry {
+                    current: 1600,
+                    default: Some(800),
+                }),
+                polling_rate_hz: Some(1000),
+                profile: Some(ProfileSummary {
+                    active_slot: Some(1),
+                    name: Some("Default".to_owned()),
+                    mode: Some(ProfileMode::Onboard),
+                }),
+            },
+            warnings: vec![],
+        };
+
+        let model = MouseDetailModel::from_inspection(&inspection);
+
+        assert_eq!(model.id, "dev:mouse-1");
+        assert_eq!(model.name, "Aero Pro Wireless");
+        assert_eq!(model.header_meta, vec!["Mouse", "VendorProto"]);
+
+        let battery = model.battery.expect("battery should be populated");
+        assert_eq!(battery.short_label, "84%");
+        assert_eq!(battery.detail_label, "84% · Discharging");
+        assert_eq!(battery.level_label.as_deref(), Some("Good"));
+        assert_eq!(battery.severity, BatterySeverity::Ok);
+
+        assert_eq!(model.dpi.current, Some(1600));
+        assert_eq!(model.dpi.default, Some(800));
+        let range = model.dpi.range.expect("DPI range should be populated");
+        assert_eq!(range.min, 100);
+        assert_eq!(range.max, 25600);
+        assert_eq!(range.step, Some(50));
+        let expected_ratio = (1600.0 - 100.0) / (25600.0 - 100.0);
+        assert!((range.fill_ratio - expected_ratio).abs() < 1e-5);
+        assert_eq!(
+            model.dpi.presets,
+            vec![
+                DpiPresetItem {
+                    dpi: 400,
+                    is_active: false
+                },
+                DpiPresetItem {
+                    dpi: 800,
+                    is_active: false
+                },
+                DpiPresetItem {
+                    dpi: 1600,
+                    is_active: true
+                },
+                DpiPresetItem {
+                    dpi: 3200,
+                    is_active: false
+                },
+            ]
+        );
+
+        assert_eq!(model.polling.current_hz, Some(1000));
+        assert_eq!(
+            model.polling.supported,
+            vec![
+                PollingRateItem {
+                    hz: 125,
+                    is_active: false
+                },
+                PollingRateItem {
+                    hz: 250,
+                    is_active: false
+                },
+                PollingRateItem {
+                    hz: 500,
+                    is_active: false
+                },
+                PollingRateItem {
+                    hz: 1000,
+                    is_active: true
+                },
+            ]
+        );
+
+        let profile = model.profile.expect("profile should be populated");
+        assert_eq!(profile.slot_label.as_deref(), Some("Slot 1 / 4"));
+        assert_eq!(profile.name.as_deref(), Some("Default"));
+        assert_eq!(profile.mode_label.as_deref(), Some("Onboard"));
+        assert_eq!(model.onboard_slot_footer.as_deref(), Some("Slot 1/4"));
+
+        assert_eq!(model.firmware_footer.as_deref(), Some("24.1.15"));
+        assert_eq!(model.firmware_rows.len(), 3);
+        assert_eq!(model.firmware_rows[1].entity_label, "Main");
+        assert_eq!(model.firmware_rows[1].version_label, "MPK 24.1.15");
+
+        assert_eq!(model.device_info.manufacturer.as_deref(), Some("Acme"));
+        assert_eq!(model.device_info.protocol_short, "VendorProto");
+        assert_eq!(model.device_info.protocol_detailed, "VendorProto 4.5");
+        assert_eq!(model.device_info.vid_pid, "0x1234:0x5678");
+        assert_eq!(model.device_info.path, "/dev/hidraw2");
+        assert_eq!(model.device_info.slot_label.as_deref(), Some("Slot 1"));
+
+        assert_eq!(model.capabilities.len(), 6);
+        assert!(model.warnings.is_empty());
+        assert_eq!(
+            model.stage_footer_items,
+            vec![
+                "Active DPI: 1600",
+                "Polling: 1000 Hz",
+                "Profile: Slot 1 (Onboard)",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_from_inspection_generic_mouse_handles_missing_telemetry() {
+        let inspection = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![],
+            telemetry: DeviceTelemetry::default(),
+            warnings: vec![ProbeWarning::PermissionDenied],
+        };
+
+        let model = MouseDetailModel::from_inspection(&inspection);
+
+        assert!(model.battery.is_none());
+        assert_eq!(model.dpi.current, None);
+        assert_eq!(model.dpi.default, None);
+        assert!(model.dpi.range.is_none());
+        assert!(model.dpi.presets.is_empty());
+        assert_eq!(model.polling.current_hz, None);
+        assert!(model.polling.supported.is_empty());
+        assert!(model.profile.is_none());
+        assert!(model.onboard_slot_footer.is_none());
+        assert!(model.firmware_footer.is_none());
+        assert!(model.firmware_rows.is_empty());
+        assert!(model.capabilities.is_empty());
+        assert_eq!(model.warnings.len(), 1);
+        assert_eq!(model.stage_footer_items, vec!["Protocol: USB/HID"]);
+    }
+
+    #[rstest]
+    #[case(50, 100, 25600, 0.0)]
+    #[case(30000, 100, 25600, 1.0)]
+    #[case(800, 800, 800, 0.0)]
+    #[case(800, 1600, 800, 0.0)]
+    fn test_dpi_range_clamps_out_of_bounds_and_handles_degenerate_bounds(
+        #[case] current: u16,
+        #[case] min: u16,
+        #[case] max: u16,
+        #[case] expected_ratio: f32,
+    ) {
+        let inspection = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::Dpi {
+                min: Some(min),
+                max: Some(max),
+                step: None,
+                presets: vec![],
+            }],
+            telemetry: DeviceTelemetry {
+                dpi: Some(DpiTelemetry {
+                    current,
+                    default: None,
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+
+        let model = MouseDetailModel::from_inspection(&inspection);
+        let range = model.dpi.range.expect("range should exist");
+        assert!(!range.fill_ratio.is_nan());
+        assert!((range.fill_ratio - expected_ratio).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_slot_ff_omitted_and_firmware_falls_back_to_first_component() {
+        let inspection = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(Some(0xFF), DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::Firmware],
+            telemetry: DeviceTelemetry {
+                firmware: Some(FirmwareInfo {
+                    components: vec![FirmwareComponent {
+                        entity_type: FirmwareEntityType::OpticalSensor,
+                        prefix: None,
+                        version: "2.3.4".to_owned(),
+                    }],
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+
+        let model = MouseDetailModel::from_inspection(&inspection);
+        assert_eq!(model.device_info.slot_label, None);
+        assert_eq!(model.firmware_footer.as_deref(), Some("2.3.4"));
+    }
+
+    #[rstest]
+    #[case(
+        Some(84),
+        Some(BatteryLevel::Good),
+        BatteryChargeState::Discharging,
+        BatterySeverity::Ok
+    )]
+    #[case(Some(20), None, BatteryChargeState::Discharging, BatterySeverity::Warn)]
+    #[case(
+        Some(50),
+        Some(BatteryLevel::Low),
+        BatteryChargeState::Discharging,
+        BatterySeverity::Warn
+    )]
+    #[case(
+        Some(10),
+        Some(BatteryLevel::Critical),
+        BatteryChargeState::Discharging,
+        BatterySeverity::Err
+    )]
+    #[case(
+        Some(80),
+        Some(BatteryLevel::Good),
+        BatteryChargeState::Error,
+        BatterySeverity::Err
+    )]
+    #[case(
+        Some(15),
+        Some(BatteryLevel::Low),
+        BatteryChargeState::Charging,
+        BatterySeverity::Ok
+    )]
+    fn test_battery_severity_mapping(
+        #[case] percentage: Option<u8>,
+        #[case] level: Option<BatteryLevel>,
+        #[case] charging_state: BatteryChargeState,
+        #[case] expected: BatterySeverity,
+    ) {
+        let inspection = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::Battery],
+            telemetry: DeviceTelemetry {
+                battery: Some(BatteryStatus {
+                    percentage,
+                    level,
+                    charging_state,
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+
+        let model = MouseDetailModel::from_inspection(&inspection);
+        assert_eq!(model.battery.unwrap().severity, expected);
+    }
+
+    #[test]
+    fn test_from_summary_populates_fallback_metadata() {
+        let card = DeviceCardModel {
+            id: "dev:1".to_owned(),
+            name: "Aero Mouse".to_owned(),
+            manufacturer: "Acme".to_owned(),
+            vendor_id: 0x1234,
+            product_id: 0x0001,
+            protocol: DeviceProtocol::UsbHid,
+            device_type: Some(DeviceType::Mouse),
+            slot: None,
+            path: "/dev/hidraw0".to_owned(),
+            media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
+        };
+
+        let model = MouseDetailModel::from_summary(&card);
+        assert_eq!(model.id, "dev:1");
+        assert_eq!(model.name, "Aero Mouse");
+        assert_eq!(model.header_meta, vec!["Mouse", "USB/HID"]);
+        assert_eq!(model.device_info.vid_pid, "0x1234:0x0001");
+        assert_eq!(model.device_info.path, "/dev/hidraw0");
+        assert!(model.battery.is_none());
+        assert_eq!(model.dpi.current, None);
+        assert!(model.firmware_rows.is_empty());
+    }
+}

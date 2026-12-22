@@ -1,0 +1,1120 @@
+use iced::font::Weight;
+use iced::widget::text::Wrapping;
+use iced::widget::{Space, button, column, container, image, row, scrollable, text};
+use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
+
+use crate::app::{AppState, InspectionState, Message};
+use crate::assets::{HardwarePhoto, hardware_image};
+use crate::model::DeviceCardModel;
+use crate::mouse_detail_model::{
+    BatterySeverity, DpiSectionView, MouseDetailModel, PollingSectionView,
+};
+use crate::screens::chrome::{header_bar, horizontal_rule, vertical_rule};
+use crate::theme::{
+    Palette, dpi_fill_style, dpi_track_style, font_display, font_mono, font_ui,
+    inspector_container_style, media_slot_style, permission_banner_style, primary_button_style,
+    rail_container_style, rail_item_style, read_only_tile_style, section_card_style,
+    segmented_bar_style, segmented_tab_style,
+};
+
+const RAIL_WIDTH: f32 = 240.0;
+const INSPECTOR_WIDTH: f32 = 300.0;
+const THUMB_SIZE: f32 = 48.0;
+
+/// Renders Screen 02 (Read-Only Mouse Detail Studio in 3 panels).
+pub fn view<'a>(
+    state: &'a AppState,
+    device_id: &'a str,
+    inspection: &'a InspectionState,
+) -> Element<'a, Message> {
+    let palette = state.theme.palette();
+    let model = resolve_model(state, device_id, inspection);
+    let is_loading = state.is_inspecting() || matches!(inspection, InspectionState::Loading);
+
+    let top_bar = header_bar(state, model.name.clone(), is_loading, "Inspecting…", true);
+
+    let body = row![
+        left_rail(state, device_id, &model, palette),
+        vertical_rule(palette.border),
+        center_stage(&model, inspection, palette),
+        vertical_rule(palette.border),
+        right_inspector(&model, inspection, palette),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    column![top_bar, body]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn resolve_model(
+    state: &AppState,
+    device_id: &str,
+    inspection: &InspectionState,
+) -> MouseDetailModel {
+    match inspection {
+        InspectionState::Loaded(data) => MouseDetailModel::from_inspection(data),
+        InspectionState::Loading | InspectionState::Error(_) => state
+            .find_device(device_id)
+            .map(MouseDetailModel::from_summary)
+            .unwrap_or_else(|| fallback_unknown_model(device_id)),
+    }
+}
+
+fn fallback_unknown_model(device_id: &str) -> MouseDetailModel {
+    use crate::mouse_detail_model::DeviceInfoView;
+
+    MouseDetailModel {
+        id: device_id.to_owned(),
+        name: "Mouse".to_owned(),
+        header_meta: vec!["Mouse".to_owned()],
+        battery: None,
+        dpi: DpiSectionView::default(),
+        polling: PollingSectionView::default(),
+        profile: None,
+        onboard_slot_footer: None,
+        firmware_footer: None,
+        firmware_rows: vec![],
+        device_info: DeviceInfoView {
+            manufacturer: None,
+            protocol_short: "HID".to_owned(),
+            protocol_detailed: "HID".to_owned(),
+            vid_pid: "—".to_owned(),
+            path: "—".to_owned(),
+            slot_label: None,
+        },
+        capabilities: vec![],
+        warnings: vec![],
+        stage_footer_items: vec![],
+    }
+}
+
+fn battery_color(severity: BatterySeverity, palette: Palette) -> Color {
+    match severity {
+        BatterySeverity::Ok => palette.status_ok,
+        BatterySeverity::Warn => palette.status_warn,
+        BatterySeverity::Err => palette.status_err,
+    }
+}
+
+fn left_rail<'a>(
+    state: &'a AppState,
+    active_device_id: &'a str,
+    model: &MouseDetailModel,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let mut device_list = column![
+        text("CONNECTED DEVICES")
+            .font(font_ui(Weight::Semibold))
+            .size(11)
+            .color(palette.text_muted),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    for device in state.discovered_devices() {
+        let is_active = device.id == active_device_id;
+        let active_battery = if is_active {
+            model.battery.as_ref().map(|b| b.short_label.clone())
+        } else {
+            None
+        };
+        device_list =
+            device_list.push(rail_device_item(device, is_active, active_battery, palette));
+    }
+
+    let list_scroll = scrollable(
+        container(device_list)
+            .width(Length::Fill)
+            .padding(Padding::from([12, 12])),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let mut footer_col = column![].spacing(6).width(Length::Fill);
+    if let Some(slot_text) = &model.onboard_slot_footer {
+        footer_col = footer_col.push(
+            row![
+                text("On-Board Memory")
+                    .font(font_ui(Weight::Normal))
+                    .size(11)
+                    .color(palette.text_secondary),
+                Space::new().width(Length::Fill),
+                text(slot_text.clone())
+                    .font(font_mono(Weight::Medium))
+                    .size(11)
+                    .color(palette.text_primary),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut id_row = row![
+        text(format!("HID {}", model.device_info.vid_pid))
+            .font(font_mono(Weight::Normal))
+            .size(11)
+            .color(palette.text_muted),
+        Space::new().width(Length::Fill),
+    ]
+    .align_y(Alignment::Center);
+
+    if let Some(fw) = &model.firmware_footer {
+        id_row = id_row.push(
+            text(format!("FW {fw}"))
+                .font(font_mono(Weight::Normal))
+                .size(11)
+                .color(palette.text_muted),
+        );
+    }
+    footer_col = footer_col.push(id_row);
+
+    let footer = container(footer_col)
+        .width(Length::Fill)
+        .padding(Padding::from([12, 14]));
+
+    container(
+        column![list_scroll, horizontal_rule(palette.border), footer]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fixed(RAIL_WIDTH))
+    .height(Length::Fill)
+    .style(rail_container_style(palette))
+    .into()
+}
+
+fn rail_device_item<'a>(
+    device: &'a DeviceCardModel,
+    is_active: bool,
+    active_battery: Option<String>,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let meta = match active_battery {
+        Some(bat) => format!("{} · {bat}", device.short_protocol_label()),
+        None => device.short_protocol_label(),
+    };
+
+    let dot_color = if is_active {
+        palette.accent
+    } else if device.is_mouse() {
+        palette.text_secondary
+    } else {
+        palette.text_muted
+    };
+
+    let title_color = if is_active {
+        palette.text_primary
+    } else if device.is_mouse() {
+        palette.text_secondary
+    } else {
+        palette.text_muted
+    };
+
+    let item_body = row![
+        text("●")
+            .font(font_ui(Weight::Normal))
+            .size(8)
+            .color(dot_color),
+        column![
+            text(device.name.clone())
+                .font(font_ui(Weight::Medium))
+                .size(13)
+                .color(title_color)
+                .wrapping(Wrapping::None),
+            text(meta)
+                .font(font_mono(Weight::Normal))
+                .size(11)
+                .color(palette.text_muted)
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let on_press =
+        (device.is_mouse() || is_active).then(|| Message::SelectDevice(device.id.clone()));
+
+    button(item_body)
+        .width(Length::Fill)
+        .padding(Padding::from([8, 10]))
+        .clip(true)
+        .style(rail_item_style(palette, is_active))
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn center_stage<'a>(
+    model: &MouseDetailModel,
+    inspection: &'a InspectionState,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let header = stage_header(model, palette);
+
+    let content: Element<'a, Message> = match inspection {
+        InspectionState::Loading => container(
+            column![
+                text("Inspecting device…")
+                    .font(font_display(Weight::Semibold))
+                    .size(16)
+                    .color(palette.text_primary),
+                text("Querying read-only sensor, polling rate, and hardware telemetry.")
+                    .font(font_ui(Weight::Normal))
+                    .size(13)
+                    .color(palette.text_secondary),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .into(),
+        InspectionState::Error(err) => container(
+            column![
+                text("Unable to inspect device")
+                    .font(font_display(Weight::Semibold))
+                    .size(17)
+                    .color(palette.text_primary)
+                    .align_x(Alignment::Center),
+                text(err.clone())
+                    .font(font_ui(Weight::Normal))
+                    .size(13)
+                    .color(palette.text_secondary)
+                    .align_x(Alignment::Center),
+                Space::new().height(8),
+                button(text("Retry").font(font_ui(Weight::Medium)).size(13))
+                    .padding(Padding::from([9, 18]))
+                    .style(primary_button_style(palette))
+                    .on_press(Message::RefreshRequested),
+            ]
+            .spacing(8)
+            .max_width(420)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .into(),
+        InspectionState::Loaded(_) => {
+            let mut stage_col = column![].spacing(24).width(Length::Fill);
+
+            if !model.warnings.is_empty() {
+                stage_col = stage_col.push(warnings_banner(&model.warnings, palette));
+            }
+
+            stage_col = stage_col.push(dpi_section(&model.dpi, palette));
+            stage_col = stage_col.push(polling_section(&model.polling, palette));
+
+            scrollable(
+                container(stage_col)
+                    .width(Length::Fill)
+                    .padding(Padding::from([24, 28])),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        }
+    };
+
+    let footer_text = if model.stage_footer_items.is_empty() {
+        "Read-only hardware inspection".to_owned()
+    } else {
+        model.stage_footer_items.join("  ·  ")
+    };
+
+    let stage_footer = container(
+        row![
+            text(footer_text)
+                .font(font_mono(Weight::Normal))
+                .size(12)
+                .color(palette.text_secondary),
+            Space::new().width(Length::Fill),
+            text("Read-only")
+                .font(font_mono(Weight::Normal))
+                .size(11)
+                .color(palette.text_muted),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([12, 28]));
+
+    column![
+        header,
+        horizontal_rule(palette.border),
+        content,
+        horizontal_rule(palette.border),
+        stage_footer,
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn stage_header_identity<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, Message> {
+    let thumb = container(
+        image(hardware_image(HardwarePhoto::Mouse))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .border_radius(7.0),
+    )
+    .width(Length::Fixed(THUMB_SIZE))
+    .height(Length::Fixed(THUMB_SIZE))
+    .clip(true)
+    .style(move |theme| {
+        let base = media_slot_style(palette)(theme);
+        container::Style {
+            border: Border {
+                color: palette.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..base
+        }
+    });
+
+    let mut meta_row = row![
+        text(model.header_meta.join("  ·  "))
+            .font(font_ui(Weight::Normal))
+            .size(12)
+            .color(palette.text_secondary)
+            .wrapping(Wrapping::None),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if let Some(bat) = &model.battery {
+        meta_row = meta_row.push(
+            text("·")
+                .font(font_ui(Weight::Normal))
+                .size(12)
+                .color(palette.text_muted),
+        );
+        meta_row = meta_row.push(
+            text(bat.short_label.clone())
+                .font(font_mono(Weight::Medium))
+                .size(12)
+                .color(battery_color(bat.severity, palette)),
+        );
+    }
+
+    let title_block = container(
+        column![
+            text(model.name.clone())
+                .font(font_display(Weight::Semibold))
+                .size(18)
+                .color(palette.text_primary)
+                .wrapping(Wrapping::None),
+            meta_row,
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .clip(true);
+
+    row![thumb, title_block]
+        .spacing(14)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, Message> {
+    let mapping_tab = button(
+        text("Mapping")
+            .font(font_ui(Weight::Medium))
+            .size(13)
+            .wrapping(Wrapping::None),
+    )
+    .padding(Padding::from([7, 14]))
+    .style(segmented_tab_style(palette, false))
+    .on_press_maybe(None);
+
+    let sensor_tab = button(
+        text("Sensor & DPI")
+            .font(font_ui(Weight::Medium))
+            .size(13)
+            .wrapping(Wrapping::None),
+    )
+    .padding(Padding::from([7, 14]))
+    .style(segmented_tab_style(palette, true));
+
+    let sub_tabs = container(
+        row![mapping_tab, sensor_tab]
+            .spacing(4)
+            .align_y(Alignment::Center),
+    )
+    .padding(4)
+    .style(segmented_bar_style(palette));
+
+    container(
+        row![stage_header_identity(model, palette), sub_tabs]
+            .spacing(16)
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([18, 28]))
+    .into()
+}
+
+fn warnings_banner<'a>(warnings: &[String], palette: Palette) -> Element<'a, Message> {
+    let mut col = column![
+        text("Device Warnings")
+            .font(font_ui(Weight::Semibold))
+            .size(12)
+            .color(palette.status_warn),
+    ]
+    .spacing(4);
+
+    for warning in warnings {
+        col = col.push(
+            text(warning.clone())
+                .font(font_ui(Weight::Normal))
+                .size(12)
+                .color(palette.text_secondary),
+        );
+    }
+
+    container(col)
+        .width(Length::Fill)
+        .padding(Padding::from([10, 14]))
+        .style(permission_banner_style(palette))
+        .into()
+}
+
+fn dpi_section<'a>(dpi: &DpiSectionView, palette: Palette) -> Element<'a, Message> {
+    let mut header = column![
+        text("DPI")
+            .font(font_display(Weight::Semibold))
+            .size(15)
+            .color(palette.text_primary),
+    ]
+    .spacing(3);
+
+    if let Some(subtitle) = &dpi.subtitle {
+        header = header.push(
+            text(subtitle.clone())
+                .font(font_ui(Weight::Normal))
+                .size(12)
+                .color(palette.text_secondary),
+        );
+    }
+
+    let card_body: Element<'a, Message> = if let Some(current) = dpi.current {
+        let mut inner = column![].spacing(14).width(Length::Fill);
+
+        let mut top_row = row![
+            text("Active DPI")
+                .font(font_ui(Weight::Medium))
+                .size(13)
+                .color(palette.text_primary),
+            text("Active")
+                .font(font_ui(Weight::Medium))
+                .size(11)
+                .color(palette.accent),
+            Space::new().width(Length::Fill),
+            text(format!("{current} DPI"))
+                .font(font_mono(Weight::Semibold))
+                .size(20)
+                .color(palette.text_primary),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        if let Some(default_dpi) = dpi.default {
+            top_row = top_row.push(
+                text(format!("· Default: {default_dpi} DPI"))
+                    .font(font_mono(Weight::Normal))
+                    .size(12)
+                    .color(palette.text_muted),
+            );
+        }
+        inner = inner.push(top_row);
+
+        if let Some(range) = &dpi.range {
+            inner = inner.push(dpi_progress_bar(
+                range.min,
+                range.max,
+                range.fill_ratio,
+                palette,
+            ));
+        }
+
+        container(inner)
+            .width(Length::Fill)
+            .padding(Padding::from([16, 18]))
+            .style(section_card_style(palette, true))
+            .into()
+    } else {
+        container(
+            text("DPI telemetry is not reported by this device.")
+                .font(font_ui(Weight::Normal))
+                .size(13)
+                .color(palette.text_secondary),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([16, 18]))
+        .style(section_card_style(palette, false))
+        .into()
+    };
+
+    let mut section = column![header, card_body].spacing(12).width(Length::Fill);
+
+    if !dpi.presets.is_empty() {
+        let mut grid = column![].spacing(8).width(Length::Fill);
+        for chunk in dpi.presets.chunks(4) {
+            let mut tile_row = row![].spacing(8).width(Length::Fill);
+            for preset in chunk {
+                tile_row = tile_row.push(read_only_tile(
+                    format!("{} DPI", preset.dpi),
+                    preset.is_active,
+                    palette,
+                ));
+            }
+            for _ in 0..4usize.saturating_sub(chunk.len()) {
+                tile_row = tile_row.push(Space::new().width(Length::FillPortion(1)));
+            }
+            grid = grid.push(tile_row);
+        }
+        section = section.push(grid);
+    }
+
+    section.into()
+}
+
+fn dpi_progress_bar<'a>(min: u16, max: u16, ratio: f32, palette: Palette) -> Element<'a, Message> {
+    let clamped = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled_units = (clamped * 1000.0).round() as u16;
+    let remaining_units = 1000u16.saturating_sub(filled_units);
+
+    let mut bar_row = row![].width(Length::Fill).height(Length::Fixed(8.0));
+    if filled_units > 0 {
+        bar_row = bar_row.push(
+            container(Space::new())
+                .width(Length::FillPortion(filled_units))
+                .height(Length::Fill)
+                .style(dpi_fill_style(palette)),
+        );
+    }
+    if remaining_units > 0 {
+        bar_row = bar_row.push(
+            Space::new()
+                .width(Length::FillPortion(remaining_units))
+                .height(Length::Fill),
+        );
+    }
+
+    let track = container(bar_row)
+        .width(Length::Fill)
+        .height(Length::Fixed(8.0))
+        .clip(true)
+        .style(dpi_track_style(palette));
+
+    let bounds = row![
+        text(format!("{min} DPI"))
+            .font(font_mono(Weight::Normal))
+            .size(11)
+            .color(palette.text_muted),
+        Space::new().width(Length::Fill),
+        text(format!("{max} DPI"))
+            .font(font_mono(Weight::Normal))
+            .size(11)
+            .color(palette.text_muted),
+    ];
+
+    column![track, bounds].spacing(6).width(Length::Fill).into()
+}
+
+fn polling_section<'a>(polling: &PollingSectionView, palette: Palette) -> Element<'a, Message> {
+    let header = text("Polling Rate")
+        .font(font_display(Weight::Semibold))
+        .size(15)
+        .color(palette.text_primary);
+
+    let body: Element<'a, Message> = if !polling.supported.is_empty() {
+        let cols = if polling.supported.len() <= 4 { 2 } else { 4 };
+        let mut grid = column![].spacing(8).width(Length::Fill);
+        for chunk in polling.supported.chunks(cols) {
+            let mut tile_row = row![].spacing(8).width(Length::Fill);
+            for item in chunk {
+                tile_row = tile_row.push(read_only_tile(
+                    format!("{} Hz", item.hz),
+                    item.is_active,
+                    palette,
+                ));
+            }
+            for _ in 0..cols.saturating_sub(chunk.len()) {
+                tile_row = tile_row.push(Space::new().width(Length::FillPortion(1)));
+            }
+            grid = grid.push(tile_row);
+        }
+        container(grid).max_width(420).width(Length::Fill).into()
+    } else if let Some(hz) = polling.current_hz {
+        container(read_only_tile(format!("{hz} Hz"), true, palette))
+            .max_width(200)
+            .width(Length::Fill)
+            .into()
+    } else {
+        container(
+            text("Polling rate is not reported by this device.")
+                .font(font_ui(Weight::Normal))
+                .size(13)
+                .color(palette.text_secondary),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([16, 18]))
+        .style(section_card_style(palette, false))
+        .into()
+    };
+
+    column![header, body].spacing(12).width(Length::Fill).into()
+}
+
+fn read_only_tile<'a>(label: String, active: bool, palette: Palette) -> Element<'a, Message> {
+    container(
+        text(label)
+            .font(font_mono(if active {
+                Weight::Semibold
+            } else {
+                Weight::Normal
+            }))
+            .size(13)
+            .wrapping(Wrapping::None),
+    )
+    .width(Length::FillPortion(1))
+    .padding(Padding::from([10, 12]))
+    .center_x(Length::FillPortion(1))
+    .style(read_only_tile_style(palette, active))
+    .into()
+}
+
+fn right_inspector<'a>(
+    model: &MouseDetailModel,
+    inspection: &'a InspectionState,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let mut col = column![
+        column![
+            text("Hardware Inspector")
+                .font(font_display(Weight::Semibold))
+                .size(14)
+                .color(palette.text_primary),
+            text("Read-only telemetry from inspect")
+                .font(font_ui(Weight::Normal))
+                .size(12)
+                .color(palette.text_muted),
+        ]
+        .spacing(2),
+    ]
+    .spacing(16)
+    .width(Length::Fill);
+
+    match inspection {
+        InspectionState::Loading => {
+            col = col.push(horizontal_rule(palette.border));
+            col = col.push(
+                text("Waiting for telemetry…")
+                    .font(font_ui(Weight::Normal))
+                    .size(12)
+                    .color(palette.text_secondary),
+            );
+            col = col.push(horizontal_rule(palette.border));
+            col = col.push(inspector_device_info(model, palette));
+        }
+        InspectionState::Error(_) => {
+            col = col.push(horizontal_rule(palette.border));
+            col = col.push(
+                text("Inspection unavailable")
+                    .font(font_ui(Weight::Normal))
+                    .size(12)
+                    .color(palette.text_secondary),
+            );
+            col = col.push(horizontal_rule(palette.border));
+            col = col.push(inspector_device_info(model, palette));
+        }
+        InspectionState::Loaded(_) => {
+            if let Some(bat) = &model.battery {
+                col = col.push(horizontal_rule(palette.border));
+                let mut bat_col = column![
+                    inspector_section_title("BATTERY", palette),
+                    text(bat.detail_label.clone())
+                        .font(font_mono(Weight::Medium))
+                        .size(13)
+                        .color(battery_color(bat.severity, palette)),
+                ]
+                .spacing(6);
+                if let Some(level) = &bat.level_label {
+                    bat_col = bat_col.push(inspector_kv("Level", level.clone(), palette, false));
+                }
+                col = col.push(bat_col);
+            }
+
+            if let Some(profile) = &model.profile {
+                col = col.push(horizontal_rule(palette.border));
+                let mut prof_col =
+                    column![inspector_section_title("ON-BOARD PROFILE", palette)].spacing(6);
+                if let Some(slot) = &profile.slot_label {
+                    prof_col =
+                        prof_col.push(inspector_kv("Active Slot", slot.clone(), palette, true));
+                }
+                if let Some(name) = &profile.name {
+                    prof_col = prof_col.push(inspector_kv("Name", name.clone(), palette, false));
+                }
+                if let Some(mode) = &profile.mode_label {
+                    prof_col = prof_col.push(inspector_kv("Mode", mode.clone(), palette, false));
+                }
+                col = col.push(prof_col);
+            }
+
+            if !model.firmware_rows.is_empty() {
+                col = col.push(horizontal_rule(palette.border));
+                let mut fw_col = column![inspector_section_title("FIRMWARE", palette)].spacing(6);
+                for row_item in &model.firmware_rows {
+                    fw_col = fw_col.push(inspector_kv(
+                        &row_item.entity_label,
+                        row_item.version_label.clone(),
+                        palette,
+                        true,
+                    ));
+                }
+                col = col.push(fw_col);
+            }
+
+            col = col.push(horizontal_rule(palette.border));
+            col = col.push(inspector_device_info(model, palette));
+
+            col = col.push(horizontal_rule(palette.border));
+            let mut cap_col = column![inspector_section_title("CAPABILITIES", palette)].spacing(5);
+            if model.capabilities.is_empty() {
+                cap_col = cap_col.push(
+                    text("None reported")
+                        .font(font_ui(Weight::Normal))
+                        .size(12)
+                        .color(palette.text_muted),
+                );
+            } else {
+                for cap in &model.capabilities {
+                    cap_col = cap_col.push(
+                        text(cap.clone())
+                            .font(font_ui(Weight::Normal))
+                            .size(12)
+                            .color(palette.text_secondary),
+                    );
+                }
+            }
+            col = col.push(cap_col);
+
+            if !model.warnings.is_empty() {
+                col = col.push(horizontal_rule(palette.border));
+                let mut warn_col = column![inspector_section_title("WARNINGS", palette)].spacing(5);
+                for warning in &model.warnings {
+                    warn_col = warn_col.push(
+                        text(warning.clone())
+                            .font(font_ui(Weight::Normal))
+                            .size(12)
+                            .color(palette.status_warn),
+                    );
+                }
+                col = col.push(warn_col);
+            }
+        }
+    }
+
+    let content = scrollable(
+        container(col)
+            .width(Length::Fill)
+            .padding(Padding::from([18, 18])),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(content)
+        .width(Length::Fixed(INSPECTOR_WIDTH))
+        .height(Length::Fill)
+        .style(inspector_container_style(palette))
+        .into()
+}
+
+fn inspector_section_title<'a>(title: &'a str, palette: Palette) -> Element<'a, Message> {
+    text(title)
+        .font(font_ui(Weight::Semibold))
+        .size(11)
+        .color(palette.text_muted)
+        .into()
+}
+
+fn inspector_kv<'a>(
+    label: &str,
+    value: String,
+    palette: Palette,
+    mono: bool,
+) -> Element<'a, Message> {
+    row![
+        text(label.to_owned())
+            .font(font_ui(Weight::Normal))
+            .size(12)
+            .color(palette.text_secondary),
+        Space::new().width(Length::Fill),
+        text(value)
+            .font(if mono {
+                font_mono(Weight::Normal)
+            } else {
+                font_ui(Weight::Medium)
+            })
+            .size(12)
+            .color(palette.text_primary),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn inspector_device_info<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, Message> {
+    let mut info_col = column![inspector_section_title("DEVICE INFO", palette)].spacing(6);
+    if let Some(vendor) = &model.device_info.manufacturer {
+        info_col = info_col.push(inspector_kv("Vendor", vendor.clone(), palette, false));
+    }
+    info_col = info_col.push(inspector_kv(
+        "Protocol",
+        model.device_info.protocol_detailed.clone(),
+        palette,
+        false,
+    ));
+    info_col = info_col.push(inspector_kv(
+        "VID:PID",
+        model.device_info.vid_pid.clone(),
+        palette,
+        true,
+    ));
+    if let Some(slot) = &model.device_info.slot_label {
+        info_col = info_col.push(inspector_kv("Receiver", slot.clone(), palette, true));
+    }
+    info_col = info_col.push(inspector_kv(
+        "Path",
+        model.device_info.path.clone(),
+        palette,
+        true,
+    ));
+    info_col.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ActiveScreen, AppState, DiscoveryState, InspectionState};
+    use crate::assets::HardwarePhoto;
+    use crate::model::{DeviceCardModel, DeviceMediaKind};
+    use crate::theme::ThemeMode;
+    use hidra_core::capabilities::{
+        BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
+        DeviceTelemetry, DpiTelemetry, FirmwareComponent, FirmwareEntityType, FirmwareInfo,
+        InspectedDevice, ProfileMode, ProfileSummary,
+    };
+    use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice, ProbeWarning};
+    use rstest::rstest;
+
+    fn sample_cards() -> Vec<DeviceCardModel> {
+        vec![
+            DeviceCardModel {
+                id: "mouse:1".to_owned(),
+                name: "Aero Pro Wireless".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                protocol: DeviceProtocol::Vendor {
+                    name: "VendorProto".to_owned(),
+                    version: Some("VendorProto 4.5".to_owned()),
+                },
+                device_type: Some(DeviceType::Mouse),
+                slot: Some(1),
+                path: "/dev/hidraw0".to_owned(),
+                media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
+            },
+            DeviceCardModel {
+                id: "mouse:2".to_owned(),
+                name: "Travel Mouse".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x5679,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Mouse),
+                slot: None,
+                path: "/dev/hidraw1".to_owned(),
+                media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
+            },
+            DeviceCardModel {
+                id: "kbd:1".to_owned(),
+                name: "Mechanical Keyboard".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x5680,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Keyboard),
+                slot: None,
+                path: "/dev/hidraw2".to_owned(),
+                media_kind: DeviceMediaKind::Photo(HardwarePhoto::Keyboard),
+            },
+        ]
+    }
+
+    fn full_inspection() -> DeviceInspection {
+        DeviceInspection {
+            device: InspectedDevice::Hid(HidDevice {
+                id: "mouse:1".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                model: "Aero Pro Wireless".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                protocol: DeviceProtocol::Vendor {
+                    name: "VendorProto".to_owned(),
+                    version: Some("VendorProto 4.5".to_owned()),
+                },
+                device_type: Some(DeviceType::Mouse),
+                slot: Some(1),
+                path: "/dev/hidraw0".to_owned(),
+                warning: None,
+            }),
+            capabilities: vec![
+                DeviceCapability::Battery,
+                DeviceCapability::Firmware,
+                DeviceCapability::Dpi {
+                    min: Some(100),
+                    max: Some(25600),
+                    step: Some(50),
+                    presets: vec![400, 800, 1600, 3200],
+                },
+                DeviceCapability::PollingRate {
+                    supported_hz: vec![125, 250, 500, 1000],
+                },
+                DeviceCapability::OnboardProfiles {
+                    slot_count: Some(4),
+                },
+                DeviceCapability::ButtonMapping,
+            ],
+            telemetry: DeviceTelemetry {
+                battery: Some(BatteryStatus {
+                    percentage: Some(84),
+                    level: Some(BatteryLevel::Good),
+                    charging_state: BatteryChargeState::Discharging,
+                }),
+                firmware: Some(FirmwareInfo {
+                    components: vec![
+                        FirmwareComponent {
+                            entity_type: FirmwareEntityType::Main,
+                            prefix: Some("MPK".to_owned()),
+                            version: "24.1.15".to_owned(),
+                        },
+                        FirmwareComponent {
+                            entity_type: FirmwareEntityType::OpticalSensor,
+                            prefix: None,
+                            version: "1.0.2".to_owned(),
+                        },
+                    ],
+                }),
+                dpi: Some(DpiTelemetry {
+                    current: 1600,
+                    default: Some(800),
+                }),
+                polling_rate_hz: Some(1000),
+                profile: Some(ProfileSummary {
+                    active_slot: Some(1),
+                    name: Some("Default".to_owned()),
+                    mode: Some(ProfileMode::Onboard),
+                }),
+            },
+            warnings: vec![ProbeWarning::ProbeTimeout],
+        }
+    }
+
+    fn generic_inspection() -> DeviceInspection {
+        DeviceInspection {
+            device: InspectedDevice::Hid(HidDevice {
+                id: "mouse:2".to_owned(),
+                manufacturer: "Acme".to_owned(),
+                model: "Travel Mouse".to_owned(),
+                vendor_id: 0x1234,
+                product_id: 0x5679,
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Mouse),
+                slot: None,
+                path: "/dev/hidraw1".to_owned(),
+                warning: None,
+            }),
+            capabilities: vec![],
+            telemetry: DeviceTelemetry::default(),
+            warnings: vec![],
+        }
+    }
+
+    #[rstest]
+    #[case(ThemeMode::Dark)]
+    #[case(ThemeMode::Light)]
+    fn test_view_renders_all_inspection_states_in_dark_and_light(#[case] theme: ThemeMode) {
+        let mut state = AppState::initial_state();
+        state.theme = theme;
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_cards(),
+            has_permission_denied: false,
+        };
+
+        let states = [
+            ("mouse:1", InspectionState::Loading),
+            (
+                "mouse:1",
+                InspectionState::Loaded(Box::new(full_inspection())),
+            ),
+            (
+                "mouse:2",
+                InspectionState::Loaded(Box::new(generic_inspection())),
+            ),
+            (
+                "mouse:1",
+                InspectionState::Error("Device disconnected".to_owned()),
+            ),
+        ];
+
+        for (device_id, inspection) in &states {
+            let _el = view(&state, device_id, inspection);
+        }
+    }
+
+    #[test]
+    fn test_app_view_dispatches_to_mouse_detail() {
+        let mut state = AppState::initial_state();
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_cards(),
+            has_permission_denied: false,
+        };
+        state.screen = ActiveScreen::MouseDetail {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            inspection: InspectionState::Loaded(Box::new(full_inspection())),
+        };
+
+        let _el = state.view();
+    }
+
+    #[test]
+    fn test_stage_header_left_slot_fills_available_width_without_squeezing_tabs() {
+        let mut long_insp = full_inspection();
+        if let InspectedDevice::Hid(ref mut dev) = long_insp.device {
+            dev.model = "Ultra Long Wireless Gaming Mouse Pro Max Edition v2".to_owned();
+        }
+        let model = MouseDetailModel::from_inspection(&long_insp);
+        let left = stage_header_identity(&model, ThemeMode::Dark.palette());
+        assert_eq!(left.as_widget().size().width, Length::Fill);
+    }
+}
