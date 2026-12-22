@@ -105,16 +105,6 @@ fn left_rail<'a>(
     model: &MouseDetailModel,
     palette: Palette,
 ) -> Element<'a, Message> {
-    let home_btn = button(text("←  Home (Hub)").font(font_ui(Weight::Medium)).size(13))
-        .width(Length::Fill)
-        .padding(Padding::from([9, 12]))
-        .style(rail_item_style(palette, false))
-        .on_press(Message::NavigateHome);
-
-    let top_section = container(home_btn)
-        .width(Length::Fill)
-        .padding(Padding::from([12, 12]));
-
     let mut device_list = column![
         text("CONNECTED PERIPHERALS")
             .font(font_ui(Weight::Semibold))
@@ -185,15 +175,9 @@ fn left_rail<'a>(
         .padding(Padding::from([12, 14]));
 
     container(
-        column![
-            top_section,
-            horizontal_rule(palette.border),
-            list_scroll,
-            horizontal_rule(palette.border),
-            footer,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill),
+        column![list_scroll, horizontal_rule(palette.border), footer]
+            .width(Length::Fill)
+            .height(Length::Fill),
     )
     .width(Length::Fixed(RAIL_WIDTH))
     .height(Length::Fill)
