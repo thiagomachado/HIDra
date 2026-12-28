@@ -50,10 +50,7 @@ pub struct ApplyResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
     CommitFailed(String),
-    RefreshFailed {
-        message: String,
-        notes: Vec<String>,
-    },
+    RefreshFailed { message: String, notes: Vec<String> },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -581,12 +578,13 @@ fn apply_change_via_service(
         std::slice::from_ref(change),
     )
     .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
-    let inspection = service
-        .inspect(&report.device_id)
-        .map_err(|err| ApplyError::RefreshFailed {
-            message: format!("Change applied, but failed to refresh device telemetry: {err}"),
-            notes: report.notes.clone(),
-        })?;
+    let inspection =
+        service
+            .inspect(&report.device_id)
+            .map_err(|err| ApplyError::RefreshFailed {
+                message: format!("Change applied, but failed to refresh device telemetry: {err}"),
+                notes: report.notes.clone(),
+            })?;
     Ok(ApplyResult {
         inspection: Box::new(inspection),
         notes: report.notes,
@@ -1251,9 +1249,11 @@ mod tests {
             default: Some(800),
         });
         inspection.telemetry.polling_rate_hz = Some(1000);
-        inspection.capabilities.push(DeviceCapability::OnboardProfiles {
-            slot_count: Some(2),
-        });
+        inspection
+            .capabilities
+            .push(DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            });
         inspection.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
             active_slot: Some(1),
             name: Some("Default".to_owned()),
@@ -1301,11 +1301,7 @@ mod tests {
         assert!(released);
         assert_eq!(
             pending,
-            Some((
-                "mouse:1".to_owned(),
-                2,
-                ConfigChange::SetDpi { dpi: 2400 },
-            ))
+            Some(("mouse:1".to_owned(), 2, ConfigChange::SetDpi { dpi: 2400 },))
         );
         assert!(state.is_applying());
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
@@ -1369,9 +1365,11 @@ mod tests {
         assert!(state.apply_message(Message::SetDpi(800)));
 
         let mut updated = sample_inspection("mouse:1");
-        updated.capabilities.push(DeviceCapability::OnboardProfiles {
-            slot_count: Some(2),
-        });
+        updated
+            .capabilities
+            .push(DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            });
         updated.telemetry.dpi = Some(hidra_core::capabilities::DpiTelemetry {
             current: 800,
             default: Some(800),
@@ -1624,8 +1622,8 @@ mod tests {
             device_id: "mouse:1".to_owned(),
             request_id: 2,
             result: Err(ApplyError::RefreshFailed {
-                message: "Change applied, but failed to refresh device telemetry: timeout"
-                    .to_owned(),
+                message:
+                    "Change applied, but failed to refresh device telemetry: timeout".to_owned(),
                 notes: vec!["onboard note".to_owned()],
             }),
         }));
