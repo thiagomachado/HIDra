@@ -534,9 +534,16 @@ fn apply_change_via_service(
         CommitError::Ipc(err) => err.to_string(),
         CommitError::Backup(err) => err.to_string(),
     })?;
-    let inspection = service
-        .inspect(&report.device_id)
-        .map_err(|err| err.to_string())?;
+    let inspection = service.inspect(&report.device_id).map_err(|err| {
+        let mut msg = format!(
+            "Change applied, but failed to refresh device telemetry: {err}"
+        );
+        if !report.notes.is_empty() {
+            msg.push('\n');
+            msg.push_str(&report.notes.join("\n"));
+        }
+        msg
+    })?;
     Ok(ApplyResult {
         inspection: Box::new(inspection),
         notes: report.notes,
@@ -1493,6 +1500,11 @@ mod tests {
             &ConfigChange::SetDpi { dpi: 800 },
         )
         .expect_err("follow-up inspect failure should return Err");
+        assert!(
+            err.contains("Change applied, but failed to refresh device telemetry"),
+            "unexpected error: {err}"
+        );
         assert!(err.contains("inspect timeout"), "unexpected error: {err}");
+        assert!(err.contains("onboard note"), "unexpected error: {err}");
     }
 }

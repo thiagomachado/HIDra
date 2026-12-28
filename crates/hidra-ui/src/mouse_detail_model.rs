@@ -45,6 +45,18 @@ pub struct DpiSectionView {
     pub editable: bool,
 }
 
+impl DpiSectionView {
+    /// Returns `true` when the device exposes a continuous DPI range that accepts slider writes.
+    pub fn supports_slider(&self) -> bool {
+        self.editable
+            && self.presets.is_empty()
+            && self
+                .range
+                .as_ref()
+                .is_some_and(|range| range.max > range.min)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollingRateItem {
     pub hz: u16,
@@ -703,6 +715,7 @@ mod tests {
 
         assert!(model.dpi.editable);
         assert_eq!(model.dpi.current, Some(1600));
+        assert!(!model.dpi.supports_slider());
         assert_eq!(model.dpi.default, Some(800));
         let range = model.dpi.range.expect("DPI range should be populated");
         assert_eq!(range.min, 100);
@@ -847,9 +860,10 @@ mod tests {
         };
 
         let model = MouseDetailModel::from_inspection(&inspection);
-        let range = model.dpi.range.expect("range should exist");
+        let range = model.dpi.range.as_ref().expect("range should exist");
         assert!(!range.fill_ratio.is_nan());
         assert!((range.fill_ratio - expected_ratio).abs() < 1e-5);
+        assert_eq!(model.dpi.supports_slider(), max > min);
     }
 
     #[test]
