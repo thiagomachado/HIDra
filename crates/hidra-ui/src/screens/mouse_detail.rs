@@ -1102,6 +1102,7 @@ mod tests {
             device_id: "mouse:1".to_owned(),
             request_id: 1,
             inspection: InspectionState::Loaded(Box::new(full_inspection())),
+            edit: crate::app::DetailEditState::default(),
         };
 
         let _el = state.view();
