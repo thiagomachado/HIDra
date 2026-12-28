@@ -619,7 +619,7 @@ fn dpi_section<'a>(
         inner = inner.push(top_row);
 
         if let Some(range) = &dpi.range {
-            if dpi.editable && !is_busy && range.max > range.min {
+            if dpi.supports_slider() && !is_busy {
                 let step = range.step.filter(|&s| s > 0).unwrap_or(1);
                 let clamped = display_dpi.clamp(range.min, range.max);
                 let dpi_slider = slider(
