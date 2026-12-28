@@ -774,5 +774,42 @@ mod tests {
 
         let fill = dpi_fill_style(palette)(&theme);
         assert_eq!(fill.background, Some(palette.accent.into()));
+
+        let err_banner = error_banner_style(palette)(&theme);
+        assert_eq!(err_banner.background, Some(palette.surface_1.into()));
+        assert_eq!(err_banner.border.color, palette.status_err);
+        assert_eq!(err_banner.border.width, 1.0);
+
+        let opt_active = option_tile_button_style(palette, true)(&theme, button::Status::Active);
+        assert_eq!(opt_active.background, Some(palette.surface_2.into()));
+        assert_eq!(opt_active.border.color, palette.accent);
+        assert_eq!(opt_active.text_color, palette.accent);
+
+        let opt_active_disabled =
+            option_tile_button_style(palette, true)(&theme, button::Status::Disabled);
+        assert_eq!(opt_active_disabled.text_color.a, 1.0);
+
+        let opt_inactive = option_tile_button_style(palette, false)(&theme, button::Status::Active);
+        assert_eq!(opt_inactive.background, Some(palette.surface_1.into()));
+        assert_eq!(opt_inactive.border.color, palette.border);
+
+        let opt_hover = option_tile_button_style(palette, false)(&theme, button::Status::Hovered);
+        assert_eq!(opt_hover.border.color, palette.accent);
+        assert_eq!(opt_hover.text_color, palette.text_primary);
+
+        let opt_disabled =
+            option_tile_button_style(palette, false)(&theme, button::Status::Disabled);
+        assert!(opt_disabled.text_color.a < 1.0);
+
+        let slider_active = dpi_slider_style(palette)(&theme, slider::Status::Active);
+        assert_eq!(slider_active.rail.backgrounds.0, palette.accent.into());
+        assert_eq!(slider_active.rail.backgrounds.1, palette.surface_2.into());
+        assert_eq!(slider_active.handle.background, palette.accent.into());
+
+        let slider_hovered = dpi_slider_style(palette)(&theme, slider::Status::Hovered);
+        assert_eq!(
+            slider_hovered.handle.background,
+            palette.text_primary.into()
+        );
     }
 }
