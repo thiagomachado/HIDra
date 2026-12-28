@@ -26,7 +26,7 @@ sudo make uninstall-daemon
 
 ## Usage
 
-Launch the desktop UI (Home Dashboard listing connected devices and read-only Mouse Detail view):
+Launch the desktop UI (Home Dashboard listing connected devices and Mouse Detail view with live DPI, polling rate, and profile mode controls):
 
 ```bash
 ./target/release/hidra-ui

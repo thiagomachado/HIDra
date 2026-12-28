@@ -11,9 +11,7 @@ use hidra_core::backend::{HidBackend, NonHidBackend};
 use hidra_core::backup::{BackupStore, FsBackupStore, RestoreSource};
 use hidra_core::capabilities::{InspectedDevice, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
-use hidra_core::session::{
-    BackupListReport, ConfigChange, RestoreReport, resolve_button_spec,
-};
+use hidra_core::session::{BackupListReport, ConfigChange, RestoreReport, resolve_button_spec};
 #[cfg(test)]
 use hidra_ipc::LocalHidraServiceRef;
 use hidra_ipc::{CommitError, HidraService, IpcError};

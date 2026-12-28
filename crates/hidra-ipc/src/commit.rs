@@ -36,13 +36,13 @@ mod tests {
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
+    use hidra_core::DeviceConfigFile;
     use hidra_core::backup::{
         BackupEntry, BackupError, BackupStore, DeviceSnapshot, MemoryBackupStore,
         SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
     };
     use hidra_core::capabilities::DeviceInspection;
     use hidra_core::session::{ButtonListReport, CapturedDeviceSnapshot, ConfigChange};
-    use hidra_core::DeviceConfigFile;
 
     use super::*;
     use crate::protocol::{ApplyChangesOutcome, RestoreSnapshotOutcome};

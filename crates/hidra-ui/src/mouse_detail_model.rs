@@ -455,10 +455,7 @@ fn build_profile(
     }
 
     let supports_profile_mode = has_onboard_profiles
-        && matches!(
-            summary.mode,
-            Some(ProfileMode::Onboard | ProfileMode::Host)
-        );
+        && matches!(summary.mode, Some(ProfileMode::Onboard | ProfileMode::Host));
 
     Some(ProfileView {
         slot_label,

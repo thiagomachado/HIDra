@@ -623,15 +623,12 @@ fn dpi_section<'a>(
                 let step = range.step.filter(|&s| s > 0).unwrap_or(1);
                 let aligned_max = range.min + ((range.max - range.min) / step) * step;
                 let clamped = display_dpi.clamp(range.min, aligned_max);
-                let dpi_slider = slider(
-                    range.min..=aligned_max,
-                    clamped,
-                    Message::DpiSliderChanged,
-                )
-                .step(step)
-                .on_release(Message::DpiSliderReleased)
-                .width(Length::Fill)
-                .style(dpi_slider_style(palette));
+                let dpi_slider =
+                    slider(range.min..=aligned_max, clamped, Message::DpiSliderChanged)
+                        .step(step)
+                        .on_release(Message::DpiSliderReleased)
+                        .width(Length::Fill)
+                        .style(dpi_slider_style(palette));
 
                 let bounds = row![
                     text(format!("{} DPI", range.min))
@@ -1013,7 +1010,9 @@ fn profile_mode_toggle<'a>(
     )
     .padding(Padding::from([5, 10]))
     .style(segmented_tab_style(palette, is_onboard))
-    .on_press_maybe((!is_busy && !is_onboard).then_some(Message::SetProfileMode(ProfileMode::Onboard)));
+    .on_press_maybe(
+        (!is_busy && !is_onboard).then_some(Message::SetProfileMode(ProfileMode::Onboard)),
+    );
 
     let host_btn = button(
         text("Host")
