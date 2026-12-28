@@ -47,11 +47,21 @@ pub struct ApplyResult {
     pub notes: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyError {
+    CommitFailed(String),
+    RefreshFailed {
+        message: String,
+        notes: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetailEditState {
     pub is_applying: bool,
     pub dpi_draft: Option<u16>,
     pub feedback: Option<ActionFeedback>,
+    pub previous_inspection: Option<Box<DeviceInspection>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +96,7 @@ pub enum Message {
     ApplyChangeFinished {
         device_id: String,
         request_id: u64,
-        result: Result<ApplyResult, String>,
+        result: Result<ApplyResult, ApplyError>,
     },
     DismissFeedback,
 }
@@ -181,7 +191,7 @@ impl AppState {
         let ActiveScreen::MouseDetail {
             device_id,
             request_id,
-            inspection: InspectionState::Loaded(_),
+            inspection: InspectionState::Loaded(data),
             edit,
         } = &mut self.screen
         else {
@@ -193,6 +203,8 @@ impl AppState {
         self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
         let next_req_id = self.next_inspection_request_id;
         *request_id = next_req_id;
+        edit.previous_inspection = Some(data.clone());
+        apply_optimistic_change(data, &change);
         edit.is_applying = true;
         edit.dpi_draft = None;
         edit.feedback = None;
@@ -407,6 +419,7 @@ impl AppState {
                 }
                 edit.is_applying = false;
                 edit.dpi_draft = None;
+                let previous = edit.previous_inspection.take();
                 match result {
                     Ok(apply_result) => {
                         *inspection = InspectionState::Loaded(apply_result.inspection);
@@ -419,10 +432,21 @@ impl AppState {
                             })
                         };
                     }
-                    Err(err) => {
+                    Err(ApplyError::CommitFailed(err)) => {
+                        if let Some(prev) = previous {
+                            *inspection = InspectionState::Loaded(prev);
+                        }
                         edit.feedback = Some(ActionFeedback {
                             kind: ActionFeedbackKind::Error,
                             messages: vec![err],
+                        });
+                    }
+                    Err(ApplyError::RefreshFailed { message, notes }) => {
+                        let mut messages = vec![message];
+                        messages.extend(notes);
+                        edit.feedback = Some(ActionFeedback {
+                            kind: ActionFeedbackKind::Info,
+                            messages,
                         });
                     }
                 }
@@ -518,32 +542,49 @@ fn inspect_via_service(
     service.inspect(device_id).map_err(|err| err.to_string())
 }
 
+fn apply_optimistic_change(data: &mut DeviceInspection, change: &ConfigChange) {
+    match change {
+        ConfigChange::SetDpi { dpi } => {
+            if let Some(telemetry) = &mut data.telemetry.dpi {
+                telemetry.current = *dpi;
+            }
+        }
+        ConfigChange::SetPollingRate { hz } => {
+            data.telemetry.polling_rate_hz = Some(*hz);
+        }
+        ConfigChange::SetProfileMode { mode } => {
+            if let Some(profile) = &mut data.telemetry.profile {
+                profile.mode = Some(*mode);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_change_via_service(
     service: &dyn HidraService,
     backup_store: &dyn BackupStore,
     device_id: &str,
     change: &ConfigChange,
-) -> Result<ApplyResult, String> {
+) -> Result<ApplyResult, ApplyError> {
     let report = hidra_ipc::commit_device_changes(
         service,
         backup_store,
         device_id,
         std::slice::from_ref(change),
     )
-    .map_err(|err| match err {
-        CommitError::Ipc(err) => err.to_string(),
-        CommitError::Backup(err) => err.to_string(),
+    .map_err(|err| {
+        ApplyError::CommitFailed(match err {
+            CommitError::Ipc(err) => err.to_string(),
+            CommitError::Backup(err) => err.to_string(),
+        })
     })?;
-    let inspection = service.inspect(&report.device_id).map_err(|err| {
-        let mut msg = format!(
-            "Change applied, but failed to refresh device telemetry: {err}"
-        );
-        if !report.notes.is_empty() {
-            msg.push('\n');
-            msg.push_str(&report.notes.join("\n"));
-        }
-        msg
-    })?;
+    let inspection = service
+        .inspect(&report.device_id)
+        .map_err(|err| ApplyError::RefreshFailed {
+            message: format!("Change applied, but failed to refresh device telemetry: {err}"),
+            notes: report.notes.clone(),
+        })?;
     Ok(ApplyResult {
         inspection: Box::new(inspection),
         notes: report.notes,
@@ -589,14 +630,18 @@ async fn run_inspection(device_id: String, request_id: u64) -> Message {
 async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChange) -> Message {
     let target = device_id.clone();
     let result = match tokio::task::spawn_blocking(move || {
-        let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
-        let backup_store = FsBackupStore::open_default().map_err(|err| err.to_string())?;
+        let service = hidra_ipc::resolve_service(false)
+            .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
+        let backup_store = FsBackupStore::open_default()
+            .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
         apply_change_via_service(service.as_ref(), &backup_store, &target, &change)
     })
     .await
     {
         Ok(result) => result,
-        Err(join_err) => Err(format!("Apply task failed: {join_err}")),
+        Err(join_err) => Err(ApplyError::CommitFailed(format!(
+            "Apply task failed: {join_err}"
+        ))),
     };
     Message::ApplyChangeFinished {
         device_id,
@@ -1353,7 +1398,7 @@ mod tests {
         assert!(state.apply_message(Message::ApplyChangeFinished {
             device_id: "mouse:1".to_owned(),
             request_id: 2,
-            result: Err("write failed".to_owned()),
+            result: Err(ApplyError::CommitFailed("write failed".to_owned())),
         }));
 
         assert!(!state.is_applying());
@@ -1399,7 +1444,7 @@ mod tests {
         assert!(!state.apply_message(Message::ApplyChangeFinished {
             device_id: "mouse:2".to_owned(),
             request_id: 3,
-            result: Err("stale error".to_owned()),
+            result: Err(ApplyError::CommitFailed("stale error".to_owned())),
         }));
         assert_eq!(state.screen, ActiveScreen::Home);
     }
@@ -1500,11 +1545,99 @@ mod tests {
             &ConfigChange::SetDpi { dpi: 800 },
         )
         .expect_err("follow-up inspect failure should return Err");
-        assert!(
-            err.contains("Change applied, but failed to refresh device telemetry"),
-            "unexpected error: {err}"
-        );
-        assert!(err.contains("inspect timeout"), "unexpected error: {err}");
-        assert!(err.contains("onboard note"), "unexpected error: {err}");
+        match err {
+            ApplyError::RefreshFailed { message, notes } => {
+                assert!(
+                    message.contains("Change applied, but failed to refresh device telemetry"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    message.contains("inspect timeout"),
+                    "unexpected message: {message}"
+                );
+                assert_eq!(notes, vec!["onboard note"]);
+            }
+            ApplyError::CommitFailed(msg) => panic!("expected RefreshFailed, got {msg}"),
+        }
+    }
+
+    #[test]
+    fn test_optimistic_update_applies_immediately_and_keeps_value_on_refresh_failure() {
+        let mut state = loaded_detail_state();
+
+        // DPI updates immediately on SetDpi
+        assert!(state.apply_message(Message::SetDpi(800)));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            edit,
+            ..
+        } = &state.screen
+        {
+            assert_eq!(data.telemetry.dpi.as_ref().map(|d| d.current), Some(800));
+            assert!(edit.previous_inspection.is_some());
+        } else {
+            panic!("expected loaded MouseDetail");
+        }
+
+        // RefreshFailed keeps the optimistic value and shows Info feedback
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err(ApplyError::RefreshFailed {
+                message: "Change applied, but failed to refresh device telemetry: timeout"
+                    .to_owned(),
+                notes: vec!["onboard note".to_owned()],
+            }),
+        }));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            edit,
+            ..
+        } = &state.screen
+        {
+            assert_eq!(data.telemetry.dpi.as_ref().map(|d| d.current), Some(800));
+            assert!(edit.previous_inspection.is_none());
+            assert_eq!(
+                edit.feedback.as_ref().map(|f| f.kind),
+                Some(ActionFeedbackKind::Info)
+            );
+        } else {
+            panic!("expected loaded MouseDetail");
+        }
+
+        // Polling rate and profile mode also update immediately
+        assert!(state.apply_message(Message::SetPollingRate(500)));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        {
+            assert_eq!(data.telemetry.polling_rate_hz, Some(500));
+        }
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 3,
+            result: Err(ApplyError::CommitFailed("busy".to_owned())),
+        }));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        {
+            // Rolled back to 1000 Hz on commit failure
+            assert_eq!(data.telemetry.polling_rate_hz, Some(1000));
+        }
+
+        assert!(state.apply_message(Message::SetProfileMode(ProfileMode::Host)));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        {
+            assert_eq!(
+                data.telemetry.profile.as_ref().and_then(|p| p.mode),
+                Some(ProfileMode::Host)
+            );
+        }
     }
 }
