@@ -42,6 +42,19 @@ pub struct DpiSectionView {
     pub range: Option<DpiRangeView>,
     pub presets: Vec<DpiPresetItem>,
     pub subtitle: Option<String>,
+    pub editable: bool,
+}
+
+impl DpiSectionView {
+    /// Returns `true` when the device exposes a continuous DPI range that accepts slider writes.
+    pub fn supports_slider(&self) -> bool {
+        self.editable
+            && self.presets.is_empty()
+            && self
+                .range
+                .as_ref()
+                .is_some_and(|range| range.max > range.min)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +67,7 @@ pub struct PollingRateItem {
 pub struct PollingSectionView {
     pub current_hz: Option<u16>,
     pub supported: Vec<PollingRateItem>,
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +75,8 @@ pub struct ProfileView {
     pub slot_label: Option<String>,
     pub name: Option<String>,
     pub mode_label: Option<String>,
+    pub current_mode: Option<ProfileMode>,
+    pub supports_profile_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +146,7 @@ impl MouseDetailModel {
         }
     }
 
-    /// Builds a complete read-only view-model from a [`DeviceInspection`].
+    /// Builds a complete view-model from a [`DeviceInspection`].
     pub fn from_inspection(inspection: &DeviceInspection) -> Self {
         let (id, manufacturer_raw, model_raw, vendor_id, product_id, protocol, path, slot) =
             match &inspection.device {
@@ -165,6 +181,10 @@ impl MouseDetailModel {
             inspection.telemetry.polling_rate_hz,
             &inspection.capabilities,
         );
+        let has_onboard_profiles = inspection
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. }));
         let slot_count = inspection.capabilities.iter().find_map(|cap| match cap {
             DeviceCapability::OnboardProfiles { slot_count } => *slot_count,
             _ => None,
@@ -173,7 +193,7 @@ impl MouseDetailModel {
             .telemetry
             .profile
             .as_ref()
-            .and_then(|summary| build_profile(summary, slot_count));
+            .and_then(|summary| build_profile(summary, slot_count, has_onboard_profiles));
         let onboard_slot_footer = inspection
             .telemetry
             .profile
@@ -337,6 +357,7 @@ fn build_dpi_section(
             range: None,
             presets: vec![],
             subtitle: None,
+            editable: false,
         };
     };
 
@@ -379,6 +400,7 @@ fn build_dpi_section(
         range,
         presets,
         subtitle,
+        editable: true,
     }
 }
 
@@ -386,7 +408,7 @@ fn build_polling_section(
     current_hz: Option<u16>,
     capabilities: &[DeviceCapability],
 ) -> PollingSectionView {
-    let supported = capabilities
+    let supported: Vec<PollingRateItem> = capabilities
         .iter()
         .find_map(|cap| match cap {
             DeviceCapability::PollingRate { supported_hz } => Some(supported_hz.as_slice()),
@@ -400,9 +422,11 @@ fn build_polling_section(
         })
         .collect();
 
+    let editable = !supported.is_empty();
     PollingSectionView {
         current_hz,
         supported,
+        editable,
     }
 }
 
@@ -414,7 +438,11 @@ fn format_profile_mode(mode: ProfileMode) -> String {
     }
 }
 
-fn build_profile(summary: &ProfileSummary, slot_count: Option<u8>) -> Option<ProfileView> {
+fn build_profile(
+    summary: &ProfileSummary,
+    slot_count: Option<u8>,
+    has_onboard_profiles: bool,
+) -> Option<ProfileView> {
     let slot_label = summary.active_slot.map(|active| match slot_count {
         Some(total) => format!("Slot {active} / {total}"),
         None => format!("Slot {active}"),
@@ -426,10 +454,15 @@ fn build_profile(summary: &ProfileSummary, slot_count: Option<u8>) -> Option<Pro
         return None;
     }
 
+    let supports_profile_mode = has_onboard_profiles
+        && matches!(summary.mode, Some(ProfileMode::Onboard | ProfileMode::Host));
+
     Some(ProfileView {
         slot_label,
         name,
         mode_label,
+        current_mode: summary.mode,
+        supports_profile_mode,
     })
 }
 
@@ -677,7 +710,9 @@ mod tests {
         assert_eq!(battery.level_label.as_deref(), Some("Good"));
         assert_eq!(battery.severity, BatterySeverity::Ok);
 
+        assert!(model.dpi.editable);
         assert_eq!(model.dpi.current, Some(1600));
+        assert!(!model.dpi.supports_slider());
         assert_eq!(model.dpi.default, Some(800));
         let range = model.dpi.range.expect("DPI range should be populated");
         assert_eq!(range.min, 100);
@@ -707,6 +742,7 @@ mod tests {
             ]
         );
 
+        assert!(model.polling.editable);
         assert_eq!(model.polling.current_hz, Some(1000));
         assert_eq!(
             model.polling.supported,
@@ -734,6 +770,8 @@ mod tests {
         assert_eq!(profile.slot_label.as_deref(), Some("Slot 1 / 4"));
         assert_eq!(profile.name.as_deref(), Some("Default"));
         assert_eq!(profile.mode_label.as_deref(), Some("Onboard"));
+        assert_eq!(profile.current_mode, Some(ProfileMode::Onboard));
+        assert!(profile.supports_profile_mode);
         assert_eq!(model.onboard_slot_footer.as_deref(), Some("Slot 1/4"));
 
         assert_eq!(model.firmware_footer.as_deref(), Some("24.1.15"));
@@ -772,10 +810,12 @@ mod tests {
         let model = MouseDetailModel::from_inspection(&inspection);
 
         assert!(model.battery.is_none());
+        assert!(!model.dpi.editable);
         assert_eq!(model.dpi.current, None);
         assert_eq!(model.dpi.default, None);
         assert!(model.dpi.range.is_none());
         assert!(model.dpi.presets.is_empty());
+        assert!(!model.polling.editable);
         assert_eq!(model.polling.current_hz, None);
         assert!(model.polling.supported.is_empty());
         assert!(model.profile.is_none());
@@ -817,9 +857,10 @@ mod tests {
         };
 
         let model = MouseDetailModel::from_inspection(&inspection);
-        let range = model.dpi.range.expect("range should exist");
+        let range = model.dpi.range.as_ref().expect("range should exist");
         assert!(!range.fill_ratio.is_nan());
         assert!((range.fill_ratio - expected_ratio).abs() < 1e-5);
+        assert_eq!(model.dpi.supports_slider(), max > min);
     }
 
     #[test]
@@ -923,7 +964,69 @@ mod tests {
         assert_eq!(model.device_info.vid_pid, "0x1234:0x0001");
         assert_eq!(model.device_info.path, "/dev/hidraw0");
         assert!(model.battery.is_none());
+        assert!(!model.dpi.editable);
         assert_eq!(model.dpi.current, None);
         assert!(model.firmware_rows.is_empty());
+    }
+
+    #[test]
+    fn test_profile_mode_not_editable_when_unknown_or_missing() {
+        let unknown_mode = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            }],
+            telemetry: DeviceTelemetry {
+                profile: Some(ProfileSummary {
+                    active_slot: Some(1),
+                    name: None,
+                    mode: Some(ProfileMode::Unknown(9)),
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+        let model = MouseDetailModel::from_inspection(&unknown_mode);
+        let profile = model.profile.expect("profile should exist");
+        assert_eq!(profile.current_mode, Some(ProfileMode::Unknown(9)));
+        assert!(!profile.supports_profile_mode);
+
+        let missing_mode = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            }],
+            telemetry: DeviceTelemetry {
+                profile: Some(ProfileSummary {
+                    active_slot: Some(1),
+                    name: None,
+                    mode: None,
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+        let model = MouseDetailModel::from_inspection(&missing_mode);
+        let profile = model.profile.expect("profile should exist");
+        assert_eq!(profile.current_mode, None);
+        assert!(!profile.supports_profile_mode);
+
+        let no_capability = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![],
+            telemetry: DeviceTelemetry {
+                profile: Some(ProfileSummary {
+                    active_slot: Some(1),
+                    name: None,
+                    mode: Some(ProfileMode::Onboard),
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+        let model = MouseDetailModel::from_inspection(&no_capability);
+        let profile = model.profile.expect("profile should exist");
+        assert_eq!(profile.current_mode, Some(ProfileMode::Onboard));
+        assert!(!profile.supports_profile_mode);
     }
 }
