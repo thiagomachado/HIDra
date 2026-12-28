@@ -1304,6 +1304,7 @@ mod tests {
                 is_applying: true,
                 dpi_draft: None,
                 feedback: None,
+                previous_inspection: None,
             },
             DetailEditState {
                 is_applying: false,
@@ -1312,6 +1313,7 @@ mod tests {
                     kind: ActionFeedbackKind::Info,
                     messages: vec!["Volatile in onboard mode".to_owned()],
                 }),
+                previous_inspection: None,
             },
             DetailEditState {
                 is_applying: false,
@@ -1320,6 +1322,7 @@ mod tests {
                     kind: ActionFeedbackKind::Error,
                     messages: vec!["Device disconnected".to_owned()],
                 }),
+                previous_inspection: None,
             },
         ];
 
