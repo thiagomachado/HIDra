@@ -1,44 +1,55 @@
+use hidra_core::capabilities::ProfileMode;
 use iced::font::Weight;
 use iced::widget::text::Wrapping;
-use iced::widget::{Space, button, column, container, image, row, scrollable, text};
+use iced::widget::{Space, button, column, container, image, row, scrollable, slider, text};
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
 
-use crate::app::{AppState, InspectionState, Message};
+use crate::app::{
+    ActionFeedback, ActionFeedbackKind, AppState, DetailEditState, InspectionState, Message,
+};
 use crate::assets::{HardwarePhoto, hardware_image};
 use crate::model::DeviceCardModel;
 use crate::mouse_detail_model::{
-    BatterySeverity, DpiSectionView, MouseDetailModel, PollingSectionView,
+    BatterySeverity, DpiSectionView, MouseDetailModel, PollingSectionView, ProfileView,
 };
 use crate::screens::chrome::{header_bar, horizontal_rule, vertical_rule};
 use crate::theme::{
-    Palette, dpi_fill_style, dpi_track_style, font_display, font_mono, font_ui,
-    inspector_container_style, media_slot_style, permission_banner_style, primary_button_style,
-    rail_container_style, rail_item_style, read_only_tile_style, section_card_style,
-    segmented_bar_style, segmented_tab_style,
+    Palette, dpi_fill_style, dpi_slider_style, dpi_track_style, error_banner_style, font_display,
+    font_mono, font_ui, inspector_container_style, media_slot_style, option_tile_button_style,
+    permission_banner_style, primary_button_style, rail_container_style, rail_item_style,
+    read_only_tile_style, secondary_button_style, section_card_style, segmented_bar_style,
+    segmented_tab_style,
 };
 
 const RAIL_WIDTH: f32 = 240.0;
 const INSPECTOR_WIDTH: f32 = 300.0;
 const THUMB_SIZE: f32 = 48.0;
 
-/// Renders Screen 02 (Read-Only Mouse Detail Studio in 3 panels).
+/// Renders Screen 02 (Mouse Detail Studio in 3 panels with immediate editing controls).
 pub fn view<'a>(
     state: &'a AppState,
     device_id: &'a str,
     inspection: &'a InspectionState,
+    edit: &'a DetailEditState,
 ) -> Element<'a, Message> {
     let palette = state.theme.palette();
     let model = resolve_model(state, device_id, inspection);
     let is_loading = state.is_inspecting() || matches!(inspection, InspectionState::Loading);
+    let is_busy = is_loading || edit.is_applying;
+    let status_label = if edit.is_applying {
+        "Applying…"
+    } else {
+        "Inspecting…"
+    };
 
-    let top_bar = header_bar(state, model.name.clone(), is_loading, "Inspecting…", true);
+    let top_bar = header_bar(state, model.name.clone(), is_busy, status_label, true);
 
     let body = row![
         left_rail(state, device_id, &model, palette),
         vertical_rule(palette.border),
-        center_stage(&model, inspection, palette),
+        center_stage(&model, inspection, edit, is_busy, palette),
         vertical_rule(palette.border),
-        right_inspector(&model, inspection, palette),
+        right_inspector(&model, inspection, is_busy, palette),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -250,6 +261,8 @@ fn rail_device_item<'a>(
 fn center_stage<'a>(
     model: &MouseDetailModel,
     inspection: &'a InspectionState,
+    edit: &'a DetailEditState,
+    is_busy: bool,
     palette: Palette,
 ) -> Element<'a, Message> {
     let header = stage_header(model, palette);
@@ -302,12 +315,16 @@ fn center_stage<'a>(
         InspectionState::Loaded(_) => {
             let mut stage_col = column![].spacing(24).width(Length::Fill);
 
+            if let Some(feedback) = &edit.feedback {
+                stage_col = stage_col.push(feedback_banner(feedback, palette));
+            }
+
             if !model.warnings.is_empty() {
                 stage_col = stage_col.push(warnings_banner(&model.warnings, palette));
             }
 
-            stage_col = stage_col.push(dpi_section(&model.dpi, palette));
-            stage_col = stage_col.push(polling_section(&model.polling, palette));
+            stage_col = stage_col.push(dpi_section(&model.dpi, edit.dpi_draft, is_busy, palette));
+            stage_col = stage_col.push(polling_section(&model.polling, is_busy, palette));
 
             scrollable(
                 container(stage_col)
@@ -321,7 +338,7 @@ fn center_stage<'a>(
     };
 
     let footer_text = if model.stage_footer_items.is_empty() {
-        "Read-only hardware inspection".to_owned()
+        "Hardware telemetry & controls".to_owned()
     } else {
         model.stage_footer_items.join("  ·  ")
     };
@@ -333,10 +350,18 @@ fn center_stage<'a>(
                 .size(12)
                 .color(palette.text_secondary),
             Space::new().width(Length::Fill),
-            text("Read-only")
-                .font(font_mono(Weight::Normal))
-                .size(11)
-                .color(palette.text_muted),
+            text(if edit.is_applying {
+                "Applying…"
+            } else {
+                "Live controls"
+            })
+            .font(font_mono(Weight::Normal))
+            .size(11)
+            .color(if edit.is_applying {
+                palette.accent
+            } else {
+                palette.text_muted
+            }),
         ]
         .align_y(Alignment::Center),
     )
@@ -464,6 +489,51 @@ fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, M
     .into()
 }
 
+fn feedback_banner<'a>(feedback: &ActionFeedback, palette: Palette) -> Element<'a, Message> {
+    let (title, title_color, is_error) = match feedback.kind {
+        ActionFeedbackKind::Info => ("Notice", palette.status_warn, false),
+        ActionFeedbackKind::Error => ("Failed to apply change", palette.status_err, true),
+    };
+
+    let mut msg_col = column![
+        text(title)
+            .font(font_ui(Weight::Semibold))
+            .size(12)
+            .color(title_color),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+
+    for message in &feedback.messages {
+        msg_col = msg_col.push(
+            text(message.clone())
+                .font(font_ui(Weight::Normal))
+                .size(12)
+                .color(palette.text_secondary),
+        );
+    }
+
+    let dismiss_btn = button(text("Dismiss").font(font_ui(Weight::Medium)).size(11))
+        .padding(Padding::from([5, 10]))
+        .style(secondary_button_style(palette))
+        .on_press(Message::DismissFeedback);
+
+    let body = row![msg_col, dismiss_btn]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    let banner = container(body)
+        .width(Length::Fill)
+        .padding(Padding::from([10, 14]));
+
+    if is_error {
+        banner.style(error_banner_style(palette)).into()
+    } else {
+        banner.style(permission_banner_style(palette)).into()
+    }
+}
+
 fn warnings_banner<'a>(warnings: &[String], palette: Palette) -> Element<'a, Message> {
     let mut col = column![
         text("Device Warnings")
@@ -489,7 +559,12 @@ fn warnings_banner<'a>(warnings: &[String], palette: Palette) -> Element<'a, Mes
         .into()
 }
 
-fn dpi_section<'a>(dpi: &DpiSectionView, palette: Palette) -> Element<'a, Message> {
+fn dpi_section<'a>(
+    dpi: &DpiSectionView,
+    dpi_draft: Option<u16>,
+    is_busy: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
     let mut header = column![
         text("DPI")
             .font(font_display(Weight::Semibold))
@@ -508,6 +583,7 @@ fn dpi_section<'a>(dpi: &DpiSectionView, palette: Palette) -> Element<'a, Messag
     }
 
     let card_body: Element<'a, Message> = if let Some(current) = dpi.current {
+        let display_dpi = dpi_draft.unwrap_or(current);
         let mut inner = column![].spacing(14).width(Length::Fill);
 
         let mut top_row = row![
@@ -515,12 +591,16 @@ fn dpi_section<'a>(dpi: &DpiSectionView, palette: Palette) -> Element<'a, Messag
                 .font(font_ui(Weight::Medium))
                 .size(13)
                 .color(palette.text_primary),
-            text("Active")
-                .font(font_ui(Weight::Medium))
-                .size(11)
-                .color(palette.accent),
+            text(if dpi_draft.is_some() {
+                "Preview"
+            } else {
+                "Active"
+            })
+            .font(font_ui(Weight::Medium))
+            .size(11)
+            .color(palette.accent),
             Space::new().width(Length::Fill),
-            text(format!("{current} DPI"))
+            text(format!("{display_dpi} DPI"))
                 .font(font_mono(Weight::Semibold))
                 .size(20)
                 .color(palette.text_primary),
@@ -539,12 +619,40 @@ fn dpi_section<'a>(dpi: &DpiSectionView, palette: Palette) -> Element<'a, Messag
         inner = inner.push(top_row);
 
         if let Some(range) = &dpi.range {
-            inner = inner.push(dpi_progress_bar(
-                range.min,
-                range.max,
-                range.fill_ratio,
-                palette,
-            ));
+            if dpi.supports_slider() && !is_busy {
+                let step = range.step.filter(|&s| s > 0).unwrap_or(1);
+                let aligned_max = range.min + ((range.max - range.min) / step) * step;
+                let clamped = display_dpi.clamp(range.min, aligned_max);
+                let dpi_slider =
+                    slider(range.min..=aligned_max, clamped, Message::DpiSliderChanged)
+                        .step(step)
+                        .on_release(Message::DpiSliderReleased)
+                        .width(Length::Fill)
+                        .style(dpi_slider_style(palette));
+
+                let bounds = row![
+                    text(format!("{} DPI", range.min))
+                        .font(font_mono(Weight::Normal))
+                        .size(11)
+                        .color(palette.text_muted),
+                    Space::new().width(Length::Fill),
+                    text(format!("{aligned_max} DPI"))
+                        .font(font_mono(Weight::Normal))
+                        .size(11)
+                        .color(palette.text_muted),
+                ];
+
+                inner = inner.push(column![dpi_slider, bounds].spacing(6).width(Length::Fill));
+            } else {
+                let ratio = if range.max > range.min {
+                    ((f32::from(display_dpi) - f32::from(range.min))
+                        / (f32::from(range.max) - f32::from(range.min)))
+                    .clamp(0.0, 1.0)
+                } else {
+                    range.fill_ratio
+                };
+                inner = inner.push(dpi_progress_bar(range.min, range.max, ratio, palette));
+            }
         }
 
         container(inner)
@@ -572,9 +680,12 @@ fn dpi_section<'a>(dpi: &DpiSectionView, palette: Palette) -> Element<'a, Messag
         for chunk in dpi.presets.chunks(4) {
             let mut tile_row = row![].spacing(8).width(Length::Fill);
             for preset in chunk {
-                tile_row = tile_row.push(read_only_tile(
+                let on_press = (dpi.editable && !is_busy && !preset.is_active)
+                    .then_some(Message::SetDpi(preset.dpi));
+                tile_row = tile_row.push(option_tile(
                     format!("{} DPI", preset.dpi),
                     preset.is_active,
+                    on_press,
                     palette,
                 ));
             }
@@ -636,7 +747,11 @@ fn dpi_progress_bar<'a>(min: u16, max: u16, ratio: f32, palette: Palette) -> Ele
     column![track, bounds].spacing(6).width(Length::Fill).into()
 }
 
-fn polling_section<'a>(polling: &PollingSectionView, palette: Palette) -> Element<'a, Message> {
+fn polling_section<'a>(
+    polling: &PollingSectionView,
+    is_busy: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
     let header = text("Polling Rate")
         .font(font_display(Weight::Semibold))
         .size(15)
@@ -648,9 +763,12 @@ fn polling_section<'a>(polling: &PollingSectionView, palette: Palette) -> Elemen
         for chunk in polling.supported.chunks(cols) {
             let mut tile_row = row![].spacing(8).width(Length::Fill);
             for item in chunk {
-                tile_row = tile_row.push(read_only_tile(
+                let on_press = (polling.editable && !is_busy && !item.is_active)
+                    .then_some(Message::SetPollingRate(item.hz));
+                tile_row = tile_row.push(option_tile(
                     format!("{} Hz", item.hz),
                     item.is_active,
+                    on_press,
                     palette,
                 ));
             }
@@ -681,6 +799,33 @@ fn polling_section<'a>(polling: &PollingSectionView, palette: Palette) -> Elemen
     column![header, body].spacing(12).width(Length::Fill).into()
 }
 
+fn option_tile<'a>(
+    label: String,
+    active: bool,
+    on_press: Option<Message>,
+    palette: Palette,
+) -> Element<'a, Message> {
+    button(
+        container(
+            text(label)
+                .font(font_mono(if active {
+                    Weight::Semibold
+                } else {
+                    Weight::Normal
+                }))
+                .size(13)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .center_x(Length::Fill),
+    )
+    .width(Length::FillPortion(1))
+    .padding(Padding::from([10, 12]))
+    .style(option_tile_button_style(palette, active))
+    .on_press_maybe(on_press)
+    .into()
+}
+
 fn read_only_tile<'a>(label: String, active: bool, palette: Palette) -> Element<'a, Message> {
     container(
         text(label)
@@ -702,6 +847,7 @@ fn read_only_tile<'a>(label: String, active: bool, palette: Palette) -> Element<
 fn right_inspector<'a>(
     model: &MouseDetailModel,
     inspection: &'a InspectionState,
+    is_busy: bool,
     palette: Palette,
 ) -> Element<'a, Message> {
     let mut col = column![
@@ -710,7 +856,7 @@ fn right_inspector<'a>(
                 .font(font_display(Weight::Semibold))
                 .size(14)
                 .color(palette.text_primary),
-            text("Read-only telemetry from inspect")
+            text("Hardware telemetry & controls")
                 .font(font_ui(Weight::Normal))
                 .size(12)
                 .color(palette.text_muted),
@@ -771,7 +917,9 @@ fn right_inspector<'a>(
                 if let Some(name) = &profile.name {
                     prof_col = prof_col.push(inspector_kv("Name", name.clone(), palette, false));
                 }
-                if let Some(mode) = &profile.mode_label {
+                if profile.supports_profile_mode {
+                    prof_col = prof_col.push(profile_mode_toggle(profile, is_busy, palette));
+                } else if let Some(mode) = &profile.mode_label {
                     prof_col = prof_col.push(inspector_kv("Mode", mode.clone(), palette, false));
                 }
                 col = col.push(prof_col);
@@ -844,6 +992,57 @@ fn right_inspector<'a>(
         .height(Length::Fill)
         .style(inspector_container_style(palette))
         .into()
+}
+
+fn profile_mode_toggle<'a>(
+    profile: &ProfileView,
+    is_busy: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let is_onboard = profile.current_mode == Some(ProfileMode::Onboard);
+    let is_host = profile.current_mode == Some(ProfileMode::Host);
+
+    let onboard_btn = button(
+        text("Onboard")
+            .font(font_ui(Weight::Medium))
+            .size(11)
+            .wrapping(Wrapping::None),
+    )
+    .padding(Padding::from([5, 10]))
+    .style(segmented_tab_style(palette, is_onboard))
+    .on_press_maybe(
+        (!is_busy && !is_onboard).then_some(Message::SetProfileMode(ProfileMode::Onboard)),
+    );
+
+    let host_btn = button(
+        text("Host")
+            .font(font_ui(Weight::Medium))
+            .size(11)
+            .wrapping(Wrapping::None),
+    )
+    .padding(Padding::from([5, 10]))
+    .style(segmented_tab_style(palette, is_host))
+    .on_press_maybe((!is_busy && !is_host).then_some(Message::SetProfileMode(ProfileMode::Host)));
+
+    let toggle = container(
+        row![onboard_btn, host_btn]
+            .spacing(3)
+            .align_y(Alignment::Center),
+    )
+    .padding(3)
+    .style(segmented_bar_style(palette));
+
+    row![
+        text("Mode")
+            .font(font_ui(Weight::Normal))
+            .size(12)
+            .color(palette.text_secondary),
+        Space::new().width(Length::Fill),
+        toggle,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn inspector_section_title<'a>(title: &'a str, palette: Palette) -> Element<'a, Message> {
@@ -1085,9 +1284,90 @@ mod tests {
             ),
         ];
 
+        let edit = DetailEditState::default();
         for (device_id, inspection) in &states {
-            let _el = view(&state, device_id, inspection);
+            let _el = view(&state, device_id, inspection, &edit);
         }
+    }
+
+    #[rstest]
+    #[case(ThemeMode::Dark)]
+    #[case(ThemeMode::Light)]
+    fn test_view_renders_editing_states_in_dark_and_light(#[case] theme: ThemeMode) {
+        let mut state = AppState::initial_state();
+        state.theme = theme;
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_cards(),
+            has_permission_denied: false,
+        };
+        let loaded = InspectionState::Loaded(Box::new(full_inspection()));
+
+        let edits = [
+            DetailEditState {
+                is_applying: true,
+                dpi_draft: None,
+                feedback: None,
+                previous_inspection: None,
+            },
+            DetailEditState {
+                is_applying: false,
+                dpi_draft: Some(2400),
+                feedback: Some(ActionFeedback {
+                    kind: ActionFeedbackKind::Info,
+                    messages: vec!["Volatile in onboard mode".to_owned()],
+                }),
+                previous_inspection: None,
+            },
+            DetailEditState {
+                is_applying: false,
+                dpi_draft: None,
+                feedback: Some(ActionFeedback {
+                    kind: ActionFeedbackKind::Error,
+                    messages: vec!["Device disconnected".to_owned()],
+                }),
+                previous_inspection: None,
+            },
+        ];
+
+        for edit in &edits {
+            let _el = view(&state, "mouse:1", &loaded, edit);
+        }
+    }
+
+    #[test]
+    fn test_view_renders_degenerate_dpi_range_and_unknown_profile_mode_safely() {
+        let mut state = AppState::initial_state();
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_cards(),
+            has_permission_denied: false,
+        };
+        let mut insp = full_inspection();
+        insp.capabilities = vec![
+            DeviceCapability::Dpi {
+                min: Some(800),
+                max: Some(800),
+                step: Some(50),
+                presets: vec![800],
+            },
+            DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            },
+        ];
+        insp.telemetry.dpi = Some(DpiTelemetry {
+            current: 800,
+            default: None,
+        });
+        insp.telemetry.profile = Some(ProfileSummary {
+            active_slot: Some(1),
+            name: None,
+            mode: Some(ProfileMode::Unknown(9)),
+        });
+
+        let loaded = InspectionState::Loaded(Box::new(insp));
+        let edit = DetailEditState::default();
+        let _el = view(&state, "mouse:1", &loaded, &edit);
     }
 
     #[test]
@@ -1102,6 +1382,7 @@ mod tests {
             device_id: "mouse:1".to_owned(),
             request_id: 1,
             inspection: InspectionState::Loaded(Box::new(full_inspection())),
+            edit: crate::app::DetailEditState::default(),
         };
 
         let _el = state.view();

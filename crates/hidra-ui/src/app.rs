@@ -1,8 +1,10 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
 use crate::theme::ThemeMode;
-use hidra_core::capabilities::DeviceInspection;
+use hidra_core::backup::{BackupStore, FsBackupStore};
+use hidra_core::capabilities::{DeviceCapability, DeviceInspection, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
+use hidra_core::session::ConfigChange;
 use hidra_ipc::HidraService;
 
 pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
@@ -27,6 +29,38 @@ pub enum InspectionState {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionFeedbackKind {
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionFeedback {
+    pub kind: ActionFeedbackKind,
+    pub messages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyResult {
+    pub inspection: Box<DeviceInspection>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyError {
+    CommitFailed(String),
+    RefreshFailed { message: String, notes: Vec<String> },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetailEditState {
+    pub is_applying: bool,
+    pub dpi_draft: Option<u16>,
+    pub feedback: Option<ActionFeedback>,
+    pub previous_inspection: Option<Box<DeviceInspection>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveScreen {
     Home,
@@ -34,6 +68,7 @@ pub enum ActiveScreen {
         device_id: String,
         request_id: u64,
         inspection: InspectionState,
+        edit: DetailEditState,
     },
 }
 
@@ -50,6 +85,17 @@ pub enum Message {
         request_id: u64,
         result: Result<Box<DeviceInspection>, String>,
     },
+    DpiSliderChanged(u16),
+    DpiSliderReleased,
+    SetDpi(u16),
+    SetPollingRate(u16),
+    SetProfileMode(ProfileMode),
+    ApplyChangeFinished {
+        device_id: String,
+        request_id: u64,
+        result: Result<ApplyResult, ApplyError>,
+    },
+    DismissFeedback,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +163,15 @@ impl AppState {
         )
     }
 
+    /// Returns `true` when the active screen is currently committing a device configuration change.
+    #[cfg(test)]
+    pub fn is_applying(&self) -> bool {
+        matches!(
+            &self.screen,
+            ActiveScreen::MouseDetail { edit, .. } if edit.is_applying
+        )
+    }
+
     fn start_mouse_inspection(&mut self, device_id: String) -> u64 {
         self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
         let request_id = self.next_inspection_request_id;
@@ -124,32 +179,66 @@ impl AppState {
             device_id,
             request_id,
             inspection: InspectionState::Loading,
+            edit: DetailEditState::default(),
         };
         request_id
     }
 
+    fn begin_apply_change(&mut self, change: ConfigChange) -> Option<(String, u64, ConfigChange)> {
+        let ActiveScreen::MouseDetail {
+            device_id,
+            request_id,
+            inspection: InspectionState::Loaded(data),
+            edit,
+        } = &mut self.screen
+        else {
+            return None;
+        };
+        if edit.is_applying {
+            return None;
+        }
+        self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
+        let next_req_id = self.next_inspection_request_id;
+        *request_id = next_req_id;
+        edit.previous_inspection = Some(data.clone());
+        apply_optimistic_change(data, &change);
+        edit.is_applying = true;
+        edit.dpi_draft = None;
+        edit.feedback = None;
+        Some((device_id.clone(), next_req_id, change))
+    }
+
     /// Applies a pure state transition for `message`, returning `true` if accepted/applied.
+    #[cfg(test)]
     pub fn apply_message(&mut self, message: Message) -> bool {
+        self.apply_message_inner(message).0
+    }
+
+    fn apply_message_inner(
+        &mut self,
+        message: Message,
+    ) -> (bool, Option<(String, u64, ConfigChange)>) {
         match message {
             Message::RefreshRequested => match &self.screen {
                 ActiveScreen::Home => {
                     if self.is_refreshing {
-                        return false;
+                        return (false, None);
                     }
                     self.is_refreshing = true;
-                    true
+                    (true, None)
                 }
                 ActiveScreen::MouseDetail {
                     device_id,
                     inspection,
+                    edit,
                     ..
                 } => {
-                    if matches!(inspection, InspectionState::Loading) {
-                        return false;
+                    if matches!(inspection, InspectionState::Loading) || edit.is_applying {
+                        return (false, None);
                     }
                     let id = device_id.clone();
                     self.start_mouse_inspection(id);
-                    true
+                    (true, None)
                 }
             },
             Message::DiscoveryFinished(Ok(result)) => {
@@ -158,27 +247,27 @@ impl AppState {
                     devices: cards_from_discovery(&result),
                     has_permission_denied: has_permission_denied(&result),
                 };
-                true
+                (true, None)
             }
             Message::DiscoveryFinished(Err(err)) => {
                 self.is_refreshing = false;
                 self.discovery = DiscoveryState::Error(err);
-                true
+                (true, None)
             }
             Message::ToggleTheme => {
                 self.theme = self.theme.toggle();
-                true
+                (true, None)
             }
             Message::WindowResized(width) => {
                 if !width.is_finite() || width <= 0.0 {
-                    return false;
+                    return (false, None);
                 }
                 self.window_width = width;
-                true
+                (true, None)
             }
             Message::SelectDevice(id) => {
                 if !self.find_device(&id).is_some_and(DeviceCardModel::is_mouse) {
-                    return false;
+                    return (false, None);
                 }
                 if let ActiveScreen::MouseDetail {
                     device_id,
@@ -188,17 +277,17 @@ impl AppState {
                     && device_id == &id
                     && !matches!(inspection, InspectionState::Error(_))
                 {
-                    return false;
+                    return (false, None);
                 }
                 self.start_mouse_inspection(id);
-                true
+                (true, None)
             }
             Message::NavigateHome => {
                 if matches!(self.screen, ActiveScreen::Home) {
-                    return false;
+                    return (false, None);
                 }
                 self.screen = ActiveScreen::Home;
-                true
+                (true, None)
             }
             Message::InspectionFinished {
                 device_id,
@@ -209,18 +298,173 @@ impl AppState {
                     device_id: active_id,
                     request_id: active_req_id,
                     inspection,
+                    edit,
                 } = &mut self.screen
                 else {
-                    return false;
+                    return (false, None);
                 };
                 if *active_id != device_id || *active_req_id != request_id {
-                    return false;
+                    return (false, None);
                 }
                 *inspection = match result {
                     Ok(data) => InspectionState::Loaded(data),
                     Err(err) => InspectionState::Error(err),
                 };
-                true
+                edit.dpi_draft = None;
+                (true, None)
+            }
+            Message::DpiSliderChanged(dpi) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(_),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying {
+                    return (false, None);
+                }
+                edit.dpi_draft = Some(dpi);
+                (true, None)
+            }
+            Message::DpiSliderReleased => {
+                let (draft, current_dpi) = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying => (
+                        edit.dpi_draft.take(),
+                        data.telemetry.dpi.as_ref().map(|d| d.current),
+                    ),
+                    _ => return (false, None),
+                };
+                let Some(dpi) = draft else {
+                    return (false, None);
+                };
+                if current_dpi == Some(dpi) {
+                    return (true, None);
+                }
+                let pending = self.begin_apply_change(ConfigChange::SetDpi { dpi });
+                (pending.is_some(), pending)
+            }
+            Message::SetDpi(dpi) => {
+                let current_dpi = match &self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying => data.telemetry.dpi.as_ref().map(|d| d.current),
+                    _ => return (false, None),
+                };
+                if current_dpi == Some(dpi) {
+                    return (false, None);
+                }
+                let pending = self.begin_apply_change(ConfigChange::SetDpi { dpi });
+                (pending.is_some(), pending)
+            }
+            Message::SetPollingRate(hz) => {
+                let current_hz = match &self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying => data.telemetry.polling_rate_hz,
+                    _ => return (false, None),
+                };
+                if current_hz == Some(hz) {
+                    return (false, None);
+                }
+                let pending = self.begin_apply_change(ConfigChange::SetPollingRate { hz });
+                (pending.is_some(), pending)
+            }
+            Message::SetProfileMode(mode) => {
+                if !matches!(mode, ProfileMode::Onboard | ProfileMode::Host) {
+                    return (false, None);
+                }
+                let current_mode = match &self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && data
+                            .capabilities
+                            .iter()
+                            .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. })) =>
+                    {
+                        data.telemetry.profile.as_ref().and_then(|p| p.mode)
+                    }
+                    _ => return (false, None),
+                };
+                if current_mode == Some(mode) {
+                    return (false, None);
+                }
+                let pending = self.begin_apply_change(ConfigChange::SetProfileMode { mode });
+                (pending.is_some(), pending)
+            }
+            Message::ApplyChangeFinished {
+                device_id,
+                request_id,
+                result,
+            } => {
+                let ActiveScreen::MouseDetail {
+                    device_id: active_id,
+                    request_id: active_req_id,
+                    inspection,
+                    edit,
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if *active_id != device_id || *active_req_id != request_id {
+                    return (false, None);
+                }
+                edit.is_applying = false;
+                edit.dpi_draft = None;
+                let previous = edit.previous_inspection.take();
+                match result {
+                    Ok(apply_result) => {
+                        *inspection = InspectionState::Loaded(apply_result.inspection);
+                        edit.feedback = if apply_result.notes.is_empty() {
+                            None
+                        } else {
+                            Some(ActionFeedback {
+                                kind: ActionFeedbackKind::Info,
+                                messages: apply_result.notes,
+                            })
+                        };
+                    }
+                    Err(ApplyError::CommitFailed(err)) => {
+                        if let Some(prev) = previous {
+                            *inspection = InspectionState::Loaded(prev);
+                        }
+                        edit.feedback = Some(ActionFeedback {
+                            kind: ActionFeedbackKind::Error,
+                            messages: vec![err],
+                        });
+                    }
+                    Err(ApplyError::RefreshFailed { message, notes }) => {
+                        let mut messages = vec![message];
+                        messages.extend(notes);
+                        edit.feedback = Some(ActionFeedback {
+                            kind: ActionFeedbackKind::Info,
+                            messages,
+                        });
+                    }
+                }
+                (true, None)
+            }
+            Message::DismissFeedback => {
+                let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen else {
+                    return (false, None);
+                };
+                if edit.feedback.is_none() {
+                    return (false, None);
+                }
+                edit.feedback = None;
+                (true, None)
             }
         }
     }
@@ -233,9 +477,15 @@ impl AppState {
             message,
             Message::SelectDevice(_) | Message::RefreshRequested
         );
-        let applied = self.apply_message(message);
+        let (applied, pending_change) = self.apply_message_inner(message);
         if !applied {
             return iced::Task::none();
+        }
+        if let Some((device_id, request_id, change)) = pending_change {
+            return iced::Task::perform(
+                run_apply_change(device_id, request_id, change),
+                std::convert::identity,
+            );
         }
         if is_home_refresh {
             return iced::Task::perform(run_discovery(), Message::DiscoveryFinished);
@@ -245,6 +495,7 @@ impl AppState {
                 device_id,
                 request_id,
                 inspection: InspectionState::Loading,
+                ..
             } = &self.screen
         {
             return iced::Task::perform(
@@ -262,8 +513,9 @@ impl AppState {
             ActiveScreen::MouseDetail {
                 device_id,
                 inspection,
+                edit,
                 ..
-            } => crate::screens::mouse_detail::view(self, device_id, inspection),
+            } => crate::screens::mouse_detail::view(self, device_id, inspection, edit),
         }
     }
 
@@ -292,6 +544,51 @@ fn inspect_via_service(
     device_id: &str,
 ) -> Result<DeviceInspection, String> {
     service.inspect(device_id).map_err(|err| err.to_string())
+}
+
+fn apply_optimistic_change(data: &mut DeviceInspection, change: &ConfigChange) {
+    match change {
+        ConfigChange::SetDpi { dpi } => {
+            if let Some(telemetry) = &mut data.telemetry.dpi {
+                telemetry.current = *dpi;
+            }
+        }
+        ConfigChange::SetPollingRate { hz } => {
+            data.telemetry.polling_rate_hz = Some(*hz);
+        }
+        ConfigChange::SetProfileMode { mode } => {
+            if let Some(profile) = &mut data.telemetry.profile {
+                profile.mode = Some(*mode);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_change_via_service(
+    service: &dyn HidraService,
+    backup_store: &dyn BackupStore,
+    device_id: &str,
+    change: &ConfigChange,
+) -> Result<ApplyResult, ApplyError> {
+    let report = hidra_ipc::commit_device_changes(
+        service,
+        backup_store,
+        device_id,
+        std::slice::from_ref(change),
+    )
+    .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
+    let inspection =
+        service
+            .inspect(&report.device_id)
+            .map_err(|err| ApplyError::RefreshFailed {
+                message: format!("Change applied, but failed to refresh device telemetry: {err}"),
+                notes: report.notes.clone(),
+            })?;
+    Ok(ApplyResult {
+        inspection: Box::new(inspection),
+        notes: report.notes,
+    })
 }
 
 async fn run_discovery() -> Result<DiscoveryResult, String> {
@@ -324,6 +621,29 @@ async fn run_inspection(device_id: String, request_id: u64) -> Message {
         Err(join_err) => Err(format!("Inspection task failed: {join_err}")),
     };
     Message::InspectionFinished {
+        device_id,
+        request_id,
+        result,
+    }
+}
+
+async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChange) -> Message {
+    let target = device_id.clone();
+    let result = match tokio::task::spawn_blocking(move || {
+        let service = hidra_ipc::resolve_service(false)
+            .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
+        let backup_store = FsBackupStore::open_default()
+            .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
+        apply_change_via_service(service.as_ref(), &backup_store, &target, &change)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join_err) => Err(ApplyError::CommitFailed(format!(
+            "Apply task failed: {join_err}"
+        ))),
+    };
+    Message::ApplyChangeFinished {
         device_id,
         request_id,
         result,
@@ -603,6 +923,7 @@ mod tests {
                 device_id: "mouse:1".to_owned(),
                 request_id: 1,
                 inspection: InspectionState::Loading,
+                edit: DetailEditState::default(),
             }
         );
         assert!(state.is_inspecting());
@@ -648,6 +969,7 @@ mod tests {
                 device_id: "mouse:1".to_owned(),
                 request_id: 3,
                 inspection: InspectionState::Loading,
+                edit: DetailEditState::default(),
             }
         );
     }
@@ -715,6 +1037,7 @@ mod tests {
                 device_id: "mouse:1".to_owned(),
                 request_id: 2,
                 inspection: InspectionState::Loading,
+                edit: DetailEditState::default(),
             }
         );
 
@@ -731,6 +1054,7 @@ mod tests {
                 device_id: "mouse:1".to_owned(),
                 request_id: 3,
                 inspection: InspectionState::Loading,
+                edit: DetailEditState::default(),
             }
         );
     }
@@ -914,5 +1238,444 @@ mod tests {
         let err = discover_via_service(&err_service, None).unwrap_err();
         assert!(err.contains("hidrad.socket"), "unexpected error: {err}");
         assert!(err.contains("--direct"), "unexpected error: {err}");
+    }
+
+    fn loaded_detail_state() -> AppState {
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+        let mut inspection = sample_inspection("mouse:1");
+        inspection.telemetry.dpi = Some(hidra_core::capabilities::DpiTelemetry {
+            current: 1600,
+            default: Some(800),
+        });
+        inspection.telemetry.polling_rate_hz = Some(1000);
+        inspection
+            .capabilities
+            .push(DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            });
+        inspection.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
+            active_slot: Some(1),
+            name: Some("Default".to_owned()),
+            mode: Some(ProfileMode::Onboard),
+        });
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(Box::new(inspection)),
+        }));
+        state
+    }
+
+    #[test]
+    fn test_dpi_slider_changed_and_released_noop_when_unchanged() {
+        let mut state = loaded_detail_state();
+
+        // Releasing with no draft is a no-op
+        let (released_none, pending_none) = state.apply_message_inner(Message::DpiSliderReleased);
+        assert!(!released_none);
+        assert!(pending_none.is_none());
+        assert!(!state.is_applying());
+
+        let (changed, pending) = state.apply_message_inner(Message::DpiSliderChanged(1600));
+        assert!(changed);
+        assert!(pending.is_none());
+
+        let (released, pending) = state.apply_message_inner(Message::DpiSliderReleased);
+        assert!(released);
+        assert!(pending.is_none());
+        assert!(!state.is_applying());
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.dpi_draft, None);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_dpi_slider_released_with_new_value_sets_applying_and_clears_draft() {
+        let mut state = loaded_detail_state();
+        assert!(state.apply_message(Message::DpiSliderChanged(2400)));
+
+        let (released, pending) = state.apply_message_inner(Message::DpiSliderReleased);
+        assert!(released);
+        assert_eq!(
+            pending,
+            Some(("mouse:1".to_owned(), 2, ConfigChange::SetDpi { dpi: 2400 },))
+        );
+        assert!(state.is_applying());
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.dpi_draft, None);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_set_dpi_polling_and_profile_mode_ignore_active_or_busy() {
+        let mut state = loaded_detail_state();
+
+        // Already active values are no-ops
+        assert!(!state.apply_message(Message::SetDpi(1600)));
+        assert!(!state.apply_message(Message::SetPollingRate(1000)));
+        assert!(!state.apply_message(Message::SetProfileMode(ProfileMode::Onboard)));
+        assert!(!state.apply_message(Message::SetProfileMode(ProfileMode::Unknown(9))));
+
+        // Valid change starts applying
+        let (applied, pending) = state.apply_message_inner(Message::SetPollingRate(500));
+        assert!(applied);
+        assert_eq!(
+            pending,
+            Some((
+                "mouse:1".to_owned(),
+                2,
+                ConfigChange::SetPollingRate { hz: 500 },
+            ))
+        );
+        assert!(state.is_applying());
+
+        // Everything else is blocked while applying
+        assert!(!state.apply_message(Message::SetDpi(800)));
+        assert!(!state.apply_message(Message::SetPollingRate(125)));
+        assert!(!state.apply_message(Message::SetProfileMode(ProfileMode::Host)));
+        assert!(!state.apply_message(Message::DpiSliderChanged(800)));
+        assert!(!state.apply_message(Message::DpiSliderReleased));
+        assert!(!state.apply_message(Message::RefreshRequested));
+
+        // Without OnboardProfiles capability, SetProfileMode is ignored even when idle
+        let mut no_cap_state = loaded_state_with_mice();
+        assert!(no_cap_state.apply_message(Message::SelectDevice("mouse:1".into())));
+        let mut no_cap_insp = sample_inspection("mouse:1");
+        no_cap_insp.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
+            active_slot: Some(1),
+            name: None,
+            mode: Some(ProfileMode::Onboard),
+        });
+        assert!(no_cap_state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(Box::new(no_cap_insp)),
+        }));
+        assert!(!no_cap_state.apply_message(Message::SetProfileMode(ProfileMode::Host)));
+    }
+
+    #[test]
+    fn test_apply_change_finished_updates_inspection_and_surfaces_notes() {
+        let mut state = loaded_detail_state();
+        assert!(state.apply_message(Message::SetDpi(800)));
+
+        let mut updated = sample_inspection("mouse:1");
+        updated
+            .capabilities
+            .push(DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            });
+        updated.telemetry.dpi = Some(hidra_core::capabilities::DpiTelemetry {
+            current: 800,
+            default: Some(800),
+        });
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(ApplyResult {
+                inspection: Box::new(updated.clone()),
+                notes: vec!["Onboard mode note".to_owned()],
+            }),
+        }));
+
+        assert!(!state.is_applying());
+        if let ActiveScreen::MouseDetail {
+            inspection, edit, ..
+        } = &state.screen
+        {
+            assert_eq!(inspection, &InspectionState::Loaded(Box::new(updated)));
+            assert_eq!(
+                edit.feedback,
+                Some(ActionFeedback {
+                    kind: ActionFeedbackKind::Info,
+                    messages: vec!["Onboard mode note".to_owned()],
+                })
+            );
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Empty notes clears feedback
+        assert!(state.apply_message(Message::SetProfileMode(ProfileMode::Host)));
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 3,
+            result: Ok(ApplyResult {
+                inspection: Box::new(sample_inspection("mouse:1")),
+                notes: vec![],
+            }),
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.feedback, None);
+        }
+    }
+
+    #[test]
+    fn test_apply_change_finished_error_keeps_previous_inspection_and_shows_error() {
+        let mut state = loaded_detail_state();
+        let previous = match &state.screen {
+            ActiveScreen::MouseDetail { inspection, .. } => inspection.clone(),
+            _ => unreachable!(),
+        };
+        assert!(state.apply_message(Message::SetDpi(800)));
+
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err(ApplyError::CommitFailed("write failed".to_owned())),
+        }));
+
+        assert!(!state.is_applying());
+        if let ActiveScreen::MouseDetail {
+            inspection, edit, ..
+        } = &state.screen
+        {
+            assert_eq!(inspection, &previous);
+            assert_eq!(
+                edit.feedback,
+                Some(ActionFeedback {
+                    kind: ActionFeedbackKind::Error,
+                    messages: vec!["write failed".to_owned()],
+                })
+            );
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        assert!(state.apply_message(Message::DismissFeedback));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.feedback, None);
+        }
+    }
+
+    #[test]
+    fn test_stale_apply_change_finished_ignored_after_device_switch_or_home() {
+        let mut state = loaded_detail_state();
+        assert!(state.apply_message(Message::SetDpi(800)));
+
+        // Switch to mouse:2 while mouse:1 is applying
+        assert!(state.apply_message(Message::SelectDevice("mouse:2".into())));
+        assert!(!state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(ApplyResult {
+                inspection: Box::new(sample_inspection("mouse:1")),
+                notes: vec!["stale".to_owned()],
+            }),
+        }));
+        assert_eq!(
+            state.screen,
+            ActiveScreen::MouseDetail {
+                device_id: "mouse:2".to_owned(),
+                request_id: 3,
+                inspection: InspectionState::Loading,
+                edit: DetailEditState::default(),
+            }
+        );
+
+        assert!(state.apply_message(Message::NavigateHome));
+        assert!(!state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:2".to_owned(),
+            request_id: 3,
+            result: Err(ApplyError::CommitFailed("stale error".to_owned())),
+        }));
+        assert_eq!(state.screen, ActiveScreen::Home);
+    }
+
+    #[test]
+    fn test_apply_via_service_commit_and_inspect_error_paths() {
+        use hidra_core::backup::{
+            DeviceSnapshot, MemoryBackupStore, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
+        };
+        use hidra_ipc::{ApplyChangesOutcome, DiscoverOutcome, HidraService, IpcError, PongInfo};
+
+        struct ApplyMockService {
+            inspect_result: Result<hidra_core::DeviceInspection, IpcError>,
+        }
+
+        impl HidraService for ApplyMockService {
+            fn ping(&self) -> Result<PongInfo, IpcError> {
+                unimplemented!()
+            }
+            fn discover(
+                &self,
+                _device_config: Option<hidra_core::DeviceConfigFile>,
+            ) -> Result<DiscoverOutcome, IpcError> {
+                unimplemented!()
+            }
+            fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+                self.inspect_result.clone()
+            }
+            fn list_buttons(
+                &self,
+                _target: &str,
+            ) -> Result<hidra_core::ButtonListReport, IpcError> {
+                unimplemented!()
+            }
+            fn capture_snapshot(
+                &self,
+                target: &str,
+                _validate_changes: Option<&[ConfigChange]>,
+            ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+                Ok(hidra_core::CapturedDeviceSnapshot {
+                    device_id: target.to_owned(),
+                    snapshot: DeviceSnapshot {
+                        schema_version: SNAPSHOT_SCHEMA_VERSION,
+                        device_id: target.to_owned(),
+                        vendor_id: 0x046d,
+                        product_id: 0xc547,
+                        manufacturer: "Logitech".to_owned(),
+                        model: "Test".to_owned(),
+                        captured_at: "2026-12-28T17:00:00.000Z".to_owned(),
+                        structured: StructuredSnapshot::default(),
+                        vendor_blob: None,
+                    },
+                })
+            }
+            fn apply_changes(
+                &self,
+                target: &str,
+                changes: &[ConfigChange],
+            ) -> Result<ApplyChangesOutcome, IpcError> {
+                Ok(ApplyChangesOutcome {
+                    device_id: target.to_owned(),
+                    applied_changes: changes.to_vec(),
+                    notes: vec!["onboard note".to_owned()],
+                })
+            }
+            fn restore_snapshot(
+                &self,
+                _target: &str,
+                _snapshot: &DeviceSnapshot,
+            ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
+                unimplemented!()
+            }
+        }
+
+        let store = MemoryBackupStore::new();
+        let expected = sample_inspection("mouse:1");
+        let ok_service = ApplyMockService {
+            inspect_result: Ok(expected.clone()),
+        };
+        let result = apply_change_via_service(
+            &ok_service,
+            &store,
+            "mouse:1",
+            &ConfigChange::SetDpi { dpi: 800 },
+        )
+        .expect("apply should succeed");
+        assert_eq!(*result.inspection, expected);
+        assert_eq!(result.notes, vec!["onboard note"]);
+        assert_eq!(store.list("mouse:1").unwrap().len(), 1);
+
+        let inspect_err_service = ApplyMockService {
+            inspect_result: Err(IpcError::Protocol("inspect timeout".to_owned())),
+        };
+        let err = apply_change_via_service(
+            &inspect_err_service,
+            &store,
+            "mouse:1",
+            &ConfigChange::SetDpi { dpi: 800 },
+        )
+        .expect_err("follow-up inspect failure should return Err");
+        match err {
+            ApplyError::RefreshFailed { message, notes } => {
+                assert!(
+                    message.contains("Change applied, but failed to refresh device telemetry"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    message.contains("inspect timeout"),
+                    "unexpected message: {message}"
+                );
+                assert_eq!(notes, vec!["onboard note"]);
+            }
+            ApplyError::CommitFailed(msg) => panic!("expected RefreshFailed, got {msg}"),
+        }
+    }
+
+    #[test]
+    fn test_optimistic_update_applies_immediately_and_keeps_value_on_refresh_failure() {
+        let mut state = loaded_detail_state();
+
+        // DPI updates immediately on SetDpi
+        assert!(state.apply_message(Message::SetDpi(800)));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            edit,
+            ..
+        } = &state.screen
+        {
+            assert_eq!(data.telemetry.dpi.as_ref().map(|d| d.current), Some(800));
+            assert!(edit.previous_inspection.is_some());
+        } else {
+            panic!("expected loaded MouseDetail");
+        }
+
+        // RefreshFailed keeps the optimistic value and shows Info feedback
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err(ApplyError::RefreshFailed {
+                message:
+                    "Change applied, but failed to refresh device telemetry: timeout".to_owned(),
+                notes: vec!["onboard note".to_owned()],
+            }),
+        }));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            edit,
+            ..
+        } = &state.screen
+        {
+            assert_eq!(data.telemetry.dpi.as_ref().map(|d| d.current), Some(800));
+            assert!(edit.previous_inspection.is_none());
+            assert_eq!(
+                edit.feedback.as_ref().map(|f| f.kind),
+                Some(ActionFeedbackKind::Info)
+            );
+        } else {
+            panic!("expected loaded MouseDetail");
+        }
+
+        // Polling rate and profile mode also update immediately
+        assert!(state.apply_message(Message::SetPollingRate(500)));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        {
+            assert_eq!(data.telemetry.polling_rate_hz, Some(500));
+        }
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 3,
+            result: Err(ApplyError::CommitFailed("busy".to_owned())),
+        }));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        {
+            // Rolled back to 1000 Hz on commit failure
+            assert_eq!(data.telemetry.polling_rate_hz, Some(1000));
+        }
+
+        assert!(state.apply_message(Message::SetProfileMode(ProfileMode::Host)));
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        {
+            assert_eq!(
+                data.telemetry.profile.as_ref().and_then(|p| p.mode),
+                Some(ProfileMode::Host)
+            );
+        }
     }
 }

@@ -11,12 +11,10 @@ use hidra_core::backend::{HidBackend, NonHidBackend};
 use hidra_core::backup::{BackupStore, FsBackupStore, RestoreSource};
 use hidra_core::capabilities::{InspectedDevice, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
-use hidra_core::session::{
-    BackupListReport, CommitReport, ConfigChange, RestoreReport, resolve_button_spec,
-};
+use hidra_core::session::{BackupListReport, ConfigChange, RestoreReport, resolve_button_spec};
 #[cfg(test)]
 use hidra_ipc::LocalHidraServiceRef;
-use hidra_ipc::{HidraService, IpcError};
+use hidra_ipc::{CommitError, HidraService, IpcError};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -225,21 +223,12 @@ fn run_commit_command(
     backup_store: Option<&dyn BackupStore>,
 ) -> Result<String, String> {
     let store = backup_store.ok_or_else(|| "Backup store is unavailable".to_string())?;
-    let captured = service
-        .capture_snapshot(target, Some(changes))
-        .map_err(|err| format::format_ipc_error(&err))?;
-    let backup_path = store
-        .save(&captured.snapshot)
-        .map_err(|err| err.to_string())?;
-    let outcome = service
-        .apply_changes(&captured.device_id, changes)
-        .map_err(|err| format::format_ipc_error(&err))?;
-    let report = CommitReport {
-        device_id: outcome.device_id,
-        applied_changes: outcome.applied_changes,
-        backup_path,
-        notes: outcome.notes,
-    };
+    let report = hidra_ipc::commit_device_changes(service, store, target, changes).map_err(
+        |err| match err {
+            CommitError::Ipc(err) => format::format_ipc_error(&err),
+            CommitError::Backup(err) => err.to_string(),
+        },
+    )?;
     if json {
         format::format_commit_report_json(&report)
             .map_err(|err| format!("Failed to serialize commit report as JSON: {err}"))
