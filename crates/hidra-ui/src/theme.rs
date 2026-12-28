@@ -1,5 +1,5 @@
 use iced::font::{Family, Font, Stretch, Style, Weight};
-use iced::widget::{button, container};
+use iced::widget::{button, container, slider};
 use iced::{Border, Color};
 
 const fn hex(rgb: u32) -> Color {
@@ -201,6 +201,87 @@ pub fn permission_banner_style(palette: Palette) -> impl Fn(&iced::Theme) -> con
         text_color: Some(palette.text_primary),
         border: bordered(palette.status_warn, 8.0),
         ..container::Style::default()
+    }
+}
+
+/// Container style for non-blocking error feedback banners.
+pub fn error_banner_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.surface_1.into()),
+        text_color: Some(palette.text_primary),
+        border: bordered(palette.status_err, 8.0),
+        ..container::Style::default()
+    }
+}
+
+/// Button style for interactive DPI preset and polling rate option tiles.
+pub fn option_tile_button_style(
+    palette: Palette,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base = if active {
+            button::Style {
+                background: Some(palette.surface_2.into()),
+                text_color: palette.accent,
+                border: bordered(palette.accent, 8.0),
+                ..button::Style::default()
+            }
+        } else {
+            button::Style {
+                background: Some(palette.surface_1.into()),
+                text_color: palette.text_secondary,
+                border: bordered(palette.border, 8.0),
+                ..button::Style::default()
+            }
+        };
+
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered => button::Style {
+                background: Some(palette.surface_2.into()),
+                border: bordered(palette.accent, 8.0),
+                text_color: if active {
+                    palette.accent
+                } else {
+                    palette.text_primary
+                },
+                ..base
+            },
+            button::Status::Pressed => button::Style {
+                background: Some(palette.surface_2.into()),
+                border: bordered(palette.accent, 8.0),
+                text_color: palette.accent,
+                ..base
+            },
+            button::Status::Disabled if active => base,
+            button::Status::Disabled => disabled_button_style(base),
+        }
+    }
+}
+
+/// Slider style for the Minimalismo Abissal DPI range control.
+pub fn dpi_slider_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, slider::Status) -> slider::Style {
+    move |_theme, status| {
+        let handle_color = match status {
+            slider::Status::Active => palette.accent,
+            slider::Status::Hovered | slider::Status::Dragged => palette.text_primary,
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (palette.accent.into(), palette.surface_2.into()),
+                width: 8.0,
+                border: Border::default().rounded(4.0),
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: 8.0 },
+                background: handle_color.into(),
+                border_width: 2.0,
+                border_color: palette.bg,
+            },
+        }
     }
 }
 

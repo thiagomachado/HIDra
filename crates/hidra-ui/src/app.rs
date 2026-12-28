@@ -157,6 +157,7 @@ impl AppState {
     }
 
     /// Returns `true` when the active screen is currently committing a device configuration change.
+    #[cfg(test)]
     pub fn is_applying(&self) -> bool {
         matches!(
             &self.screen,
@@ -199,6 +200,7 @@ impl AppState {
     }
 
     /// Applies a pure state transition for `message`, returning `true` if accepted/applied.
+    #[cfg(test)]
     pub fn apply_message(&mut self, message: Message) -> bool {
         self.apply_message_inner(message).0
     }
@@ -483,8 +485,9 @@ impl AppState {
             ActiveScreen::MouseDetail {
                 device_id,
                 inspection,
+                edit,
                 ..
-            } => crate::screens::mouse_detail::view(self, device_id, inspection),
+            } => crate::screens::mouse_detail::view(self, device_id, inspection, edit),
         }
     }
 
