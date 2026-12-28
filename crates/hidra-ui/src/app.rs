@@ -1,11 +1,11 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
 use crate::theme::ThemeMode;
 use hidra_core::backup::{BackupStore, FsBackupStore};
-use hidra_core::capabilities::{DeviceInspection, ProfileMode};
+use hidra_core::capabilities::{DeviceCapability, DeviceInspection, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
 use hidra_core::session::ConfigChange;
-use hidra_ipc::{CommitError, HidraService};
+use hidra_ipc::HidraService;
 
 pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
 pub const INITIAL_WINDOW_HEIGHT: f32 = 760.0;
@@ -391,7 +391,14 @@ impl AppState {
                         inspection: InspectionState::Loaded(data),
                         edit,
                         ..
-                    } if !edit.is_applying => data.telemetry.profile.as_ref().and_then(|p| p.mode),
+                    } if !edit.is_applying
+                        && data
+                            .capabilities
+                            .iter()
+                            .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. })) =>
+                    {
+                        data.telemetry.profile.as_ref().and_then(|p| p.mode)
+                    }
                     _ => return (false, None),
                 };
                 if current_mode == Some(mode) {
@@ -573,12 +580,7 @@ fn apply_change_via_service(
         device_id,
         std::slice::from_ref(change),
     )
-    .map_err(|err| {
-        ApplyError::CommitFailed(match err {
-            CommitError::Ipc(err) => err.to_string(),
-            CommitError::Backup(err) => err.to_string(),
-        })
-    })?;
+    .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
     let inspection = service
         .inspect(&report.device_id)
         .map_err(|err| ApplyError::RefreshFailed {
@@ -1249,6 +1251,9 @@ mod tests {
             default: Some(800),
         });
         inspection.telemetry.polling_rate_hz = Some(1000);
+        inspection.capabilities.push(DeviceCapability::OnboardProfiles {
+            slot_count: Some(2),
+        });
         inspection.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
             active_slot: Some(1),
             name: Some("Default".to_owned()),
@@ -1265,6 +1270,13 @@ mod tests {
     #[test]
     fn test_dpi_slider_changed_and_released_noop_when_unchanged() {
         let mut state = loaded_detail_state();
+
+        // Releasing with no draft is a no-op
+        let (released_none, pending_none) = state.apply_message_inner(Message::DpiSliderReleased);
+        assert!(!released_none);
+        assert!(pending_none.is_none());
+        assert!(!state.is_applying());
+
         let (changed, pending) = state.apply_message_inner(Message::DpiSliderChanged(1600));
         assert!(changed);
         assert!(pending.is_none());
@@ -1333,6 +1345,22 @@ mod tests {
         assert!(!state.apply_message(Message::DpiSliderChanged(800)));
         assert!(!state.apply_message(Message::DpiSliderReleased));
         assert!(!state.apply_message(Message::RefreshRequested));
+
+        // Without OnboardProfiles capability, SetProfileMode is ignored even when idle
+        let mut no_cap_state = loaded_state_with_mice();
+        assert!(no_cap_state.apply_message(Message::SelectDevice("mouse:1".into())));
+        let mut no_cap_insp = sample_inspection("mouse:1");
+        no_cap_insp.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
+            active_slot: Some(1),
+            name: None,
+            mode: Some(ProfileMode::Onboard),
+        });
+        assert!(no_cap_state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(Box::new(no_cap_insp)),
+        }));
+        assert!(!no_cap_state.apply_message(Message::SetProfileMode(ProfileMode::Host)));
     }
 
     #[test]
@@ -1341,6 +1369,9 @@ mod tests {
         assert!(state.apply_message(Message::SetDpi(800)));
 
         let mut updated = sample_inspection("mouse:1");
+        updated.capabilities.push(DeviceCapability::OnboardProfiles {
+            slot_count: Some(2),
+        });
         updated.telemetry.dpi = Some(hidra_core::capabilities::DpiTelemetry {
             current: 800,
             default: Some(800),
@@ -1439,6 +1470,15 @@ mod tests {
                 notes: vec!["stale".to_owned()],
             }),
         }));
+        assert_eq!(
+            state.screen,
+            ActiveScreen::MouseDetail {
+                device_id: "mouse:2".to_owned(),
+                request_id: 3,
+                inspection: InspectionState::Loading,
+                edit: DetailEditState::default(),
+            }
+        );
 
         assert!(state.apply_message(Message::NavigateHome));
         assert!(!state.apply_message(Message::ApplyChangeFinished {

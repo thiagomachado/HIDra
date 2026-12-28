@@ -146,7 +146,7 @@ impl MouseDetailModel {
         }
     }
 
-    /// Builds a complete read-only view-model from a [`DeviceInspection`].
+    /// Builds a complete view-model from a [`DeviceInspection`].
     pub fn from_inspection(inspection: &DeviceInspection) -> Self {
         let (id, manufacturer_raw, model_raw, vendor_id, product_id, protocol, path, slot) =
             match &inspection.device {

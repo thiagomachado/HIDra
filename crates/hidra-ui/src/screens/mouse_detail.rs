@@ -621,9 +621,10 @@ fn dpi_section<'a>(
         if let Some(range) = &dpi.range {
             if dpi.supports_slider() && !is_busy {
                 let step = range.step.filter(|&s| s > 0).unwrap_or(1);
-                let clamped = display_dpi.clamp(range.min, range.max);
+                let aligned_max = range.min + ((range.max - range.min) / step) * step;
+                let clamped = display_dpi.clamp(range.min, aligned_max);
                 let dpi_slider = slider(
-                    range.min..=range.max,
+                    range.min..=aligned_max,
                     clamped,
                     Message::DpiSliderChanged,
                 )
@@ -638,7 +639,7 @@ fn dpi_section<'a>(
                         .size(11)
                         .color(palette.text_muted),
                     Space::new().width(Length::Fill),
-                    text(format!("{} DPI", range.max))
+                    text(format!("{aligned_max} DPI"))
                         .font(font_mono(Weight::Normal))
                         .size(11)
                         .color(palette.text_muted),
@@ -808,14 +809,18 @@ fn option_tile<'a>(
     palette: Palette,
 ) -> Element<'a, Message> {
     button(
-        text(label)
-            .font(font_mono(if active {
-                Weight::Semibold
-            } else {
-                Weight::Normal
-            }))
-            .size(13)
-            .wrapping(Wrapping::None),
+        container(
+            text(label)
+                .font(font_mono(if active {
+                    Weight::Semibold
+                } else {
+                    Weight::Normal
+                }))
+                .size(13)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .center_x(Length::Fill),
     )
     .width(Length::FillPortion(1))
     .padding(Padding::from([10, 12]))
