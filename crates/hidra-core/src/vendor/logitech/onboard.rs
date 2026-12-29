@@ -208,11 +208,13 @@ fn read_runtime_polling_rate_hz(
     Ok(None)
 }
 
-fn encode_report_rate_period_ms(hz: u16) -> u8 {
-    if hz == 0 {
-        return 0;
+fn encode_report_rate_period_ms(hz: u16) -> Result<u8, SessionError> {
+    if hz == 0 || hz > 1000 || !1000u16.is_multiple_of(hz) {
+        return Err(SessionError::Protocol(format!(
+            "polling rate {hz} Hz cannot be encoded in onboard profile format 0x{SUPPORTED_PROFILE_FORMAT_ID:02X}"
+        )));
     }
-    u8::try_from(1000u16 / hz).unwrap_or(0)
+    Ok((1000 / hz) as u8)
 }
 
 fn read_sector(
@@ -260,8 +262,17 @@ fn patch_profile_sector(
         )));
     }
 
+    let payload_len = sector.len() - 2;
+    let expected_crc = crc16_ccitt(&sector[..payload_len]);
+    let actual_crc = u16::from_be_bytes([sector[payload_len], sector[payload_len + 1]]);
+    if actual_crc != expected_crc {
+        return Err(SessionError::Protocol(format!(
+            "onboard profile sector CRC mismatch (expected 0x{expected_crc:04X}, got 0x{actual_crc:04X})"
+        )));
+    }
+
     if let Some(hz) = polling_rate_hz {
-        sector[PROFILE_OFFSET_REPORT_RATE] = encode_report_rate_period_ms(hz);
+        sector[PROFILE_OFFSET_REPORT_RATE] = encode_report_rate_period_ms(hz)?;
     }
 
     if let Some(dpi_value) = dpi {
@@ -275,7 +286,6 @@ fn patch_profile_sector(
         sector[slot_offset..slot_offset + 2].copy_from_slice(&dpi_value.to_le_bytes());
     }
 
-    let payload_len = sector.len() - 2;
     let crc = crc16_ccitt(&sector[..payload_len]);
     sector[payload_len..].copy_from_slice(&crc.to_be_bytes());
     Ok(())

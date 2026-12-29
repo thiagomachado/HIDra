@@ -314,3 +314,89 @@ fn test_save_onboard_rejects_zero_or_tiny_sector_size_without_writing() {
         );
     }
 }
+
+#[test]
+fn test_save_onboard_rejects_corrupted_sector_crc_without_writing() {
+    let sector_size = 32usize;
+    let mut corrupted_sector = build_sample_sector(sector_size, 4, 2);
+    let expected_crc = crc16_ccitt(&corrupted_sector[..sector_size - 2]);
+    // Corrupt the trailing CRC byte
+    corrupted_sector[sector_size - 1] ^= 0xFF;
+    let actual_crc = u16::from_be_bytes([
+        corrupted_sector[sector_size - 2],
+        corrupted_sector[sector_size - 1],
+    ]);
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+        Ok(reply(ONBOARD_IDX, 0x04, &2u16.to_be_bytes())),
+        Ok(feature_lookup_reply(DPI_IDX)),
+        Ok(reply(DPI_IDX, 0x02, &[0x00, 0x09, 0x60, 0x03, 0x20])),
+        Ok(feature_lookup_reply(0x00)),
+        Ok(feature_lookup_reply(LEGACY_RATE_IDX)),
+        Ok(reply(LEGACY_RATE_IDX, 0x01, &[1])),
+    ];
+    for chunk in corrupted_sector.chunks(16) {
+        responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
+    }
+
+    let mut transport = MockTransport::new(responses);
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    match err {
+        SessionError::Protocol(msg) => {
+            assert!(
+                msg.contains(&format!("0x{expected_crc:04X}"))
+                    && msg.contains(&format!("0x{actual_crc:04X}")),
+                "expected CRC hex values in error message, got: {msg}"
+            );
+        }
+        other => panic!("expected SessionError::Protocol, got: {other:?}"),
+    }
+    assert!(
+        !transport.written.iter().any(|f| is_onboard_write_frame(f)),
+        "must not emit any 0x8100 write frames on CRC mismatch"
+    );
+}
+
+#[test]
+fn test_save_onboard_rejects_unsupported_extended_polling_rate_without_writing() {
+    let sector_size = 32usize;
+    let original_sector = build_sample_sector(sector_size, 2, 0);
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            2,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+        Ok(feature_lookup_reply(DPI_IDX)),
+        Ok(reply(DPI_IDX, 0x02, &[0x00, 0x06, 0x40, 0x03, 0x20])),
+        Ok(feature_lookup_reply(EXT_RATE_IDX)),
+        // index 4 -> 2000 Hz
+        Ok(reply(EXT_RATE_IDX, 0x01, &[4])),
+    ];
+    for chunk in original_sector.chunks(16) {
+        responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
+    }
+
+    let mut transport = MockTransport::new(responses);
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    assert!(matches!(err, SessionError::Protocol(ref msg) if msg.contains("2000 Hz")));
+    assert!(
+        !transport.written.iter().any(|f| is_onboard_write_frame(f)),
+        "must not emit any 0x8100 write frames for unsupported 2000 Hz rate"
+    );
+}
