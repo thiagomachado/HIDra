@@ -214,7 +214,11 @@ fn encode_report_rate_period_ms(hz: u16) -> Result<u8, SessionError> {
             "polling rate {hz} Hz cannot be encoded in onboard profile format 0x{SUPPORTED_PROFILE_FORMAT_ID:02X}"
         )));
     }
-    Ok((1000 / hz) as u8)
+    u8::try_from(1000 / hz).map_err(|_| {
+        SessionError::Protocol(format!(
+            "polling rate {hz} Hz cannot be encoded in onboard profile format 0x{SUPPORTED_PROFILE_FORMAT_ID:02X}"
+        ))
+    })
 }
 
 fn read_sector(
