@@ -59,7 +59,7 @@ fn build_sample_sector(size: usize, report_rate_byte: u8, default_dpi_idx: u8) -
 }
 
 fn is_onboard_write_frame(frame: &[u8]) -> bool {
-    frame.len() >= 4 && frame[2] == ONBOARD_IDX && matches!(frame[3] >> 4, 0x06 | 0x07 | 0x08)
+    frame.len() >= 4 && frame[2] == ONBOARD_IDX && matches!(frame[3] >> 4, 0x06..=0x08)
 }
 
 #[test]
@@ -129,8 +129,14 @@ fn test_save_onboard_reads_patches_crc_and_writes_preserving_other_bytes() {
 
     // fn 0x06 memoryAddrWrite: sector_id=2, offset=0, length=32
     assert_eq!(write_frames[0][3] >> 4, 0x06);
-    assert_eq!(u16::from_be_bytes([write_frames[0][4], write_frames[0][5]]), 2);
-    assert_eq!(u16::from_be_bytes([write_frames[0][6], write_frames[0][7]]), 0);
+    assert_eq!(
+        u16::from_be_bytes([write_frames[0][4], write_frames[0][5]]),
+        2
+    );
+    assert_eq!(
+        u16::from_be_bytes([write_frames[0][6], write_frames[0][7]]),
+        0
+    );
     assert_eq!(
         u16::from_be_bytes([write_frames[0][8], write_frames[0][9]]),
         sector_size as u16
@@ -268,8 +274,10 @@ fn test_save_onboard_in_host_mode_still_writes_and_returns_note() {
 
     assert_eq!(result.slot, 1);
     assert!(
-        result.notes.iter().any(|n| n.contains("Onboard mode")
-            && n.contains("other computers")),
+        result
+            .notes
+            .iter()
+            .any(|n| n.contains("Onboard mode") && n.contains("other computers")),
         "expected Host mode advisory note, got: {:?}",
         result.notes
     );

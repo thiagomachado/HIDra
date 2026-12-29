@@ -24,9 +24,7 @@ use hidra_core::session::{
     list_device_backups_with, list_device_buttons_with, resolve_button_spec,
     restore_device_config_with, run_device_changes_with, save_device_onboard_profile_with,
 };
-use hidra_core::vendor::{
-    VendorDriver, VendorOnboardSave, VendorRegistry, VendorSessionSnapshot,
-};
+use hidra_core::vendor::{VendorDriver, VendorOnboardSave, VendorRegistry, VendorSessionSnapshot};
 
 const BASELINE_FILENAME: &str = "baseline.json";
 const LATEST_FILENAME: &str = "latest.json";
@@ -1584,8 +1582,7 @@ mod session_orchestration {
         let store = RecordingBackupStore::new(events.clone());
 
         let report =
-            save_device_onboard_profile_with(DEVICE_ID, &hid, &non_hid, &registry, &store)
-                .unwrap();
+            save_device_onboard_profile_with(DEVICE_ID, &hid, &non_hid, &registry, &store).unwrap();
 
         assert_eq!(
             report,
@@ -1643,7 +1640,13 @@ mod session_orchestration {
         }]));
         let registry = VendorRegistry::new(vec![]);
         assert!(matches!(
-            save_device_onboard_profile_with("045e:028e@1-2", &empty_hid, &non_hid, &registry, &store),
+            save_device_onboard_profile_with(
+                "045e:028e@1-2",
+                &empty_hid,
+                &non_hid,
+                &registry,
+                &store
+            ),
             Err(SessionError::ReadOnlyDevice { .. })
         ));
         assert!(events.lock().unwrap().is_empty());
