@@ -10,7 +10,7 @@ use crate::model::{
     DeviceProtocol, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
 };
 use crate::session::{ButtonInfo, ConfigChange, SessionError};
-use crate::vendor::{VendorDriver, VendorSessionSnapshot};
+use crate::vendor::{VendorDriver, VendorOnboardSave, VendorSessionSnapshot};
 
 /// USB Vendor ID for Logitech devices.
 pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
@@ -225,5 +225,20 @@ impl VendorDriver for LogitechDriver {
         let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
         let mut transport = backend.open(&device.path)?;
         write::restore_hidpp_snapshot(transport.as_mut(), device_index, snapshot)
+    }
+
+    fn save_onboard_profile(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let mut transport = backend.open(&device.path)?;
+        let saved = onboard::save_hidpp_onboard_profile(transport.as_mut(), device_index)?;
+        Ok(VendorOnboardSave {
+            slot: saved.slot,
+            notes: saved.notes,
+        })
     }
 }

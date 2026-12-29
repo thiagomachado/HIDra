@@ -15,6 +15,13 @@ pub struct VendorSessionSnapshot {
     pub buttons: Vec<ButtonInfo>,
 }
 
+/// Result returned by [`VendorDriver::save_onboard_profile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorOnboardSave {
+    pub slot: u8,
+    pub notes: Vec<String>,
+}
+
 /// Vendor-specific protocol driver that can enrich a physical HID device group.
 pub trait VendorDriver: Send + Sync {
     /// Returns `true` if this driver can handle the given physical device group.
@@ -98,6 +105,18 @@ pub trait VendorDriver: Send + Sync {
         _snapshot: &DeviceSnapshot,
         _backend: &dyn HidBackend,
     ) -> Result<Vec<String>, SessionError> {
+        Err(SessionError::UnsupportedDevice {
+            id: device.id.clone(),
+        })
+    }
+
+    /// Saves the active runtime configuration of `device` into its onboard memory.
+    fn save_onboard_profile(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
         Err(SessionError::UnsupportedDevice {
             id: device.id.clone(),
         })
@@ -239,6 +258,27 @@ impl VendorRegistry {
         for driver in &self.drivers {
             if driver.supports(group) {
                 match driver.restore_snapshot(device, group, snapshot, backend) {
+                    Err(SessionError::UnsupportedDevice { .. }) => continue,
+                    other => return other,
+                }
+            }
+        }
+        Err(SessionError::UnsupportedDevice {
+            id: device.id.clone(),
+        })
+    }
+
+    /// Saves the active runtime configuration of `device` to onboard memory using the first
+    /// supporting driver that handles it.
+    pub fn save_onboard_profile(
+        &self,
+        device: &HidDevice,
+        group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
+        for driver in &self.drivers {
+            if driver.supports(group) {
+                match driver.save_onboard_profile(device, group, backend) {
                     Err(SessionError::UnsupportedDevice { .. }) => continue,
                     other => return other,
                 }

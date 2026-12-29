@@ -7,7 +7,8 @@ use crate::vendor::VendorRegistry;
 
 use super::transaction::{ConfigSession, resolve_writable_hid_entry};
 use super::types::{
-    BackupListReport, ButtonListReport, CommitReport, ConfigChange, RestoreReport, SessionError,
+    BackupListReport, ButtonListReport, CommitReport, ConfigChange, OnboardSaveReport,
+    RestoreReport, SessionError,
 };
 
 /// Begins a session, queues `changes`, and commits them using the supplied backends, registry,
@@ -269,5 +270,26 @@ pub fn restore_device_snapshot_with(
     Ok(RestoreSnapshotResult {
         device_id: entry.device.id,
         notes,
+    })
+}
+
+/// Captures and persists a backup snapshot of `target` before saving its active runtime profile
+/// to onboard memory using the supplied backends, registry, and backup store.
+pub fn save_device_onboard_profile_with(
+    target: &str,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+    backup_store: &dyn BackupStore,
+) -> Result<OnboardSaveReport, SessionError> {
+    let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
+    let captured = registry.capture_snapshot(&entry.device, &entry.group, hid_backend)?;
+    let backup_path = backup_store.save(&captured.snapshot)?;
+    let saved = registry.save_onboard_profile(&entry.device, &entry.group, hid_backend)?;
+    Ok(OnboardSaveReport {
+        device_id: entry.device.id,
+        slot: saved.slot,
+        backup_path,
+        notes: saved.notes,
     })
 }
