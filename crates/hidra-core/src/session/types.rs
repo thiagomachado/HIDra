@@ -111,6 +111,15 @@ pub struct RestoreReport {
     pub notes: Vec<String>,
 }
 
+/// Summary produced after saving the active runtime profile to device onboard memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardSaveReport {
+    pub device_id: String,
+    pub slot: u8,
+    pub backup_path: PathBuf,
+    pub notes: Vec<String>,
+}
+
 /// JSON-serializable report for button listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ButtonListReport {

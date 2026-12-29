@@ -26,9 +26,9 @@ pub use inspect::{inspect_device, inspect_device_with, inspect_device_with_backe
 pub use model::DiscoveryResult;
 pub use session::{
     BackupListReport, ButtonInfo, ButtonListReport, CapturedDeviceSnapshot, CommitReport,
-    ConfigChange, ConfigSession, RestoreReport, RestoreSnapshotResult, RollbackOutcome,
-    SessionError, capture_device_snapshot_with, list_device_backups, list_device_backups_with,
-    list_device_buttons, list_device_buttons_with, resolve_button_spec, restore_device_config,
-    restore_device_config_with, restore_device_snapshot_with, run_device_changes,
-    run_device_changes_with,
+    ConfigChange, ConfigSession, OnboardSaveReport, RestoreReport, RestoreSnapshotResult,
+    RollbackOutcome, SessionError, capture_device_snapshot_with, list_device_backups,
+    list_device_backups_with, list_device_buttons, list_device_buttons_with, resolve_button_spec,
+    restore_device_config, restore_device_config_with, restore_device_snapshot_with,
+    run_device_changes, run_device_changes_with, save_device_onboard_profile_with,
 };
