@@ -4,7 +4,7 @@ use hidra_core::backup::{BackupStore, FsBackupStore};
 use hidra_core::capabilities::{DeviceCapability, DeviceInspection, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
-use hidra_core::session::ConfigChange;
+use hidra_core::session::{ConfigChange, ONBOARD_RUNTIME_NOTE};
 use hidra_ipc::{HidraService, OnboardSavedOutcome};
 
 pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
@@ -469,14 +469,28 @@ impl AppState {
                 let previous = edit.previous_inspection.take();
                 match result {
                     Ok(apply_result) => {
+                        let has_onboard_profiles = apply_result
+                            .inspection
+                            .capabilities
+                            .iter()
+                            .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. }));
+                        let notes: Vec<String> = if has_onboard_profiles {
+                            apply_result
+                                .notes
+                                .into_iter()
+                                .filter(|note| note != ONBOARD_RUNTIME_NOTE)
+                                .collect()
+                        } else {
+                            apply_result.notes
+                        };
                         *inspection = InspectionState::Loaded(apply_result.inspection);
                         edit.has_unsaved_onboard_changes = true;
-                        edit.feedback = if apply_result.notes.is_empty() {
+                        edit.feedback = if notes.is_empty() {
                             None
                         } else {
                             Some(ActionFeedback {
                                 kind: ActionFeedbackKind::Info,
-                                messages: apply_result.notes,
+                                messages: notes,
                             })
                         };
                     }
@@ -490,9 +504,21 @@ impl AppState {
                         });
                     }
                     Err(ApplyError::RefreshFailed { message, notes }) => {
+                        let has_onboard_profiles = matches!(
+                            inspection,
+                            InspectionState::Loaded(data)
+                                if data.capabilities.iter().any(|cap| matches!(
+                                    cap,
+                                    DeviceCapability::OnboardProfiles { .. }
+                                ))
+                        );
                         edit.has_unsaved_onboard_changes = true;
                         let mut messages = vec![message];
-                        messages.extend(notes);
+                        messages.extend(
+                            notes.into_iter().filter(|note| {
+                                !has_onboard_profiles || note != ONBOARD_RUNTIME_NOTE
+                            }),
+                        );
                         edit.feedback = Some(ActionFeedback {
                             kind: ActionFeedbackKind::Info,
                             messages,
@@ -2128,5 +2154,57 @@ mod tests {
             }),
         }));
         assert!(!state.is_saving_onboard());
+    }
+
+    #[test]
+    fn test_apply_change_suppresses_redundant_onboard_runtime_note_when_save_hint_shown() {
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+        let mut inspection = sample_inspection("mouse:1");
+        inspection
+            .capabilities
+            .push(DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            });
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(Box::new(inspection.clone())),
+        }));
+
+        assert!(state.apply_message(Message::SetDpi(1600)));
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(ApplyResult {
+                inspection: Box::new(inspection.clone()),
+                notes: vec![ONBOARD_RUNTIME_NOTE.to_owned()],
+            }),
+        }));
+
+        let ActiveScreen::MouseDetail { edit, .. } = &state.screen else {
+            panic!("expected MouseDetail");
+        };
+        assert!(edit.has_unsaved_onboard_changes);
+        assert!(edit.feedback.is_none());
+
+        // Non-redundant notes are still preserved.
+        assert!(state.apply_message(Message::SetDpi(1200)));
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 3,
+            result: Ok(ApplyResult {
+                inspection: Box::new(inspection),
+                notes: vec![ONBOARD_RUNTIME_NOTE.to_owned(), "Other note.".to_owned()],
+            }),
+        }));
+
+        let ActiveScreen::MouseDetail { edit, .. } = &state.screen else {
+            panic!("expected MouseDetail");
+        };
+        assert_eq!(
+            edit.feedback.as_ref().map(|f| f.messages.as_slice()),
+            Some(&["Other note.".to_owned()][..])
+        );
     }
 }

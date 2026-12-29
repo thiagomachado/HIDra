@@ -14,4 +14,4 @@ pub use types::{
     BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, OnboardSaveReport,
     RestoreReport, RollbackOutcome, SessionError,
 };
-pub use validation::resolve_button_spec;
+pub use validation::{ONBOARD_RUNTIME_NOTE, resolve_button_spec};
