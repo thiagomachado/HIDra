@@ -72,11 +72,13 @@ pub struct PollingSectionView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileView {
+    pub active_slot: Option<u8>,
     pub slot_label: Option<String>,
     pub name: Option<String>,
     pub mode_label: Option<String>,
     pub current_mode: Option<ProfileMode>,
     pub supports_profile_mode: bool,
+    pub supports_onboard_save: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,11 +460,13 @@ fn build_profile(
         && matches!(summary.mode, Some(ProfileMode::Onboard | ProfileMode::Host));
 
     Some(ProfileView {
+        active_slot: summary.active_slot,
         slot_label,
         name,
         mode_label,
         current_mode: summary.mode,
         supports_profile_mode,
+        supports_onboard_save: has_onboard_profiles,
     })
 }
 
@@ -772,6 +776,8 @@ mod tests {
         assert_eq!(profile.mode_label.as_deref(), Some("Onboard"));
         assert_eq!(profile.current_mode, Some(ProfileMode::Onboard));
         assert!(profile.supports_profile_mode);
+        assert!(profile.supports_onboard_save);
+        assert_eq!(profile.active_slot, Some(1));
         assert_eq!(model.onboard_slot_footer.as_deref(), Some("Slot 1/4"));
 
         assert_eq!(model.firmware_footer.as_deref(), Some("24.1.15"));
