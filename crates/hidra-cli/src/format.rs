@@ -566,7 +566,10 @@ pub fn format_restore_report_json(report: &RestoreReport) -> Result<String, serd
 
 /// Formats an onboard profile save outcome as aligned English text.
 pub fn format_onboard_saved(outcome: &OnboardSavedOutcome) -> String {
-    let mut out = format!("Saved onboard Slot {} on {}\n", outcome.slot, outcome.device_id);
+    let mut out = format!(
+        "Saved onboard Slot {} on {}\n",
+        outcome.slot, outcome.device_id
+    );
     for note in &outcome.notes {
         push_kv_width(&mut out, "  ", 8, "Note:", note);
     }

@@ -152,7 +152,8 @@ fn test_frame_round_trip() {
     write_frame(&mut save_onboard_resp_wire, &save_onboard_resp)
         .expect("write_frame save_onboard resp");
     let decoded_save_onboard_resp: IpcResponse =
-        read_frame(&mut Cursor::new(&save_onboard_resp_wire)).expect("read_frame save_onboard resp");
+        read_frame(&mut Cursor::new(&save_onboard_resp_wire))
+            .expect("read_frame save_onboard resp");
     assert_eq!(decoded_save_onboard_resp, save_onboard_resp);
 }
 

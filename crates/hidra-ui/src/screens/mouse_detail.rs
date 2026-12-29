@@ -927,22 +927,22 @@ fn right_inspector<'a>(
                 } else if let Some(mode) = &profile.mode_label {
                     prof_col = prof_col.push(inspector_kv("Mode", mode.clone(), palette, false));
                 }
-                if edit.has_unsaved_onboard_changes {
-                    prof_col = prof_col.push(
-                        text("Runtime changes are temporary until saved to device memory.")
-                            .font(font_ui(Weight::Normal))
-                            .size(11)
-                            .color(palette.status_warn),
-                    );
-                } else {
-                    prof_col = prof_col.push(
-                        text("Changes are temporary until saved to onboard memory.")
-                            .font(font_ui(Weight::Normal))
-                            .size(11)
-                            .color(palette.text_muted),
-                    );
-                }
                 if profile.supports_onboard_save {
+                    if edit.has_unsaved_onboard_changes {
+                        prof_col = prof_col.push(
+                            text("Runtime changes are temporary until saved to device memory.")
+                                .font(font_ui(Weight::Normal))
+                                .size(11)
+                                .color(palette.status_warn),
+                        );
+                    } else {
+                        prof_col = prof_col.push(
+                            text("Changes are temporary until saved to onboard memory.")
+                                .font(font_ui(Weight::Normal))
+                                .size(11)
+                                .color(palette.text_muted),
+                        );
+                    }
                     prof_col = prof_col.push(onboard_save_control(profile, edit, is_busy, palette));
                 }
                 col = col.push(prof_col);
@@ -1081,7 +1081,7 @@ fn onboard_save_control<'a>(
         };
         let confirm_label = match profile.active_slot {
             Some(slot) => format!("Overwrite Slot {slot}"),
-            None => "Overwrite Slot".to_owned(),
+            None => "Overwrite Active Slot".to_owned(),
         };
 
         let mut confirm_col = column![

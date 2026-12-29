@@ -37,8 +37,7 @@ pub(crate) const PROFILE_OFFSET_DPI_SLOTS: usize = 0x03;
 /// Number of DPI stage slots stored in the supported profile format.
 pub(crate) const PROFILE_DPI_SLOT_COUNT: usize = 5;
 
-const MIN_PROFILE_SECTOR_LEN: usize =
-    PROFILE_OFFSET_DPI_SLOTS + PROFILE_DPI_SLOT_COUNT * 2 + 2;
+const MIN_PROFILE_SECTOR_LEN: usize = PROFILE_OFFSET_DPI_SLOTS + PROFILE_DPI_SLOT_COUNT * 2 + 2;
 
 const ONBOARD_CHUNK_SIZE: usize = 16;
 const MODE_HOST: u8 = 2;
@@ -178,8 +177,7 @@ fn read_runtime_dpi(
     transport: &mut dyn HidTransport,
     device_index: u8,
 ) -> Result<Option<u16>, SessionError> {
-    let Some(dpi_idx) =
-        resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)?
+    let Some(dpi_idx) = resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)?
     else {
         return Ok(None);
     };
@@ -300,7 +298,12 @@ fn write_sector(
         0x06,
         &[sec_hi, sec_lo, 0x00, 0x00, len_hi, len_lo],
     )
-    .map_err(|err| map_call_error(err, &format!("starting write to onboard sector {sector_id}")))?;
+    .map_err(|err| {
+        map_call_error(
+            err,
+            &format!("starting write to onboard sector {sector_id}"),
+        )
+    })?;
 
     for (chunk_idx, chunk) in sector.chunks(ONBOARD_CHUNK_SIZE).enumerate() {
         let mut padded = [0u8; ONBOARD_CHUNK_SIZE];
@@ -316,7 +319,10 @@ fn write_sector(
     }
 
     send_and_receive_checked(transport, device_index, onboard_idx, 0x08, &[]).map_err(|err| {
-        map_call_error(err, &format!("finalizing write to onboard sector {sector_id}"))
+        map_call_error(
+            err,
+            &format!("finalizing write to onboard sector {sector_id}"),
+        )
     })?;
 
     Ok(())
@@ -329,14 +335,12 @@ pub(crate) fn save_hidpp_onboard_profile(
     transport: &mut dyn HidTransport,
     device_index: u8,
 ) -> Result<OnboardSaveResult, SessionError> {
-    let onboard_idx =
-        resolve_feature_index(transport, device_index, FEATURE_ID_ONBOARD_PROFILES)?.ok_or_else(
-            || {
-                SessionError::Protocol(format!(
-                    "device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}"
-                ))
-            },
-        )?;
+    let onboard_idx = resolve_feature_index(transport, device_index, FEATURE_ID_ONBOARD_PROFILES)?
+        .ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "device does not expose HID++ feature 0x{FEATURE_ID_ONBOARD_PROFILES:04X}"
+            ))
+        })?;
 
     let desc = read_descriptor(transport, device_index, onboard_idx)?;
     validate_descriptor(&desc)?;
