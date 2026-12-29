@@ -11,8 +11,8 @@ pub use client::{resolve_service, resolve_service_with_env};
 pub use commit::{CommitError, commit_device_changes};
 pub use protocol::{
     ApplyChangesOutcome, DEFAULT_SOCKET_PATH, FrameError, IpcError, IpcRequest, IpcResponse,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestPayload, ResponsePayload, RestoreSnapshotOutcome,
-    read_frame, write_frame,
+    MAX_FRAME_BYTES, OnboardSavedOutcome, PROTOCOL_VERSION, RequestPayload, ResponsePayload,
+    RestoreSnapshotOutcome, read_frame, write_frame,
 };
 pub use service::{
     DiscoverOutcome, HidraService, LocalHidraService, LocalHidraServiceRef, PongInfo,

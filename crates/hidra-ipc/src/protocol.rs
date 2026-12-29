@@ -49,6 +49,9 @@ pub enum RequestPayload {
         target: String,
         snapshot: DeviceSnapshot,
     },
+    SaveToOnboard {
+        target: String,
+    },
 }
 
 /// Top-level response envelope returned from `hidrad` to a client.
@@ -77,6 +80,7 @@ pub enum ResponsePayload {
     },
     ApplyChanges(ApplyChangesOutcome),
     RestoreSnapshot(RestoreSnapshotOutcome),
+    OnboardSaved(OnboardSavedOutcome),
 }
 
 /// Summary returned after committing configuration changes through [`crate::HidraService`].
@@ -91,6 +95,14 @@ pub struct ApplyChangesOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreSnapshotOutcome {
     pub device_id: String,
+    pub notes: Vec<String>,
+}
+
+/// Summary returned after saving a device's active profile to onboard memory through [`crate::HidraService`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardSavedOutcome {
+    pub device_id: String,
+    pub slot: u8,
     pub notes: Vec<String>,
 }
 

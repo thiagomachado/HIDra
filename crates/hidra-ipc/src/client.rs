@@ -15,8 +15,8 @@ use crate::protocol::IpcError;
 #[cfg(unix)]
 use crate::protocol::{
     ApplyChangesOutcome, DEFAULT_SOCKET_PATH, FrameError, IpcRequest, IpcResponse,
-    PROTOCOL_VERSION, RequestPayload, ResponsePayload, RestoreSnapshotOutcome, read_frame,
-    write_frame,
+    OnboardSavedOutcome, PROTOCOL_VERSION, RequestPayload, ResponsePayload, RestoreSnapshotOutcome,
+    read_frame, write_frame,
 };
 #[cfg(unix)]
 use crate::service::{DiscoverOutcome, PongInfo};
@@ -212,6 +212,17 @@ impl HidraService for UnixSocketClient {
             ResponsePayload::RestoreSnapshot(outcome) => Ok(outcome),
             other => Err(IpcError::Protocol(format!(
                 "unexpected response payload for RestoreSnapshot: {other:?}"
+            ))),
+        }
+    }
+
+    fn save_to_onboard(&self, target: &str) -> Result<OnboardSavedOutcome, IpcError> {
+        match self.send_request(RequestPayload::SaveToOnboard {
+            target: target.to_string(),
+        })? {
+            ResponsePayload::OnboardSaved(outcome) => Ok(outcome),
+            other => Err(IpcError::Protocol(format!(
+                "unexpected response payload for SaveToOnboard: {other:?}"
             ))),
         }
     }

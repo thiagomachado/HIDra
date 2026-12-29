@@ -7,11 +7,11 @@ use hidra_core::vendor::VendorRegistry;
 use hidra_core::{
     MemoryBackupStore, MemoryDeviceConfigStore, capture_device_snapshot_with,
     discover_devices_with_config, inspect_device_with, list_device_buttons_with,
-    restore_device_snapshot_with, run_device_changes_with,
+    restore_device_snapshot_with, run_device_changes_with, save_device_onboard_profile_with,
 };
 use hidra_ipc::{
-    ApplyChangesOutcome, IpcError, IpcRequest, IpcResponse, PROTOCOL_VERSION, RequestPayload,
-    ResponsePayload, RestoreSnapshotOutcome,
+    ApplyChangesOutcome, IpcError, IpcRequest, IpcResponse, OnboardSavedOutcome, PROTOCOL_VERSION,
+    RequestPayload, ResponsePayload, RestoreSnapshotOutcome,
 };
 
 use crate::auth::{Authorizer, PeerCredentials, PolkitAction};
@@ -26,9 +26,9 @@ pub fn required_action(payload: &RequestPayload) -> Option<PolkitAction> {
         | RequestPayload::Inspect { .. }
         | RequestPayload::ListButtons { .. }
         | RequestPayload::CaptureSnapshot { .. } => Some(PolkitAction::Read),
-        RequestPayload::ApplyChanges { .. } | RequestPayload::RestoreSnapshot { .. } => {
-            Some(PolkitAction::Configure)
-        }
+        RequestPayload::ApplyChanges { .. }
+        | RequestPayload::RestoreSnapshot { .. }
+        | RequestPayload::SaveToOnboard { .. } => Some(PolkitAction::Configure),
     }
 }
 
@@ -213,6 +213,21 @@ impl<A: Authorizer> DaemonHandler<A> {
                     notes: result.notes,
                 }))
             }
+            RequestPayload::SaveToOnboard { target } => {
+                let backup_store = MemoryBackupStore::new();
+                let report = save_device_onboard_profile_with(
+                    &target,
+                    hid,
+                    non_hid,
+                    registry,
+                    &backup_store,
+                )?;
+                Ok(ResponsePayload::OnboardSaved(OnboardSavedOutcome {
+                    device_id: report.device_id,
+                    slot: report.slot,
+                    notes: report.notes,
+                }))
+            }
         })
     }
 }
@@ -272,6 +287,12 @@ mod tests {
                     structured: StructuredSnapshot::default(),
                     vendor_blob: None,
                 }
+            }),
+            Some(PolkitAction::Configure)
+        );
+        assert_eq!(
+            required_action(&RequestPayload::SaveToOnboard {
+                target: "dev".to_string()
             }),
             Some(PolkitAction::Configure)
         );
