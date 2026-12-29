@@ -35,8 +35,10 @@ pub fn view<'a>(
     let palette = state.theme.palette();
     let model = resolve_model(state, device_id, inspection);
     let is_loading = state.is_inspecting() || matches!(inspection, InspectionState::Loading);
-    let is_busy = is_loading || edit.is_applying;
-    let status_label = if edit.is_applying {
+    let is_busy = is_loading || edit.is_applying || edit.is_saving_onboard;
+    let status_label = if edit.is_saving_onboard {
+        "Saving to onboard…"
+    } else if edit.is_applying {
         "Applying…"
     } else {
         "Inspecting…"
@@ -49,7 +51,7 @@ pub fn view<'a>(
         vertical_rule(palette.border),
         center_stage(&model, inspection, edit, is_busy, palette),
         vertical_rule(palette.border),
-        right_inspector(&model, inspection, is_busy, palette),
+        right_inspector(&model, inspection, edit, is_busy, palette),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -350,14 +352,16 @@ fn center_stage<'a>(
                 .size(12)
                 .color(palette.text_secondary),
             Space::new().width(Length::Fill),
-            text(if edit.is_applying {
+            text(if edit.is_saving_onboard {
+                "Saving to onboard…"
+            } else if edit.is_applying {
                 "Applying…"
             } else {
                 "Live controls"
             })
             .font(font_mono(Weight::Normal))
             .size(11)
-            .color(if edit.is_applying {
+            .color(if edit.is_saving_onboard || edit.is_applying {
                 palette.accent
             } else {
                 palette.text_muted
@@ -492,7 +496,7 @@ fn stage_header<'a>(model: &MouseDetailModel, palette: Palette) -> Element<'a, M
 fn feedback_banner<'a>(feedback: &ActionFeedback, palette: Palette) -> Element<'a, Message> {
     let (title, title_color, is_error) = match feedback.kind {
         ActionFeedbackKind::Info => ("Notice", palette.status_warn, false),
-        ActionFeedbackKind::Error => ("Failed to apply change", palette.status_err, true),
+        ActionFeedbackKind::Error => ("Action failed", palette.status_err, true),
     };
 
     let mut msg_col = column![
@@ -847,6 +851,7 @@ fn read_only_tile<'a>(label: String, active: bool, palette: Palette) -> Element<
 fn right_inspector<'a>(
     model: &MouseDetailModel,
     inspection: &'a InspectionState,
+    edit: &'a DetailEditState,
     is_busy: bool,
     palette: Palette,
 ) -> Element<'a, Message> {
@@ -921,6 +926,24 @@ fn right_inspector<'a>(
                     prof_col = prof_col.push(profile_mode_toggle(profile, is_busy, palette));
                 } else if let Some(mode) = &profile.mode_label {
                     prof_col = prof_col.push(inspector_kv("Mode", mode.clone(), palette, false));
+                }
+                if edit.has_unsaved_onboard_changes {
+                    prof_col = prof_col.push(
+                        text("Runtime changes are temporary until saved to device memory.")
+                            .font(font_ui(Weight::Normal))
+                            .size(11)
+                            .color(palette.status_warn),
+                    );
+                } else {
+                    prof_col = prof_col.push(
+                        text("Changes are temporary until saved to onboard memory.")
+                            .font(font_ui(Weight::Normal))
+                            .size(11)
+                            .color(palette.text_muted),
+                    );
+                }
+                if profile.supports_onboard_save {
+                    prof_col = prof_col.push(onboard_save_control(profile, edit, is_busy, palette));
                 }
                 col = col.push(prof_col);
             }
@@ -1043,6 +1066,91 @@ fn profile_mode_toggle<'a>(
     .spacing(8)
     .align_y(Alignment::Center)
     .into()
+}
+
+fn onboard_save_control<'a>(
+    profile: &ProfileView,
+    edit: &'a DetailEditState,
+    is_busy: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
+    if edit.confirming_onboard_save {
+        let prompt = match profile.active_slot {
+            Some(slot) => format!("Overwrite Slot {slot}?"),
+            None => "Overwrite active slot?".to_owned(),
+        };
+        let confirm_label = match profile.active_slot {
+            Some(slot) => format!("Overwrite Slot {slot}"),
+            None => "Overwrite Slot".to_owned(),
+        };
+
+        let mut confirm_col = column![
+            text(prompt)
+                .font(font_ui(Weight::Semibold))
+                .size(12)
+                .color(palette.text_primary),
+        ]
+        .spacing(8)
+        .width(Length::Fill);
+
+        if profile.current_mode == Some(ProfileMode::Host) {
+            confirm_col = confirm_col.push(
+                text("Host mode is active. Saved settings write to onboard memory and take effect when you switch to Onboard mode.")
+                    .font(font_ui(Weight::Normal))
+                    .size(11)
+                    .color(palette.text_secondary),
+            );
+        }
+
+        let cancel_btn = button(
+            text("Cancel")
+                .font(font_ui(Weight::Medium))
+                .size(11)
+                .wrapping(Wrapping::None),
+        )
+        .padding(Padding::from([6, 10]))
+        .style(secondary_button_style(palette))
+        .on_press_maybe((!is_busy).then_some(Message::CancelSaveToOnboard));
+
+        let overwrite_btn = button(
+            text(confirm_label)
+                .font(font_ui(Weight::Medium))
+                .size(11)
+                .wrapping(Wrapping::None),
+        )
+        .padding(Padding::from([6, 10]))
+        .style(primary_button_style(palette))
+        .on_press_maybe((!is_busy).then_some(Message::ConfirmSaveToOnboard));
+
+        confirm_col = confirm_col.push(
+            row![cancel_btn, Space::new().width(Length::Fill), overwrite_btn]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        );
+
+        container(confirm_col)
+            .width(Length::Fill)
+            .padding(Padding::from([10, 12]))
+            .style(permission_banner_style(palette))
+            .into()
+    } else {
+        button(
+            container(
+                text("Save to Onboard Memory")
+                    .font(font_ui(Weight::Medium))
+                    .size(12)
+                    .wrapping(Wrapping::None),
+            )
+            .width(Length::Fill)
+            .center_x(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([8, 12]))
+        .style(primary_button_style(palette))
+        .on_press_maybe((!is_busy).then_some(Message::RequestSaveToOnboard))
+        .into()
+    }
 }
 
 fn inspector_section_title<'a>(title: &'a str, palette: Palette) -> Element<'a, Message> {
@@ -1306,27 +1414,32 @@ mod tests {
         let edits = [
             DetailEditState {
                 is_applying: true,
-                dpi_draft: None,
-                feedback: None,
-                previous_inspection: None,
+                ..DetailEditState::default()
             },
             DetailEditState {
-                is_applying: false,
+                is_saving_onboard: true,
+                has_unsaved_onboard_changes: true,
+                ..DetailEditState::default()
+            },
+            DetailEditState {
+                confirming_onboard_save: true,
+                has_unsaved_onboard_changes: true,
+                ..DetailEditState::default()
+            },
+            DetailEditState {
                 dpi_draft: Some(2400),
                 feedback: Some(ActionFeedback {
                     kind: ActionFeedbackKind::Info,
                     messages: vec!["Volatile in onboard mode".to_owned()],
                 }),
-                previous_inspection: None,
+                ..DetailEditState::default()
             },
             DetailEditState {
-                is_applying: false,
-                dpi_draft: None,
                 feedback: Some(ActionFeedback {
                     kind: ActionFeedbackKind::Error,
                     messages: vec!["Device disconnected".to_owned()],
                 }),
-                previous_inspection: None,
+                ..DetailEditState::default()
             },
         ];
 

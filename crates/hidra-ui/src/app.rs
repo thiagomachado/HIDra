@@ -5,7 +5,7 @@ use hidra_core::capabilities::{DeviceCapability, DeviceInspection, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
 use hidra_core::session::ConfigChange;
-use hidra_ipc::HidraService;
+use hidra_ipc::{HidraService, OnboardSavedOutcome};
 
 pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
 pub const INITIAL_WINDOW_HEIGHT: f32 = 760.0;
@@ -56,9 +56,25 @@ pub enum ApplyError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetailEditState {
     pub is_applying: bool,
+    pub is_saving_onboard: bool,
+    pub confirming_onboard_save: bool,
+    pub has_unsaved_onboard_changes: bool,
     pub dpi_draft: Option<u16>,
     pub feedback: Option<ActionFeedback>,
     pub previous_inspection: Option<Box<DeviceInspection>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingTask {
+    ApplyChange {
+        device_id: String,
+        request_id: u64,
+        change: ConfigChange,
+    },
+    SaveToOnboard {
+        device_id: String,
+        request_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +110,14 @@ pub enum Message {
         device_id: String,
         request_id: u64,
         result: Result<ApplyResult, ApplyError>,
+    },
+    RequestSaveToOnboard,
+    CancelSaveToOnboard,
+    ConfirmSaveToOnboard,
+    SaveToOnboardFinished {
+        device_id: String,
+        request_id: u64,
+        result: Result<OnboardSavedOutcome, String>,
     },
     DismissFeedback,
 }
@@ -172,6 +196,15 @@ impl AppState {
         )
     }
 
+    /// Returns `true` when the active screen is currently saving the active profile to onboard memory.
+    #[cfg(test)]
+    pub fn is_saving_onboard(&self) -> bool {
+        matches!(
+            &self.screen,
+            ActiveScreen::MouseDetail { edit, .. } if edit.is_saving_onboard
+        )
+    }
+
     fn start_mouse_inspection(&mut self, device_id: String) -> u64 {
         self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
         let request_id = self.next_inspection_request_id;
@@ -184,7 +217,7 @@ impl AppState {
         request_id
     }
 
-    fn begin_apply_change(&mut self, change: ConfigChange) -> Option<(String, u64, ConfigChange)> {
+    fn begin_apply_change(&mut self, change: ConfigChange) -> Option<PendingTask> {
         let ActiveScreen::MouseDetail {
             device_id,
             request_id,
@@ -194,7 +227,7 @@ impl AppState {
         else {
             return None;
         };
-        if edit.is_applying {
+        if edit.is_applying || edit.is_saving_onboard {
             return None;
         }
         self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
@@ -203,9 +236,14 @@ impl AppState {
         edit.previous_inspection = Some(data.clone());
         apply_optimistic_change(data, &change);
         edit.is_applying = true;
+        edit.confirming_onboard_save = false;
         edit.dpi_draft = None;
         edit.feedback = None;
-        Some((device_id.clone(), next_req_id, change))
+        Some(PendingTask::ApplyChange {
+            device_id: device_id.clone(),
+            request_id: next_req_id,
+            change,
+        })
     }
 
     /// Applies a pure state transition for `message`, returning `true` if accepted/applied.
@@ -214,10 +252,7 @@ impl AppState {
         self.apply_message_inner(message).0
     }
 
-    fn apply_message_inner(
-        &mut self,
-        message: Message,
-    ) -> (bool, Option<(String, u64, ConfigChange)>) {
+    fn apply_message_inner(&mut self, message: Message) -> (bool, Option<PendingTask>) {
         match message {
             Message::RefreshRequested => match &self.screen {
                 ActiveScreen::Home => {
@@ -233,7 +268,10 @@ impl AppState {
                     edit,
                     ..
                 } => {
-                    if matches!(inspection, InspectionState::Loading) || edit.is_applying {
+                    if matches!(inspection, InspectionState::Loading)
+                        || edit.is_applying
+                        || edit.is_saving_onboard
+                    {
                         return (false, None);
                     }
                     let id = device_id.clone();
@@ -322,7 +360,7 @@ impl AppState {
                 else {
                     return (false, None);
                 };
-                if edit.is_applying {
+                if edit.is_applying || edit.is_saving_onboard {
                     return (false, None);
                 }
                 edit.dpi_draft = Some(dpi);
@@ -334,7 +372,7 @@ impl AppState {
                         inspection: InspectionState::Loaded(data),
                         edit,
                         ..
-                    } if !edit.is_applying => (
+                    } if !edit.is_applying && !edit.is_saving_onboard => (
                         edit.dpi_draft.take(),
                         data.telemetry.dpi.as_ref().map(|d| d.current),
                     ),
@@ -355,7 +393,9 @@ impl AppState {
                         inspection: InspectionState::Loaded(data),
                         edit,
                         ..
-                    } if !edit.is_applying => data.telemetry.dpi.as_ref().map(|d| d.current),
+                    } if !edit.is_applying && !edit.is_saving_onboard => {
+                        data.telemetry.dpi.as_ref().map(|d| d.current)
+                    }
                     _ => return (false, None),
                 };
                 if current_dpi == Some(dpi) {
@@ -370,7 +410,9 @@ impl AppState {
                         inspection: InspectionState::Loaded(data),
                         edit,
                         ..
-                    } if !edit.is_applying => data.telemetry.polling_rate_hz,
+                    } if !edit.is_applying && !edit.is_saving_onboard => {
+                        data.telemetry.polling_rate_hz
+                    }
                     _ => return (false, None),
                 };
                 if current_hz == Some(hz) {
@@ -389,6 +431,7 @@ impl AppState {
                         edit,
                         ..
                     } if !edit.is_applying
+                        && !edit.is_saving_onboard
                         && data
                             .capabilities
                             .iter()
@@ -427,6 +470,7 @@ impl AppState {
                 match result {
                     Ok(apply_result) => {
                         *inspection = InspectionState::Loaded(apply_result.inspection);
+                        edit.has_unsaved_onboard_changes = true;
                         edit.feedback = if apply_result.notes.is_empty() {
                             None
                         } else {
@@ -446,11 +490,119 @@ impl AppState {
                         });
                     }
                     Err(ApplyError::RefreshFailed { message, notes }) => {
+                        edit.has_unsaved_onboard_changes = true;
                         let mut messages = vec![message];
                         messages.extend(notes);
                         edit.feedback = Some(ActionFeedback {
                             kind: ActionFeedbackKind::Info,
                             messages,
+                        });
+                    }
+                }
+                (true, None)
+            }
+            Message::RequestSaveToOnboard => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                let supports_onboard = data
+                    .capabilities
+                    .iter()
+                    .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. }))
+                    && data.telemetry.profile.is_some();
+                if !supports_onboard
+                    || edit.is_applying
+                    || edit.is_saving_onboard
+                    || edit.confirming_onboard_save
+                {
+                    return (false, None);
+                }
+                edit.confirming_onboard_save = true;
+                (true, None)
+            }
+            Message::CancelSaveToOnboard => {
+                let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen else {
+                    return (false, None);
+                };
+                if !edit.confirming_onboard_save {
+                    return (false, None);
+                }
+                edit.confirming_onboard_save = false;
+                (true, None)
+            }
+            Message::ConfirmSaveToOnboard => {
+                let ActiveScreen::MouseDetail {
+                    device_id,
+                    request_id,
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                let supports_onboard = data
+                    .capabilities
+                    .iter()
+                    .any(|cap| matches!(cap, DeviceCapability::OnboardProfiles { .. }))
+                    && data.telemetry.profile.is_some();
+                if !supports_onboard
+                    || !edit.confirming_onboard_save
+                    || edit.is_applying
+                    || edit.is_saving_onboard
+                {
+                    return (false, None);
+                }
+                self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
+                let next_req_id = self.next_inspection_request_id;
+                *request_id = next_req_id;
+                edit.confirming_onboard_save = false;
+                edit.is_saving_onboard = true;
+                edit.feedback = None;
+                (
+                    true,
+                    Some(PendingTask::SaveToOnboard {
+                        device_id: device_id.clone(),
+                        request_id: next_req_id,
+                    }),
+                )
+            }
+            Message::SaveToOnboardFinished {
+                device_id,
+                request_id,
+                result,
+            } => {
+                let ActiveScreen::MouseDetail {
+                    device_id: active_id,
+                    request_id: active_req_id,
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if *active_id != device_id || *active_req_id != request_id {
+                    return (false, None);
+                }
+                edit.is_saving_onboard = false;
+                match result {
+                    Ok(outcome) => {
+                        edit.has_unsaved_onboard_changes = false;
+                        let mut messages = vec![format!("Saved onboard Slot {}.", outcome.slot)];
+                        messages.extend(outcome.notes);
+                        edit.feedback = Some(ActionFeedback {
+                            kind: ActionFeedbackKind::Info,
+                            messages,
+                        });
+                    }
+                    Err(err) => {
+                        edit.feedback = Some(ActionFeedback {
+                            kind: ActionFeedbackKind::Error,
+                            messages: vec![err],
                         });
                     }
                 }
@@ -477,15 +629,28 @@ impl AppState {
             message,
             Message::SelectDevice(_) | Message::RefreshRequested
         );
-        let (applied, pending_change) = self.apply_message_inner(message);
+        let (applied, pending_task) = self.apply_message_inner(message);
         if !applied {
             return iced::Task::none();
         }
-        if let Some((device_id, request_id, change)) = pending_change {
-            return iced::Task::perform(
-                run_apply_change(device_id, request_id, change),
-                std::convert::identity,
-            );
+        if let Some(task) = pending_task {
+            return match task {
+                PendingTask::ApplyChange {
+                    device_id,
+                    request_id,
+                    change,
+                } => iced::Task::perform(
+                    run_apply_change(device_id, request_id, change),
+                    std::convert::identity,
+                ),
+                PendingTask::SaveToOnboard {
+                    device_id,
+                    request_id,
+                } => iced::Task::perform(
+                    run_save_to_onboard(device_id, request_id),
+                    std::convert::identity,
+                ),
+            };
         }
         if is_home_refresh {
             return iced::Task::perform(run_discovery(), Message::DiscoveryFinished);
@@ -644,6 +809,33 @@ async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChan
         ))),
     };
     Message::ApplyChangeFinished {
+        device_id,
+        request_id,
+        result,
+    }
+}
+
+fn save_to_onboard_via_service(
+    service: &dyn HidraService,
+    device_id: &str,
+) -> Result<OnboardSavedOutcome, String> {
+    service
+        .save_to_onboard(device_id)
+        .map_err(|err| err.to_string())
+}
+
+async fn run_save_to_onboard(device_id: String, request_id: u64) -> Message {
+    let target = device_id.clone();
+    let result = match tokio::task::spawn_blocking(move || {
+        let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
+        save_to_onboard_via_service(service.as_ref(), &target)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join_err) => Err(format!("Save to onboard task failed: {join_err}")),
+    };
+    Message::SaveToOnboardFinished {
         device_id,
         request_id,
         result,
@@ -1301,7 +1493,11 @@ mod tests {
         assert!(released);
         assert_eq!(
             pending,
-            Some(("mouse:1".to_owned(), 2, ConfigChange::SetDpi { dpi: 2400 },))
+            Some(PendingTask::ApplyChange {
+                device_id: "mouse:1".to_owned(),
+                request_id: 2,
+                change: ConfigChange::SetDpi { dpi: 2400 },
+            })
         );
         assert!(state.is_applying());
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
@@ -1326,11 +1522,11 @@ mod tests {
         assert!(applied);
         assert_eq!(
             pending,
-            Some((
-                "mouse:1".to_owned(),
-                2,
-                ConfigChange::SetPollingRate { hz: 500 },
-            ))
+            Some(PendingTask::ApplyChange {
+                device_id: "mouse:1".to_owned(),
+                request_id: 2,
+                change: ConfigChange::SetPollingRate { hz: 500 },
+            })
         );
         assert!(state.is_applying());
 
@@ -1677,5 +1873,260 @@ mod tests {
                 Some(ProfileMode::Host)
             );
         }
+    }
+
+    #[test]
+    fn test_apply_change_marks_unsaved_onboard_changes_true() {
+        let mut state = loaded_detail_state();
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(!edit.has_unsaved_onboard_changes);
+        }
+
+        // Successful DPI change marks unsaved onboard changes
+        assert!(state.apply_message(Message::SetDpi(800)));
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(ApplyResult {
+                inspection: Box::new(sample_inspection("mouse:1")),
+                notes: vec![],
+            }),
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(edit.has_unsaved_onboard_changes);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Successful polling rate change also marks unsaved onboard changes
+        let mut state = loaded_detail_state();
+        assert!(state.apply_message(Message::SetPollingRate(500)));
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(ApplyResult {
+                inspection: Box::new(sample_inspection("mouse:1")),
+                notes: vec![],
+            }),
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(edit.has_unsaved_onboard_changes);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Failed commit does not mark unsaved onboard changes
+        let mut state = loaded_detail_state();
+        assert!(state.apply_message(Message::SetDpi(800)));
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err(ApplyError::CommitFailed("failed".to_owned())),
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(!edit.has_unsaved_onboard_changes);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_request_and_cancel_save_to_onboard_toggle_confirmation() {
+        let mut state = loaded_detail_state();
+
+        // Cancel when not confirming is a no-op
+        assert!(!state.apply_message(Message::CancelSaveToOnboard));
+
+        // Request enters confirmation state
+        assert!(state.apply_message(Message::RequestSaveToOnboard));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(edit.confirming_onboard_save);
+            assert!(!edit.is_saving_onboard);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Request while already confirming is a no-op
+        assert!(!state.apply_message(Message::RequestSaveToOnboard));
+
+        // Cancel exits confirmation state
+        assert!(state.apply_message(Message::CancelSaveToOnboard));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(!edit.confirming_onboard_save);
+            assert!(!edit.is_saving_onboard);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_confirm_save_to_onboard_transitions_to_saving_and_clears_unsaved_on_success() {
+        let mut state = loaded_detail_state();
+        assert!(state.apply_message(Message::SetDpi(800)));
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(ApplyResult {
+                inspection: Box::new({
+                    let mut insp = sample_inspection("mouse:1");
+                    insp.capabilities.push(DeviceCapability::OnboardProfiles {
+                        slot_count: Some(2),
+                    });
+                    insp.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
+                        active_slot: Some(1),
+                        name: Some("Default".to_owned()),
+                        mode: Some(ProfileMode::Onboard),
+                    });
+                    insp
+                }),
+                notes: vec![],
+            }),
+        }));
+
+        // Confirm without Request is a no-op
+        assert!(!state.apply_message(Message::ConfirmSaveToOnboard));
+
+        assert!(state.apply_message(Message::RequestSaveToOnboard));
+        assert!(state.apply_message(Message::ConfirmSaveToOnboard));
+        assert!(state.is_saving_onboard());
+        if let ActiveScreen::MouseDetail {
+            edit, request_id, ..
+        } = &state.screen
+        {
+            assert!(!edit.confirming_onboard_save);
+            assert!(edit.is_saving_onboard);
+            assert_eq!(*request_id, 3);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Edits and refresh are blocked while saving to onboard
+        assert!(!state.apply_message(Message::SetDpi(1600)));
+        assert!(!state.apply_message(Message::RefreshRequested));
+        assert!(!state.apply_message(Message::RequestSaveToOnboard));
+
+        assert!(state.apply_message(Message::SaveToOnboardFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 3,
+            result: Ok(OnboardSavedOutcome {
+                device_id: "mouse:1".to_owned(),
+                slot: 1,
+                notes: vec!["Backup created before write.".to_owned()],
+            }),
+        }));
+
+        assert!(!state.is_saving_onboard());
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(!edit.has_unsaved_onboard_changes);
+            assert!(!edit.is_saving_onboard);
+            let feedback = edit.feedback.as_ref().expect("feedback should be set");
+            assert_eq!(feedback.kind, ActionFeedbackKind::Info);
+            let joined = feedback.messages.join(" ");
+            assert!(joined.contains("Slot 1"), "unexpected feedback: {joined}");
+            assert!(
+                joined.contains("Backup created before write."),
+                "unexpected feedback: {joined}"
+            );
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_save_to_onboard_failure_preserves_unsaved_flag_and_sets_error_feedback() {
+        let mut state = loaded_detail_state();
+        if let ActiveScreen::MouseDetail { edit, .. } = &mut state.screen {
+            edit.has_unsaved_onboard_changes = true;
+        }
+
+        assert!(state.apply_message(Message::RequestSaveToOnboard));
+        assert!(state.apply_message(Message::ConfirmSaveToOnboard));
+        assert!(state.apply_message(Message::SaveToOnboardFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err("CRC mismatch during flash write".to_owned()),
+        }));
+
+        assert!(!state.is_saving_onboard());
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(edit.has_unsaved_onboard_changes);
+            assert_eq!(
+                edit.feedback,
+                Some(ActionFeedback {
+                    kind: ActionFeedbackKind::Error,
+                    messages: vec!["CRC mismatch during flash write".to_owned()],
+                })
+            );
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_save_to_onboard_ignores_stale_request_id() {
+        let mut state = loaded_detail_state();
+        assert!(state.apply_message(Message::RequestSaveToOnboard));
+        assert!(state.apply_message(Message::ConfirmSaveToOnboard));
+
+        // Wrong request_id
+        assert!(!state.apply_message(Message::SaveToOnboardFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 99,
+            result: Ok(OnboardSavedOutcome {
+                device_id: "mouse:1".to_owned(),
+                slot: 1,
+                notes: vec![],
+            }),
+        }));
+        assert!(state.is_saving_onboard());
+
+        // Switch device
+        assert!(state.apply_message(Message::SelectDevice("mouse:2".into())));
+        assert!(!state.apply_message(Message::SaveToOnboardFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(OnboardSavedOutcome {
+                device_id: "mouse:1".to_owned(),
+                slot: 1,
+                notes: vec![],
+            }),
+        }));
+        assert!(!state.is_saving_onboard());
+    }
+
+    #[test]
+    fn test_save_to_onboard_allowed_in_host_mode() {
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+        let mut inspection = sample_inspection("mouse:1");
+        inspection
+            .capabilities
+            .push(DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            });
+        inspection.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
+            active_slot: Some(1),
+            name: Some("Default".to_owned()),
+            mode: Some(ProfileMode::Host),
+        });
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(Box::new(inspection)),
+        }));
+
+        assert!(state.apply_message(Message::RequestSaveToOnboard));
+        assert!(state.apply_message(Message::ConfirmSaveToOnboard));
+        assert!(state.is_saving_onboard());
+        assert!(state.apply_message(Message::SaveToOnboardFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(OnboardSavedOutcome {
+                device_id: "mouse:1".to_owned(),
+                slot: 1,
+                notes: vec!["Takes effect in Onboard mode.".to_owned()],
+            }),
+        }));
+        assert!(!state.is_saving_onboard());
     }
 }
