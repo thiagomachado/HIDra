@@ -2,7 +2,7 @@ use crate::capabilities::{DeviceCapability, ProfileMode};
 
 use super::types::{ButtonInfo, ConfigChange, SessionError};
 
-const ONBOARD_RUNTIME_NOTE: &str = "Device is in Onboard mode; runtime DPI/polling-rate changes are volatile and may reset when switching profiles or power-cycling.";
+pub const ONBOARD_RUNTIME_NOTE: &str = "Device is in Onboard mode; runtime DPI/polling-rate changes are volatile and may reset when switching profiles or power-cycling.";
 const ONBOARD_BUTTON_NOTE: &str = "Device is in Onboard mode; button remapping may be ignored until Host mode is active (run 'hidra profile mode <id> host').";
 
 /// Resolve a user-supplied button specifier (hex CID, decimal CID, or normalized name slug)
