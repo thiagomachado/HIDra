@@ -1,5 +1,6 @@
 pub mod hidpp;
 pub mod inspect;
+pub mod onboard;
 pub mod write;
 
 use crate::backend::{HidBackend, TransportError};

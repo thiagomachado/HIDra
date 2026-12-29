@@ -1,0 +1,308 @@
+use super::*;
+use crate::test_support::{MockTransport, hidpp_reply};
+use crate::vendor::logitech::hidpp::FEATURE_IROOT;
+
+const SW_ID: u8 = 0x0A;
+const DEV_IDX: u8 = 0x01;
+const ONBOARD_IDX: u8 = 0x05;
+const DPI_IDX: u8 = 0x06;
+const EXT_RATE_IDX: u8 = 0x07;
+const LEGACY_RATE_IDX: u8 = 0x08;
+
+fn reply(feature_index: u8, function_id: u8, payload: &[u8]) -> Vec<u8> {
+    hidpp_reply(DEV_IDX, feature_index, function_id, SW_ID, payload)
+}
+
+fn feature_lookup_reply(idx: u8) -> Vec<u8> {
+    reply(FEATURE_IROOT, 0x00, &[idx])
+}
+
+fn build_desc_reply(
+    memory_model_id: u8,
+    profile_format_id: u8,
+    macro_format_id: u8,
+    slot_count: u8,
+    sector_size: u16,
+) -> Vec<u8> {
+    let [sz_hi, sz_lo] = sector_size.to_be_bytes();
+    reply(
+        ONBOARD_IDX,
+        0x00,
+        &[
+            memory_model_id,
+            profile_format_id,
+            macro_format_id,
+            slot_count,
+            0x00,
+            0x00,
+            0x00,
+            sz_hi,
+            sz_lo,
+        ],
+    )
+}
+
+fn build_sample_sector(size: usize, report_rate_byte: u8, default_dpi_idx: u8) -> Vec<u8> {
+    let mut sector: Vec<u8> = (0..size).map(|i| (0xA0u8).wrapping_add(i as u8)).collect();
+    sector[0x00] = report_rate_byte;
+    sector[0x01] = default_dpi_idx;
+    sector[0x02] = 0x00;
+    // Populate 5 initial DPI slots (LE u16)
+    let initial_dpis: [u16; 5] = [400, 800, 1200, 1600, 3200];
+    for (i, dpi) in initial_dpis.iter().enumerate() {
+        let offset = 0x03 + i * 2;
+        sector[offset..offset + 2].copy_from_slice(&dpi.to_le_bytes());
+    }
+    let crc = crc16_ccitt(&sector[..size - 2]);
+    sector[size - 2..].copy_from_slice(&crc.to_be_bytes());
+    sector
+}
+
+fn is_onboard_write_frame(frame: &[u8]) -> bool {
+    frame.len() >= 4 && frame[2] == ONBOARD_IDX && matches!(frame[3] >> 4, 0x06 | 0x07 | 0x08)
+}
+
+#[test]
+fn test_crc16_ccitt_known_vector() {
+    assert_eq!(crc16_ccitt(b"123456789"), 0x29B1);
+}
+
+#[test]
+fn test_save_onboard_reads_patches_crc_and_writes_preserving_other_bytes() {
+    let sector_size = 32usize;
+    let original_sector = build_sample_sector(sector_size, 4, 2); // 250 Hz, default slot index 2 (1200 DPI)
+    let target_dpi: u16 = 2400;
+    let target_rate_hz: u16 = 1000; // legacy rate param 1 -> byte 1
+
+    let mut responses = vec![
+        // Resolve 0x8100
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        // 0x8100 fn 0x00 getDescription
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        // 0x8100 fn 0x02 getOnboardMode -> Onboard (1)
+        Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+        // 0x8100 fn 0x04 getCurrentProfile -> slot 2
+        Ok(reply(ONBOARD_IDX, 0x04, &2u16.to_be_bytes())),
+        // Resolve 0x2201 DPI
+        Ok(feature_lookup_reply(DPI_IDX)),
+        // 0x2201 fn 0x02 getSensorDpi -> current 2400, default 800
+        Ok(reply(DPI_IDX, 0x02, &[0x00, 0x09, 0x60, 0x03, 0x20])),
+        // Resolve 0x8061 extended report rate -> absent
+        Ok(feature_lookup_reply(0x00)),
+        // Resolve 0x8060 legacy report rate -> present
+        Ok(feature_lookup_reply(LEGACY_RATE_IDX)),
+        // 0x8060 fn 0x01 getReportRate -> 1 ms (1000 Hz)
+        Ok(reply(LEGACY_RATE_IDX, 0x01, &[1])),
+    ];
+
+    // 0x8100 fn 0x05 memoryRead chunks (32 bytes = 2 chunks of 16)
+    for chunk in original_sector.chunks(16) {
+        responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
+    }
+    // 0x8100 fn 0x06 memoryAddrWrite ack
+    responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+    // 0x8100 fn 0x07 memoryWrite acks (2 chunks)
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    // 0x8100 fn 0x08 memoryWriteEnd ack
+    responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+
+    let mut transport = MockTransport::new(responses);
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX).expect("save should succeed");
+
+    assert_eq!(result.slot, 2);
+    assert!(result.notes.is_empty());
+
+    // Collect write frames
+    let write_frames: Vec<&Vec<u8>> = transport
+        .written
+        .iter()
+        .filter(|f| is_onboard_write_frame(f))
+        .collect();
+    assert_eq!(write_frames.len(), 4);
+
+    // fn 0x06 memoryAddrWrite: sector_id=2, offset=0, length=32
+    assert_eq!(write_frames[0][3] >> 4, 0x06);
+    assert_eq!(u16::from_be_bytes([write_frames[0][4], write_frames[0][5]]), 2);
+    assert_eq!(u16::from_be_bytes([write_frames[0][6], write_frames[0][7]]), 0);
+    assert_eq!(
+        u16::from_be_bytes([write_frames[0][8], write_frames[0][9]]),
+        sector_size as u16
+    );
+
+    // fn 0x07 memoryWrite chunks
+    let mut written_sector = Vec::new();
+    for frame in &write_frames[1..3] {
+        assert_eq!(frame[3] >> 4, 0x07);
+        written_sector.extend_from_slice(&frame[4..20]);
+    }
+    assert_eq!(written_sector.len(), sector_size);
+
+    // fn 0x08 memoryWriteEnd
+    assert_eq!(write_frames[3][3] >> 4, 0x08);
+
+    // Verify patched report rate byte and active DPI slot (index 2 -> offset 0x03 + 4 = 0x07)
+    assert_eq!(written_sector[0x00], (1000 / target_rate_hz) as u8);
+    assert_eq!(
+        u16::from_le_bytes([written_sector[0x07], written_sector[0x08]]),
+        target_dpi
+    );
+
+    // Verify untouched bytes match original sector
+    for i in 0..sector_size - 2 {
+        if i == 0x00 || i == 0x07 || i == 0x08 {
+            continue;
+        }
+        assert_eq!(
+            written_sector[i], original_sector[i],
+            "unexpected modification at byte offset 0x{i:02X}"
+        );
+    }
+
+    // Verify trailing CRC-16/CCITT
+    let expected_crc = crc16_ccitt(&written_sector[..sector_size - 2]);
+    let actual_crc = u16::from_be_bytes([
+        written_sector[sector_size - 2],
+        written_sector[sector_size - 1],
+    ]);
+    assert_eq!(actual_crc, expected_crc);
+}
+
+#[test]
+fn test_save_onboard_rejects_unknown_memory_model_without_writing() {
+    let responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(0x99, 0x99, 0x01, 3, 256)),
+    ];
+    let mut transport = MockTransport::new(responses);
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    assert!(matches!(
+        err,
+        SessionError::UnsupportedDevice { .. } | SessionError::Protocol(_)
+    ));
+    assert!(
+        !transport.written.iter().any(|f| is_onboard_write_frame(f)),
+        "must not emit any 0x8100 write frames"
+    );
+}
+
+#[test]
+fn test_save_onboard_rejects_zero_or_out_of_range_slot() {
+    for bad_slot in [0u16, 4u16] {
+        let responses = vec![
+            Ok(feature_lookup_reply(ONBOARD_IDX)),
+            Ok(build_desc_reply(
+                SUPPORTED_MEMORY_MODEL_ID,
+                SUPPORTED_PROFILE_FORMAT_ID,
+                0x01,
+                3,
+                32,
+            )),
+            Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+            Ok(reply(ONBOARD_IDX, 0x04, &bad_slot.to_be_bytes())),
+        ];
+        let mut transport = MockTransport::new(responses);
+        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+        assert!(matches!(err, SessionError::Protocol(_)));
+        assert!(
+            !transport.written.iter().any(|f| is_onboard_write_frame(f)),
+            "must not emit any 0x8100 write frames for bad slot {bad_slot}"
+        );
+    }
+}
+
+#[test]
+fn test_save_onboard_missing_0x8100_feature_returns_protocol_error() {
+    let responses = vec![Ok(feature_lookup_reply(0x00))];
+    let mut transport = MockTransport::new(responses);
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    assert!(matches!(err, SessionError::Protocol(_)));
+    assert!(
+        !transport.written.iter().any(|f| is_onboard_write_frame(f)),
+        "must not emit any 0x8100 write frames"
+    );
+}
+
+#[test]
+fn test_save_onboard_in_host_mode_still_writes_and_returns_note() {
+    let sector_size = 32usize;
+    let original_sector = build_sample_sector(sector_size, 2, 0);
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            2,
+            sector_size as u16,
+        )),
+        // 0x8100 fn 0x02 getOnboardMode -> Host (2)
+        Ok(reply(ONBOARD_IDX, 0x02, &[2])),
+        // 0x8100 fn 0x04 getCurrentProfile -> slot 1
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+        // Resolve 0x2201 DPI -> present
+        Ok(feature_lookup_reply(DPI_IDX)),
+        Ok(reply(DPI_IDX, 0x02, &[0x00, 0x06, 0x40, 0x03, 0x20])), // 1600 DPI
+        // Resolve 0x8061 extended report rate -> present
+        Ok(feature_lookup_reply(EXT_RATE_IDX)),
+        // index 3 -> 1000 Hz
+        Ok(reply(EXT_RATE_IDX, 0x01, &[3])),
+    ];
+    for chunk in original_sector.chunks(16) {
+        responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
+    }
+    responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+
+    let mut transport = MockTransport::new(responses);
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX).expect("save should succeed");
+
+    assert_eq!(result.slot, 1);
+    assert!(
+        result.notes.iter().any(|n| n.contains("Onboard mode")
+            && n.contains("other computers")),
+        "expected Host mode advisory note, got: {:?}",
+        result.notes
+    );
+
+    let write_frames: Vec<&Vec<u8>> = transport
+        .written
+        .iter()
+        .filter(|f| is_onboard_write_frame(f))
+        .collect();
+    assert_eq!(write_frames.len(), 4);
+    assert_eq!(write_frames[0][3] >> 4, 0x06);
+    assert_eq!(write_frames[3][3] >> 4, 0x08);
+}
+
+#[test]
+fn test_save_onboard_rejects_zero_or_tiny_sector_size_without_writing() {
+    for sector_size in [0u16, 14u16] {
+        let responses = vec![
+            Ok(feature_lookup_reply(ONBOARD_IDX)),
+            Ok(build_desc_reply(
+                SUPPORTED_MEMORY_MODEL_ID,
+                SUPPORTED_PROFILE_FORMAT_ID,
+                0x01,
+                2,
+                sector_size,
+            )),
+        ];
+        let mut transport = MockTransport::new(responses);
+        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+        assert!(matches!(err, SessionError::Protocol(_)));
+        assert!(
+            !transport.written.iter().any(|f| is_onboard_write_frame(f)),
+            "must not emit any 0x8100 write frames for sector_size={sector_size}"
+        );
+    }
+}
