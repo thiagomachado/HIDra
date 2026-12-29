@@ -21,7 +21,7 @@ use hidra_core::model::{
     DeviceProtocol, DeviceType, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, UsbNonHidInfo,
 };
 use hidra_core::session::{ButtonInfo, ConfigChange, SessionError};
-use hidra_core::vendor::{VendorDriver, VendorRegistry, VendorSessionSnapshot};
+use hidra_core::vendor::{VendorDriver, VendorOnboardSave, VendorRegistry, VendorSessionSnapshot};
 use hidra_ipc::{
     HidraService, IpcError, IpcRequest, IpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION,
     RequestPayload, UnixSocketClient, read_frame, write_frame,
@@ -295,6 +295,18 @@ impl VendorDriver for MockMouseDriver {
         }
         Ok(vec!["Restored mock snapshot".to_string()])
     }
+
+    fn save_onboard_profile(
+        &self,
+        _device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
+        Ok(VendorOnboardSave {
+            slot: 0,
+            notes: vec!["Saved mock profile to onboard memory".to_string()],
+        })
+    }
 }
 
 struct TestDaemon {
@@ -487,6 +499,49 @@ fn test_polkit_denial_returns_unauthorized() {
             IpcError::Unauthorized { ref action, .. } if action == "io.github.hidra.configure"
         ),
         "expected Unauthorized for io.github.hidra.configure, got: {err:?}"
+    );
+
+    let save_err = client
+        .save_to_onboard(TEST_DEVICE_ID)
+        .expect_err("SaveToOnboard should be denied when Polkit denies Configure");
+    assert!(
+        matches!(
+            save_err,
+            IpcError::Unauthorized { ref action, .. } if action == "io.github.hidra.configure"
+        ),
+        "expected Unauthorized for io.github.hidra.configure on SaveToOnboard, got: {save_err:?}"
+    );
+
+    daemon
+        .handle
+        .join()
+        .expect("server thread panicked")
+        .expect("server exited cleanly");
+}
+
+#[test]
+fn test_save_to_onboard_authorized_through_unix_socket() {
+    let tmp = TempSocketDir::new("save-to-onboard");
+    let socket_path = tmp.socket_path();
+    let daemon = spawn_test_daemon(
+        &socket_path,
+        AuthPolicy::AllowAll,
+        ServerConfig {
+            idle_timeout: Some(Duration::from_millis(200)),
+            io_timeout: Duration::from_secs(2),
+        },
+    );
+
+    let client = UnixSocketClient::new(socket_path);
+    let outcome = client
+        .save_to_onboard(TEST_DEVICE_ID)
+        .expect("authorized SaveToOnboard should succeed");
+    assert_eq!(outcome.device_id, TEST_DEVICE_ID);
+    assert_eq!(outcome.slot, 0);
+    assert_eq!(outcome.notes, vec!["Saved mock profile to onboard memory"]);
+    assert_eq!(
+        *daemon.recorded_actions.lock().unwrap(),
+        vec![PolkitAction::Configure]
     );
 
     daemon
