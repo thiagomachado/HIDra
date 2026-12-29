@@ -155,6 +155,45 @@ fn parses_inspect_flags(
         } if target == "dev1"
     ),
 )]
+#[case::profile_save(
+    &["hidra", "profile", "save", "dev1"],
+    |cmd: &Commands| matches!(
+        cmd,
+        Commands::Profile {
+            command: ProfileCommands::Save {
+                target,
+                yes: false,
+                json: false,
+            }
+        } if target == "dev1"
+    ),
+)]
+#[case::profile_save_short_yes_json(
+    &["hidra", "profile", "save", "dev1", "-y", "--json"],
+    |cmd: &Commands| matches!(
+        cmd,
+        Commands::Profile {
+            command: ProfileCommands::Save {
+                target,
+                yes: true,
+                json: true,
+            }
+        } if target == "dev1"
+    ),
+)]
+#[case::profile_save_long_yes(
+    &["hidra", "profile", "save", "dev1", "--yes"],
+    |cmd: &Commands| matches!(
+        cmd,
+        Commands::Profile {
+            command: ProfileCommands::Save {
+                target,
+                yes: true,
+                json: false,
+            }
+        } if target == "dev1"
+    ),
+)]
 #[case::button_list(
     &["hidra", "button", "list", "dev1"],
     |cmd: &Commands| matches!(
@@ -334,6 +373,7 @@ fn rejects_invalid_phase3a_subcommand_args(#[case] args: &[&str]) {
 #[case::rate_set(&["hidra", "rate", "set", "dev1", "1000"], true)]
 #[case::profile_switch(&["hidra", "profile", "switch", "dev1", "2"], true)]
 #[case::profile_mode(&["hidra", "profile", "mode", "dev1", "onboard"], true)]
+#[case::profile_save(&["hidra", "profile", "save", "dev1"], false)]
 #[case::button_map(&["hidra", "button", "map", "dev1", "back", "forward"], true)]
 #[case::button_reset(&["hidra", "button", "reset", "dev1", "back"], true)]
 #[case::config_backups(&["hidra", "config", "backups", "dev1"], true)]
@@ -1287,4 +1327,285 @@ fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
         *service.apply_targets.lock().unwrap(),
         vec![CANONICAL_ID, CANONICAL_ID, CANONICAL_ID]
     );
+}
+
+struct MockSaveService {
+    active_slot: Option<u8>,
+    profile_mode: Option<ProfileMode>,
+    notes: Vec<String>,
+    save_calls: Mutex<Vec<String>>,
+    inspect_calls: Mutex<Vec<String>>,
+}
+
+impl MockSaveService {
+    fn new(active_slot: Option<u8>, profile_mode: Option<ProfileMode>, notes: Vec<String>) -> Self {
+        Self {
+            active_slot,
+            profile_mode,
+            notes,
+            save_calls: Mutex::new(Vec::new()),
+            inspect_calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HidraService for MockSaveService {
+    fn ping(&self) -> Result<hidra_ipc::PongInfo, IpcError> {
+        unimplemented!()
+    }
+
+    fn discover(
+        &self,
+        _device_config: Option<hidra_core::DeviceConfigFile>,
+    ) -> Result<hidra_ipc::DiscoverOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn inspect(&self, target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+        use hidra_core::capabilities::{
+            DeviceInspection, DeviceTelemetry, InspectedDevice, ProfileSummary,
+        };
+        use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+
+        self.inspect_calls.lock().unwrap().push(target.to_string());
+        Ok(DeviceInspection {
+            device: InspectedDevice::Hid(HidDevice {
+                id: "046d:c094@usb-mouse-1".to_string(),
+                vendor_id: 0x046d,
+                product_id: 0xc094,
+                manufacturer: "Logitech".to_string(),
+                model: "G PRO X SUPERLIGHT".to_string(),
+                protocol: DeviceProtocol::Vendor {
+                    name: "HID++".to_string(),
+                    version: Some("4.5".to_string()),
+                },
+                device_type: Some(DeviceType::Mouse),
+                path: "/dev/hidraw0".to_string(),
+                slot: Some(1),
+                warning: None,
+            }),
+            capabilities: vec![],
+            telemetry: DeviceTelemetry {
+                profile: Some(ProfileSummary {
+                    active_slot: self.active_slot,
+                    mode: self.profile_mode,
+                    name: Some("Default".to_string()),
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        })
+    }
+
+    fn list_buttons(&self, _target: &str) -> Result<hidra_core::ButtonListReport, IpcError> {
+        unimplemented!()
+    }
+
+    fn capture_snapshot(
+        &self,
+        _target: &str,
+        _validate_changes: Option<&[ConfigChange]>,
+    ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+        unimplemented!()
+    }
+
+    fn apply_changes(
+        &self,
+        _target: &str,
+        _changes: &[ConfigChange],
+    ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn restore_snapshot(
+        &self,
+        _target: &str,
+        _snapshot: &hidra_core::DeviceSnapshot,
+    ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn save_to_onboard(&self, target: &str) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
+        self.save_calls.lock().unwrap().push(target.to_string());
+        Ok(hidra_ipc::OnboardSavedOutcome {
+            device_id: "046d:c094@usb-mouse-1".to_string(),
+            slot: self.active_slot.unwrap_or(1),
+            notes: self.notes.clone(),
+        })
+    }
+}
+
+#[test]
+fn test_profile_save_with_yes_succeeds_text_and_json() {
+    let dev_id = "046d:c094@usb-mouse-1";
+    let note = "Saved while in Host mode; changes apply after switching to Onboard mode.";
+    let service = MockSaveService::new(Some(2), Some(ProfileMode::Onboard), vec![note.to_string()]);
+
+    let text_out = run_with_service(
+        Cli::try_parse_from(["hidra", "profile", "save", dev_id, "--yes"]).unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        text_out.contains("Slot 2"),
+        "expected text output to mention Slot 2, got: {text_out}"
+    );
+    assert!(text_out.contains(dev_id));
+    assert!(text_out.contains(note));
+
+    let json_out = run_with_service(
+        Cli::try_parse_from(["hidra", "profile", "save", dev_id, "-y", "--json"]).unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["device_id"], dev_id);
+    assert_eq!(parsed["slot"], 2);
+    assert_eq!(parsed["notes"], serde_json::json!([note]));
+
+    assert_eq!(
+        *service.save_calls.lock().unwrap(),
+        vec![dev_id.to_string(), dev_id.to_string()]
+    );
+}
+
+#[test]
+fn test_profile_save_json_without_yes_fails_without_writing() {
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+
+    let err = run_with_service(
+        Cli::try_parse_from(["hidra", "profile", "save", dev_id, "--json"]).unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("--yes"),
+        "expected error message instructing --yes, got: {err}"
+    );
+    assert!(
+        service.save_calls.lock().unwrap().is_empty(),
+        "save_to_onboard must not be called when --json is passed without --yes"
+    );
+    assert!(
+        service.inspect_calls.lock().unwrap().is_empty(),
+        "inspect must not be called when --json is passed without --yes"
+    );
+}
+
+#[test]
+fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
+    use std::io::Cursor;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+
+    // Host mode + "y" proceeds and prints Host-mode note + active slot prompt.
+    let service_yes = MockSaveService::new(Some(2), Some(ProfileMode::Host), vec![]);
+    let mut out_yes = Vec::new();
+    let res_yes = run_profile_save(
+        dev_id,
+        false,
+        false,
+        &service_yes,
+        true,
+        &mut Cursor::new(b"y\n"),
+        &mut out_yes,
+    )
+    .unwrap();
+    let prompt_yes = String::from_utf8(out_yes).unwrap();
+    assert!(
+        prompt_yes.contains("Overwrite onboard Slot 2? [y/N]: "),
+        "unexpected prompt: {prompt_yes}"
+    );
+    assert!(
+        prompt_yes.contains("Host mode"),
+        "expected Host mode note in prompt, got: {prompt_yes}"
+    );
+    assert!(res_yes.contains("Slot 2"));
+    assert_eq!(*service_yes.save_calls.lock().unwrap(), vec![dev_id]);
+
+    // Onboard mode + "yes" proceeds without Host-mode note.
+    let service_yes_word = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+    let mut out_yes_word = Vec::new();
+    run_profile_save(
+        dev_id,
+        false,
+        false,
+        &service_yes_word,
+        true,
+        &mut Cursor::new(b"YES\n"),
+        &mut out_yes_word,
+    )
+    .unwrap();
+    let prompt_onboard = String::from_utf8(out_yes_word).unwrap();
+    assert!(prompt_onboard.contains("Overwrite onboard Slot 1? [y/N]: "));
+    assert!(
+        !prompt_onboard.contains("Host mode"),
+        "did not expect Host mode note for Onboard mode: {prompt_onboard}"
+    );
+    assert_eq!(*service_yes_word.save_calls.lock().unwrap(), vec![dev_id]);
+
+    // "n" cancels without calling save_to_onboard.
+    let service_no = MockSaveService::new(Some(2), Some(ProfileMode::Host), vec![]);
+    let mut out_no = Vec::new();
+    let res_no = run_profile_save(
+        dev_id,
+        false,
+        false,
+        &service_no,
+        true,
+        &mut Cursor::new(b"n\n"),
+        &mut out_no,
+    )
+    .unwrap();
+    assert!(res_no.to_ascii_lowercase().contains("cancel"));
+    assert!(service_no.save_calls.lock().unwrap().is_empty());
+
+    // Empty input cancels without calling save_to_onboard.
+    let service_empty = MockSaveService::new(Some(2), Some(ProfileMode::Onboard), vec![]);
+    let mut out_empty = Vec::new();
+    let res_empty = run_profile_save(
+        dev_id,
+        false,
+        false,
+        &service_empty,
+        true,
+        &mut Cursor::new(b"\n"),
+        &mut out_empty,
+    )
+    .unwrap();
+    assert!(res_empty.to_ascii_lowercase().contains("cancel"));
+    assert!(service_empty.save_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_profile_save_non_interactive_without_yes_fails_without_writing() {
+    use std::io::Cursor;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+    let mut out = Vec::new();
+
+    let err = run_profile_save(
+        dev_id,
+        false,
+        false,
+        &service,
+        false,
+        &mut Cursor::new(b"y\n"),
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("--yes"),
+        "expected error message instructing --yes, got: {err}"
+    );
+    assert!(service.save_calls.lock().unwrap().is_empty());
+    assert!(service.inspect_calls.lock().unwrap().is_empty());
 }

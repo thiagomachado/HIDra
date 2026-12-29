@@ -11,7 +11,7 @@ use hidra_core::session::{
     BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, RestoreReport,
     SessionError,
 };
-use hidra_ipc::IpcError;
+use hidra_ipc::{IpcError, OnboardSavedOutcome};
 
 const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Install and enable the hidrad daemon (`sudo make install-daemon`) or reload udev rules (`sudo udevadm trigger --subsystem-match=hidraw`) to enable full device queries.";
 
@@ -562,6 +562,22 @@ pub fn format_restore_report(report: &RestoreReport) -> String {
 /// Formats a configuration restore report as a pretty-printed JSON object.
 pub fn format_restore_report_json(report: &RestoreReport) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(report)
+}
+
+/// Formats an onboard profile save outcome as aligned English text.
+pub fn format_onboard_saved(outcome: &OnboardSavedOutcome) -> String {
+    let mut out = format!("Saved onboard Slot {} on {}\n", outcome.slot, outcome.device_id);
+    for note in &outcome.notes {
+        push_kv_width(&mut out, "  ", 8, "Note:", note);
+    }
+    out
+}
+
+/// Formats an onboard profile save outcome as a pretty-printed JSON object.
+pub fn format_onboard_saved_json(
+    outcome: &OnboardSavedOutcome,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(outcome)
 }
 
 fn format_remapped_target(remapped_to: Option<u16>, buttons: &[ButtonInfo]) -> String {

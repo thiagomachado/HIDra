@@ -2,6 +2,7 @@ mod format;
 #[cfg(test)]
 mod test_support;
 
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -140,6 +141,17 @@ enum ProfileCommands {
         #[arg(long, help = "Output commit report as JSON")]
         json: bool,
     },
+    #[command(
+        about = "Overwrite the active onboard memory profile slot with current runtime settings"
+    )]
+    Save {
+        #[arg(help = "Device ID, device path, or path:slot")]
+        target: String,
+        #[arg(short, long, help = "Skip interactive confirmation prompt")]
+        yes: bool,
+        #[arg(long, help = "Output save report as JSON")]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -212,7 +224,86 @@ fn command_requires_backup_store(command: &Commands) -> bool {
             | Commands::Button {
                 command: ButtonCommands::List { .. }
             }
+            | Commands::Profile {
+                command: ProfileCommands::Save { .. }
+            }
     )
+}
+
+const HOST_MODE_SAVE_NOTE: &str = "Note: Device is currently in Host mode. Saving writes current runtime settings to onboard flash, which will take effect after switching back to Onboard mode.";
+const SAVE_CONFIRMATION_REFUSED: &str =
+    "Refusing to overwrite onboard memory without confirmation; re-run with --yes";
+
+fn confirm_onboard_save(
+    slot: Option<u8>,
+    mode: Option<ProfileMode>,
+    is_terminal: bool,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<bool, String> {
+    if !is_terminal {
+        return Err(SAVE_CONFIRMATION_REFUSED.to_string());
+    }
+    if mode == Some(ProfileMode::Host) {
+        writeln!(writer, "{HOST_MODE_SAVE_NOTE}").map_err(|err| format!("I/O error: {err}"))?;
+    }
+    let prompt = match slot {
+        Some(slot) => format!("Overwrite onboard Slot {slot}? [y/N]: "),
+        None => "Overwrite active onboard profile slot? [y/N]: ".to_string(),
+    };
+    write!(writer, "{prompt}").map_err(|err| format!("I/O error: {err}"))?;
+    writer.flush().map_err(|err| format!("I/O error: {err}"))?;
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|err| format!("I/O error: {err}"))?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
+fn run_profile_save(
+    target: &str,
+    yes: bool,
+    json: bool,
+    service: &dyn HidraService,
+    is_terminal: bool,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<String, String> {
+    let save_target = if !yes {
+        if json || !is_terminal {
+            return Err(SAVE_CONFIRMATION_REFUSED.to_string());
+        }
+        let inspection = service
+            .inspect(target)
+            .map_err(|err| format::format_ipc_error(&err))?;
+        let slot = inspection
+            .telemetry
+            .profile
+            .as_ref()
+            .and_then(|p| p.active_slot);
+        let mode = inspection.telemetry.profile.as_ref().and_then(|p| p.mode);
+        let confirmed = confirm_onboard_save(slot, mode, is_terminal, reader, writer)?;
+        if !confirmed {
+            return Ok("Cancelled; onboard memory was not modified.\n".to_string());
+        }
+        match &inspection.device {
+            InspectedDevice::Hid(dev) => dev.id.clone(),
+            InspectedDevice::NonHid(dev) => dev.id.clone(),
+        }
+    } else {
+        target.to_string()
+    };
+
+    let outcome = service
+        .save_to_onboard(&save_target)
+        .map_err(|err| format::format_ipc_error(&err))?;
+    if json {
+        format::format_onboard_saved_json(&outcome)
+            .map_err(|err| format!("Failed to serialize onboard save report as JSON: {err}"))
+    } else {
+        Ok(format::format_onboard_saved(&outcome))
+    }
 }
 
 fn run_commit_command(
@@ -319,6 +410,23 @@ fn run_with_service(
             service,
             backup_store,
         ),
+        Commands::Profile {
+            command: ProfileCommands::Save { target, yes, json },
+        } => {
+            let stdin = io::stdin();
+            let is_terminal = stdin.is_terminal();
+            let mut reader = stdin.lock();
+            let mut writer = io::stderr();
+            run_profile_save(
+                &target,
+                yes,
+                json,
+                service,
+                is_terminal,
+                &mut reader,
+                &mut writer,
+            )
+        }
         Commands::Button {
             command:
                 ButtonCommands::Map {
