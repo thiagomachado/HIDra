@@ -751,10 +751,7 @@ fn capture_snapshot_populates_lighting_when_present() {
         Ok(reply(dev, feat_set_idx, 0x00, &[2])),
         Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x81])), // idx 1 -> 0x8081
         Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x71])), // idx 2 -> 0x8071
-        // 0x8071 fn 0x00 [0, 0] -> end (ERR 0x02), fn 0x07 power-save (300s, off)
-        Ok(vec![0x11, dev, 0xFF, 0x02, 0x0A, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        Ok(reply(dev, 0x02, 0x07, &[0x00, 0x00, 0x00, 0xFF, 0xFF, 0x01, 0x2C])),
-        // 0x8081 fn 0x00 [] -> OK [0x00, 0x00, 0x0F]
+        // 0x8081 fn 0x00 [] -> OK [0x00, 0x00, 0x0F] (skips redundant 0x8071 probes)
         Ok(reply(dev, 0x01, 0x00, &[0x00, 0x00, 0x0F])),
     ]);
 
@@ -774,7 +771,7 @@ fn capture_snapshot_populates_lighting_when_present() {
         .expect("expected structured.lighting to be populated");
     assert_eq!(captured.details.telemetry.lighting, Some(lighting.clone()));
     assert!(!lighting.sleep_on_idle_supported);
-    assert_eq!(lighting.sleep_on_idle_enabled, Some(false));
+    assert_eq!(lighting.sleep_on_idle_enabled, None);
     assert_eq!(lighting.zones.len(), 3);
 }
 
@@ -808,14 +805,10 @@ fn apply_changes_handles_set_lighting_and_sleep_on_idle_separately() {
         "SetLightingSleepOnIdle must not rewrite per-zone colors"
     );
 
-    // 2. SetLighting Static on zone 1 -> inspects lighting, then sends 0x8081 fn 0x06 + fn 0x07
+    // 2. SetLighting Static on zone 1 -> skips inspect_lighting, sends 0x8081 fn 0x06 + fn 0x07
     let mut lighting_transport = MockTransport::new(vec![
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x0A])), // 0x8071
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x09])), // 0x8081
-        // inspect_lighting: 0x8071 fn 0x00 [0,0] -> ERR 0x02, fn 0x07, 0x8081 fn 0x00 []
-        Ok(vec![0x11, dev, 0xFF, 0x0A, 0x0A, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        Ok(reply(dev, 0x0A, 0x07, &[0x00; 16])),
-        Ok(reply(dev, 0x09, 0x00, &[0x00, 0x00, 0x0F])),
         // apply_lighting: 0x8081 fn 0x06 + fn 0x07
         Ok(reply(dev, 0x09, 0x06, &[])),
         Ok(reply(dev, 0x09, 0x07, &[])),

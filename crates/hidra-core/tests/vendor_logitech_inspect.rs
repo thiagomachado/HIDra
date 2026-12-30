@@ -658,10 +658,7 @@ fn inspect_populates_lighting_telemetry_and_single_capability_for_8071_and_8081(
         Ok(reply(dev, feat_set_idx, 0x00, &[2])),
         Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x81])),
         Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x71])),
-        // 0x8071 (idx 2): fn 0x00 [0, 0] -> end (ERR 0x02), fn 0x07 power-save (300s, off)
-        Ok(vec![0x11, dev, 0xFF, 0x02, 0x0A, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        Ok(reply(dev, 0x02, 0x07, &[0x00, 0x00, 0x00, 0xFF, 0xFF, 0x01, 0x2C])),
-        // 0x8081 (idx 1): fn 0x00 [] -> OK [0x00, 0x00, 0x0F]
+        // 0x8081 (idx 1): fn 0x00 [] -> OK [0x00, 0x00, 0x0F] (skips redundant 0x8071 probes)
         Ok(reply(dev, 0x01, 0x00, &[0x00, 0x00, 0x0F])),
     ]);
 
@@ -683,7 +680,7 @@ fn inspect_populates_lighting_telemetry_and_single_capability_for_8071_and_8081(
         .expect("expected lighting telemetry to be populated");
     assert!(!lighting.onboard_supported);
     assert!(!lighting.sleep_on_idle_supported);
-    assert_eq!(lighting.sleep_on_idle_enabled, Some(false));
+    assert_eq!(lighting.sleep_on_idle_enabled, None);
     assert_eq!(lighting.zones.len(), 3);
     assert!(lighting.zones.iter().all(|z| z.supports_per_zone_color));
     assert!(
