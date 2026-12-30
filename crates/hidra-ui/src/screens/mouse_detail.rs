@@ -147,22 +147,6 @@ fn left_rail<'a>(
     .height(Length::Fill);
 
     let mut footer_col = column![].spacing(6).width(Length::Fill);
-    if let Some(slot_text) = &model.onboard_slot_footer {
-        footer_col = footer_col.push(
-            row![
-                text("On-Board Memory")
-                    .font(font_ui(Weight::Normal))
-                    .size(11)
-                    .color(palette.text_secondary),
-                Space::new().width(Length::Fill),
-                text(slot_text.clone())
-                    .font(font_mono(Weight::Medium))
-                    .size(11)
-                    .color(palette.text_primary),
-            ]
-            .align_y(Alignment::Center),
-        );
-    }
 
     let mut id_row = row![
         text(format!("HID {}", model.device_info.vid_pid))

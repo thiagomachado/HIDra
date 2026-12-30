@@ -225,6 +225,7 @@ impl MouseDetailModel {
             dpi.current,
             polling.current_hz,
             inspection.telemetry.profile.as_ref(),
+            profile.as_ref().and_then(|p| p.slot_count),
             &protocol_short,
         );
 
@@ -578,6 +579,7 @@ fn build_stage_footer(
     dpi_current: Option<u16>,
     polling_hz: Option<u16>,
     profile: Option<&ProfileSummary>,
+    slot_count: Option<u8>,
     protocol_short: &str,
 ) -> Vec<String> {
     let mut items = Vec::new();
@@ -588,20 +590,14 @@ fn build_stage_footer(
         items.push(format!("Polling: {hz} Hz"));
     }
     if let Some(summary) = profile {
-        let mut parts = Vec::new();
         if let Some(slot) = summary.active_slot {
-            parts.push(format!("Slot {slot}"));
-        }
-        if let Some(mode) = summary.mode {
-            let mode_str = format_profile_mode(mode);
-            if parts.is_empty() {
-                parts.push(mode_str);
-            } else {
-                parts.push(format!("({mode_str})"));
-            }
-        }
-        if !parts.is_empty() {
-            items.push(format!("Profile: {}", parts.join(" ")));
+            let label = match slot_count {
+                Some(total) => format!("Profile: {slot}/{total}"),
+                None => format!("Profile: {slot}"),
+            };
+            items.push(label);
+        } else if let Some(mode) = summary.mode {
+            items.push(format!("Profile: {}", format_profile_mode(mode)));
         }
     }
     if items.is_empty() {
@@ -798,11 +794,7 @@ mod tests {
         assert!(model.warnings.is_empty());
         assert_eq!(
             model.stage_footer_items,
-            vec![
-                "Active DPI: 1600",
-                "Polling: 1000 Hz",
-                "Profile: Slot 1 (Onboard)",
-            ]
+            vec!["Active DPI: 1600", "Polling: 1000 Hz", "Profile: 1/4",]
         );
     }
 
