@@ -1222,7 +1222,35 @@ impl AppState {
                         {
                             edit.active_tab = DetailTab::SensorAndDpi;
                         }
-                        *inspection = InspectionState::Loaded(apply_result.inspection);
+                        let optimistic_lighting = match &*inspection {
+                            InspectionState::Loaded(current) => current.telemetry.lighting.clone(),
+                            _ => None,
+                        };
+                        let mut next_inspection = apply_result.inspection;
+                        // Write-only 0x8081 zones return empty readback fields (None) on
+                        // refresh; preserve the applied optimistic lighting state for those
+                        // zones so the UI does not snap back after a successful write.
+                        if let (Some(optimistic), Some(refreshed)) = (
+                            optimistic_lighting.as_ref(),
+                            next_inspection.telemetry.lighting.as_mut(),
+                        ) {
+                            for refreshed_state in &mut refreshed.states {
+                                let is_write_only_default =
+                                    refreshed_state.primary_color.is_none()
+                                        && refreshed_state.brightness.is_none()
+                                        && refreshed_state.speed.is_none();
+                                if is_write_only_default
+                                    && let Some(opt_state) = optimistic
+                                        .states
+                                        .iter()
+                                        .find(|s| s.index == refreshed_state.index)
+                                {
+                                    *refreshed_state = opt_state.clone();
+                                }
+                            }
+                            refreshed.enabled = refreshed.states.iter().any(|s| s.enabled);
+                        }
+                        *inspection = InspectionState::Loaded(next_inspection);
                         if !skip_unsaved {
                             edit.has_unsaved_onboard_changes = true;
                         }
