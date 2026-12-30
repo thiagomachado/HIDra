@@ -204,6 +204,7 @@ pub struct ProfileView {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DetailTab {
+    #[allow(dead_code)]
     Mapping,
     #[default]
     SensorAndDpi,
@@ -270,6 +271,7 @@ pub struct MixedLightingFields {
 
 impl MixedLightingFields {
     /// Returns `true` if any zone field diverges from zone `0`.
+    #[cfg(test)]
     pub fn any(self) -> bool {
         self.effect || self.primary_color || self.brightness || self.speed
     }
