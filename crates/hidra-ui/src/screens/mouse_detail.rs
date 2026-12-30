@@ -1172,7 +1172,36 @@ fn lighting_section<'a>(
 
     let master_switch = master_switch_widget(lighting, is_busy, master_state_text, palette);
 
-    let master_row = row![master_label_col, Space::new().width(Length::Fill), master_switch]
+    let mut master_controls = row![].spacing(10).align_y(Alignment::Center);
+    if lighting.sleep_on_idle_supported {
+        let sleep_on = lighting.sleep_on_idle_enabled.unwrap_or(false);
+        master_controls = master_controls.push(
+            row![
+                text("Sleep on idle (5m)")
+                    .font(font_ui(Weight::Normal))
+                    .size(12)
+                    .color(palette.text_secondary),
+                button(
+                    text(if sleep_on { "On" } else { "Off" })
+                        .font(font_mono(Weight::Medium))
+                        .size(11)
+                        .color(if sleep_on {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        }),
+                )
+                .padding(Padding::from([4, 10]))
+                .style(option_tile_button_style(palette, sleep_on))
+                .on_press_maybe((!is_busy).then_some(Message::ToggleLightingSleepOnIdle)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+    master_controls = master_controls.push(master_switch);
+
+    let master_row = row![master_label_col, Space::new().width(Length::Fill), master_controls]
         .spacing(12)
         .align_y(Alignment::Center)
         .width(Length::Fill);
@@ -1368,36 +1397,6 @@ fn lighting_body<'a>(
         palette,
     );
 
-    // Effect selector
-    let mut effect_row = row![].spacing(8).width(Length::Fill);
-    for effect in LIGHTING_EFFECTS {
-        let supported = active_zone.is_some_and(|z| z.supported_effects.contains(&effect));
-        let is_active = lighting.enabled && active_effect == effect;
-        let on_press = (controls_enabled && supported && !is_active)
-            .then_some(Message::SelectLightingEffect(effect));
-        effect_row = effect_row.push(option_tile(
-            lighting_effect_label(effect).to_owned(),
-            is_active,
-            on_press,
-            palette,
-        ));
-    }
-
-    let effect_section = column![
-        row![
-            text("Effect")
-                .font(font_display(Weight::Semibold))
-                .size(14)
-                .color(label_color),
-            mixed_badge(mixed.effect, palette),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        effect_row,
-    ]
-    .spacing(10)
-    .width(Length::Fill);
-
     // Color panel
     let is_spectrum = active_effect == LightingEffect::Spectrum;
     let color_enabled = controls_enabled && !is_spectrum;
@@ -1501,6 +1500,70 @@ fn lighting_body<'a>(
             .spacing(6),
         );
     }
+
+    let preset_button = |label: &'static str, preset: LightingPreset, hex_color: u32| {
+        let swatch = container(Space::new().width(10).height(10)).style(move |_theme| {
+            container::Style {
+                background: Some(
+                    Color::from_rgb8(
+                        ((hex_color >> 16) & 0xFF) as u8,
+                        ((hex_color >> 8) & 0xFF) as u8,
+                        (hex_color & 0xFF) as u8,
+                    )
+                    .into(),
+                ),
+                border: Border {
+                    color: palette.border,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..container::Style::default()
+            }
+        });
+        button(
+            row![
+                swatch,
+                text(label)
+                    .font(font_ui(Weight::Medium))
+                    .size(11)
+                    .color(palette.text_primary)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::FillPortion(1))
+        .padding(Padding::from([6, 8]))
+        .style(secondary_button_style(palette))
+        .on_press_maybe(
+            (controls_enabled || (!lighting.enabled && !lighting.zones.is_empty()))
+                .then_some(Message::ApplyLightingPreset(preset)),
+        )
+    };
+
+    let presets_grid = column![
+        text("Presets")
+            .font(font_ui(Weight::Normal))
+            .size(11)
+            .color(sub_color),
+        row![
+            preset_button("Abyssal Jade", LightingPreset::AbyssalJade, 0x10B981),
+            preset_button("Pelagic Current", LightingPreset::PelagicCurrent, 0x38BDF8),
+        ]
+        .spacing(6)
+        .width(Length::Fill),
+        row![
+            preset_button("Neutral Studio", LightingPreset::NeutralStudio, 0xF0F5F3),
+            preset_button("Stealth Mode", LightingPreset::StealthMode, 0x24302C),
+        ]
+        .spacing(6)
+        .width(Length::Fill),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    color_col = color_col.push(horizontal_rule(palette.border));
+    color_col = color_col.push(presets_grid);
 
     let color_card = container(color_col)
         .width(Length::FillPortion(1))
@@ -1606,7 +1669,7 @@ fn lighting_body<'a>(
         .spacing(16)
         .width(Length::Fill);
 
-    column![header, preview, effect_section, controls_row]
+    column![header, preview, controls_row]
         .spacing(18)
         .width(Length::Fill)
         .into()
@@ -1892,7 +1955,13 @@ fn right_inspector<'a>(
         }
         InspectionState::Loaded(_) if edit.active_tab == DetailTab::Lighting && model.lighting.has_lighting => {
             col = col.push(horizontal_rule(palette.border));
-            col = col.push(lighting_inspector_section(&model.lighting, edit, is_busy, palette));
+            col = col.push(lighting_inspector_section(
+                &model.lighting,
+                model.profile.as_ref(),
+                edit,
+                is_busy,
+                palette,
+            ));
             col = col.push(horizontal_rule(palette.border));
             col = col.push(inspector_device_info(model, palette));
         }
@@ -2190,6 +2259,7 @@ fn onboard_save_control<'a>(
 
 fn lighting_inspector_section<'a>(
     lighting: &LightingSectionView,
+    profile: Option<&ProfileView>,
     edit: &'a DetailEditState,
     is_busy: bool,
     palette: Palette,
@@ -2198,6 +2268,16 @@ fn lighting_inspector_section<'a>(
         .selected_lighting_zone
         .filter(|idx| lighting.zones.iter().any(|z| z.index == *idx));
     let active_zone = target_lighting_zone(lighting, selected_zone);
+    let active_effect = active_zone
+        .map(|z| z.effect)
+        .unwrap_or(LightingEffect::Off);
+    let mixed = if selected_zone.is_none() && lighting.zones.len() > 1 {
+        has_mixed_fields(&lighting.zones)
+    } else {
+        MixedLightingFields::default()
+    };
+    let controls_enabled = lighting.enabled && !is_busy && active_zone.is_some();
+
     let zone_scope = selected_zone
         .and_then(|idx| lighting.zones.iter().find(|z| z.index == idx))
         .map(|z| z.name.as_str())
@@ -2238,113 +2318,65 @@ fn lighting_inspector_section<'a>(
             .size(12)
             .color(palette.text_secondary),
         horizontal_rule(palette.border),
-        inspector_section_title("QUICK PRESETS", palette),
+        row![
+            inspector_section_title("EFFECTS", palette),
+            mixed_badge(mixed.effect, palette),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
     ]
     .spacing(8)
     .width(Length::Fill);
 
-    let presets = [
-        ("Abyssal Jade", LightingPreset::AbyssalJade, 0x10B981u32),
-        ("Pelagic Current", LightingPreset::PelagicCurrent, 0x38BDF8u32),
-        ("Neutral Studio", LightingPreset::NeutralStudio, 0xF0F5F3u32),
-        ("Stealth Mode", LightingPreset::StealthMode, 0x24302Cu32),
-    ];
-
-    for (label, preset, hex_color) in presets {
-        let swatch = container(Space::new().width(10).height(10)).style(move |_theme| {
-            container::Style {
-                background: Some(
-                    Color::from_rgb8(
-                        ((hex_color >> 16) & 0xFF) as u8,
-                        ((hex_color >> 8) & 0xFF) as u8,
-                        (hex_color & 0xFF) as u8,
-                    )
-                    .into(),
-                ),
-                border: Border {
-                    color: palette.border,
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..container::Style::default()
-            }
-        });
+    for effect in LIGHTING_EFFECTS {
+        let supported = active_zone.is_some_and(|z| z.supported_effects.contains(&effect));
+        let is_active = lighting.enabled && active_effect == effect;
+        let on_press = (controls_enabled && supported && !is_active)
+            .then_some(Message::SelectLightingEffect(effect));
         section = section.push(
             button(
                 row![
-                    swatch,
-                    text(label)
+                    text(lighting_effect_label(effect))
                         .font(font_ui(Weight::Medium))
                         .size(12)
-                        .color(palette.text_primary),
+                        .color(if is_active {
+                            palette.accent
+                        } else if supported && lighting.enabled {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        }),
+                    Space::new().width(Length::Fill),
+                    if is_active {
+                        text("Active")
+                            .font(font_mono(Weight::Medium))
+                            .size(10)
+                            .color(palette.accent)
+                    } else if !supported {
+                        text("Unsupported")
+                            .font(font_ui(Weight::Normal))
+                            .size(10)
+                            .color(palette.text_muted)
+                    } else {
+                        text("")
+                    },
                 ]
-                .spacing(8)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding(Padding::from([7, 10]))
-            .style(secondary_button_style(palette))
-            .on_press_maybe(
-                (!is_busy && !lighting.zones.is_empty())
-                    .then_some(Message::ApplyLightingPreset(preset)),
-            ),
-        );
-    }
-
-    if lighting.sleep_on_idle_supported {
-        let sleep_on = lighting.sleep_on_idle_enabled.unwrap_or(false);
-        section = section.push(horizontal_rule(palette.border));
-        section = section.push(
-            row![
-                text("Sleep on idle (5m)")
-                    .font(font_ui(Weight::Normal))
-                    .size(12)
-                    .color(palette.text_secondary),
-                Space::new().width(Length::Fill),
-                button(
-                    text(if sleep_on { "On" } else { "Off" })
-                        .font(font_mono(Weight::Medium))
-                        .size(11)
-                        .color(if sleep_on {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        }),
-                )
-                .padding(Padding::from([4, 10]))
-                .style(option_tile_button_style(palette, sleep_on))
-                .on_press_maybe((!is_busy).then_some(Message::ToggleLightingSleepOnIdle)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            .style(option_tile_button_style(palette, is_active))
+            .on_press_maybe(on_press),
         );
     }
 
     section = section.push(horizontal_rule(palette.border));
-    let toggle_label = if lighting.enabled {
-        "Turn Off Lighting"
-    } else {
-        "Turn On Lighting"
-    };
-    section = section.push(
-        button(
-            container(
-                text(toggle_label)
-                    .font(font_ui(Weight::Medium))
-                    .size(12)
-                    .wrapping(Wrapping::None),
-            )
-            .width(Length::Fill)
-            .center_x(Length::Fill),
-        )
-        .width(Length::Fill)
-        .padding(Padding::from([8, 12]))
-        .style(secondary_button_style(palette))
-        .on_press_maybe(
-            (!is_busy && !lighting.zones.is_empty()).then_some(Message::ToggleLightingMaster),
-        ),
-    );
-
+    section = section.push(inspector_section_title("ON-BOARD MEMORY", palette));
+    if let Some(profile) = profile
+        && profile.supports_onboard_save
+    {
+        section = section.push(onboard_save_control(profile, edit, is_busy, palette));
+    }
     if !lighting.onboard_supported {
         section = section.push(
             text("Onboard lighting save is not supported on this device.")
