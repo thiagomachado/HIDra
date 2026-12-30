@@ -1230,3 +1230,63 @@ fn test_save_onboard_explicit_slot_succeeds_when_host_mode_reports_active_slot_z
         "must skip write_runtime_dpi when active slot is 0"
     );
 }
+
+#[test]
+fn test_read_onboard_dpi_stages_host_mode_zero_slot_reads_single_profile_slot() {
+    let sector_size = 32usize;
+    let mut sector = build_sample_sector(sector_size, 1, 3);
+    sector[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 2;
+    let vals: [u16; 5] = [450, 800, 3050, 6000, 0x0000];
+    for (i, v) in vals.iter().enumerate() {
+        let off = PROFILE_OFFSET_DPI_SLOTS + i * 2;
+        sector[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let crc = crc16_ccitt(&sector[..sector_size - 2]);
+    sector[sector_size - 2..].copy_from_slice(&crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            1,
+            sector_size as u16,
+        )),
+        // fn 0x04 active slot = 0 (Host mode)
+        Ok(reply(ONBOARD_IDX, 0x04, &0u16.to_be_bytes())),
+    ];
+    push_sector_read_responses(&mut responses, &sector);
+
+    let mut transport = MockTransport::new(responses);
+    let stages = read_onboard_dpi_stages(&mut transport, DEV_IDX)
+        .expect("read_onboard_dpi_stages should succeed for single-profile Host mode")
+        .expect("should read lone onboard slot 1");
+    assert_eq!(
+        stages.slots,
+        vec![Some(450), Some(800), Some(3050), Some(6000), None]
+    );
+    assert_eq!(stages.default_index, 3);
+    assert_eq!(stages.switched_index, Some(2));
+}
+
+#[test]
+fn test_read_onboard_dpi_stages_host_mode_zero_slot_returns_none_for_multi_profile() {
+    let responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            2,
+            32,
+        )),
+        // fn 0x04 active slot = 0 (Host mode)
+        Ok(reply(ONBOARD_IDX, 0x04, &0u16.to_be_bytes())),
+    ];
+
+    let mut transport = MockTransport::new(responses);
+    let stages = read_onboard_dpi_stages(&mut transport, DEV_IDX)
+        .expect("read_onboard_dpi_stages should not error when active slot is 0 in Host mode");
+    assert!(stages.is_none());
+}
