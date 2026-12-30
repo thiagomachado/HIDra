@@ -1,7 +1,7 @@
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
-    DpiStageConfig, FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode,
-    ProfileSummary,
+    DpiStageConfig, FirmwareComponent, FirmwareEntityType, InspectedDevice, LightingEffect,
+    LightingTelemetry, ProfileMode, ProfileSummary, RgbColor,
 };
 use hidra_core::model::{DeviceProtocol, ProbeWarning};
 
@@ -202,6 +202,127 @@ pub struct ProfileView {
     pub supports_onboard_save: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DetailTab {
+    Mapping,
+    #[default]
+    SensorAndDpi,
+    Lighting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightingPreset {
+    AbyssalJade,
+    PelagicCurrent,
+    NeutralStudio,
+    StealthMode,
+}
+
+impl LightingPreset {
+    /// Returns the preset specification: `(enabled, preferred_effect, primary_color, brightness, speed)`.
+    pub fn spec(self) -> (bool, LightingEffect, Option<RgbColor>, u8, u8) {
+        match self {
+            Self::AbyssalJade => (
+                true,
+                LightingEffect::Breathing,
+                Some(RgbColor {
+                    r: 0x10,
+                    g: 0xB9,
+                    b: 0x81,
+                }),
+                80,
+                50,
+            ),
+            Self::PelagicCurrent => (
+                true,
+                LightingEffect::Wave,
+                Some(RgbColor {
+                    r: 0x38,
+                    g: 0xBD,
+                    b: 0xF8,
+                }),
+                80,
+                50,
+            ),
+            Self::NeutralStudio => (
+                true,
+                LightingEffect::Static,
+                Some(RgbColor {
+                    r: 0xF0,
+                    g: 0xF5,
+                    b: 0xF3,
+                }),
+                80,
+                50,
+            ),
+            Self::StealthMode => (false, LightingEffect::Off, None, 0, 0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MixedLightingFields {
+    pub effect: bool,
+    pub primary_color: bool,
+    pub brightness: bool,
+    pub speed: bool,
+}
+
+impl MixedLightingFields {
+    /// Returns `true` if any zone field diverges from zone `0`.
+    pub fn any(self) -> bool {
+        self.effect || self.primary_color || self.brightness || self.speed
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LightingZoneView {
+    pub index: u8,
+    pub name: String,
+    pub enabled: bool,
+    pub effect: LightingEffect,
+    pub supported_effects: Vec<LightingEffect>,
+    pub primary_color_hex: String,
+    pub secondary_color_hex: Option<String>,
+    pub brightness: u8,
+    pub speed: u8,
+    pub supports_per_zone_color: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LightingSectionView {
+    pub has_lighting: bool,
+    pub enabled: bool,
+    pub zones: Vec<LightingZoneView>,
+    pub sleep_on_idle_supported: bool,
+    pub sleep_on_idle_enabled: Option<bool>,
+    pub onboard_supported: bool,
+    pub footer_summary: String,
+}
+
+/// Compares all zones against zone `0` and flags fields that differ in `All Zones` mode.
+pub fn has_mixed_fields(zones: &[LightingZoneView]) -> MixedLightingFields {
+    let Some(anchor) = zones.first() else {
+        return MixedLightingFields::default();
+    };
+    let mut mixed = MixedLightingFields::default();
+    for zone in &zones[1..] {
+        if zone.effect != anchor.effect {
+            mixed.effect = true;
+        }
+        if zone.primary_color_hex != anchor.primary_color_hex {
+            mixed.primary_color = true;
+        }
+        if zone.brightness != anchor.brightness {
+            mixed.brightness = true;
+        }
+        if zone.speed != anchor.speed {
+            mixed.speed = true;
+        }
+    }
+    mixed
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareRow {
     pub entity_label: String,
@@ -226,6 +347,7 @@ pub struct MouseDetailModel {
     pub battery: Option<BatteryView>,
     pub dpi: DpiSectionView,
     pub polling: PollingSectionView,
+    pub lighting: LightingSectionView,
     pub profile: Option<ProfileView>,
     pub onboard_slot_footer: Option<String>,
     pub firmware_footer: Option<String>,
@@ -251,6 +373,7 @@ impl MouseDetailModel {
             battery: None,
             dpi: DpiSectionView::default(),
             polling: PollingSectionView::default(),
+            lighting: LightingSectionView::default(),
             profile: None,
             onboard_slot_footer: None,
             firmware_footer: None,
@@ -304,6 +427,10 @@ impl MouseDetailModel {
             inspection.telemetry.polling_rate_hz,
             &inspection.capabilities,
         );
+        let lighting = build_lighting_section(
+            inspection.telemetry.lighting.as_ref(),
+            &inspection.capabilities,
+        );
         let has_onboard_profiles = inspection
             .capabilities
             .iter()
@@ -346,6 +473,7 @@ impl MouseDetailModel {
             polling.current_hz,
             inspection.telemetry.profile.as_ref(),
             profile.as_ref().and_then(|p| p.slot_count),
+            &lighting,
             &protocol_short,
         );
 
@@ -356,6 +484,7 @@ impl MouseDetailModel {
             battery,
             dpi,
             polling,
+            lighting,
             profile,
             onboard_slot_footer,
             firmware_footer,
@@ -559,6 +688,75 @@ fn build_polling_section(
     }
 }
 
+fn build_lighting_section(
+    telemetry: Option<&LightingTelemetry>,
+    capabilities: &[DeviceCapability],
+) -> LightingSectionView {
+    let has_cap = capabilities
+        .iter()
+        .any(|cap| matches!(cap, DeviceCapability::Lighting));
+    if !has_cap {
+        return LightingSectionView::default();
+    }
+    let Some(lighting) = telemetry else {
+        return LightingSectionView {
+            has_lighting: true,
+            footer_summary: "RGB: Off".to_owned(),
+            ..LightingSectionView::default()
+        };
+    };
+
+    let zones: Vec<LightingZoneView> = lighting
+        .zones
+        .iter()
+        .map(|info| {
+            let state = lighting.states.iter().find(|s| s.index == info.index);
+            let enabled = state.is_some_and(|s| s.enabled);
+            let effect = state.map(|s| s.effect).unwrap_or(LightingEffect::Off);
+            let primary_color_hex = state
+                .and_then(|s| s.primary_color)
+                .map(RgbColor::to_hex)
+                .unwrap_or_else(|| "#10B981".to_owned());
+            let secondary_color_hex = state.and_then(|s| s.secondary_color).map(RgbColor::to_hex);
+            let brightness = state.and_then(|s| s.brightness).unwrap_or(80);
+            let speed = state.and_then(|s| s.speed).unwrap_or(50);
+
+            LightingZoneView {
+                index: info.index,
+                name: info.name.clone(),
+                enabled,
+                effect,
+                supported_effects: info.supported_effects.clone(),
+                primary_color_hex,
+                secondary_color_hex,
+                brightness,
+                speed,
+                supports_per_zone_color: info.supports_per_zone_color,
+            }
+        })
+        .collect();
+
+    let footer_summary = if lighting.enabled {
+        if let Some(anchor) = zones.iter().find(|z| z.enabled).or_else(|| zones.first()) {
+            format!("RGB: {} ({}%)", anchor.primary_color_hex, anchor.brightness)
+        } else {
+            "RGB: On".to_owned()
+        }
+    } else {
+        "RGB: Off".to_owned()
+    };
+
+    LightingSectionView {
+        has_lighting: true,
+        enabled: lighting.enabled,
+        zones,
+        sleep_on_idle_supported: lighting.sleep_on_idle_supported,
+        sleep_on_idle_enabled: lighting.sleep_on_idle_enabled,
+        onboard_supported: lighting.onboard_supported,
+        footer_summary,
+    }
+}
+
 fn format_profile_mode(mode: ProfileMode) -> String {
     match mode {
         ProfileMode::Onboard => "Onboard".to_owned(),
@@ -704,6 +902,7 @@ fn build_stage_footer(
     polling_hz: Option<u16>,
     profile: Option<&ProfileSummary>,
     slot_count: Option<u8>,
+    lighting: &LightingSectionView,
     protocol_short: &str,
 ) -> Vec<String> {
     let mut items = Vec::new();
@@ -723,6 +922,9 @@ fn build_stage_footer(
         } else if let Some(mode) = summary.mode {
             items.push(format!("Profile: {}", format_profile_mode(mode)));
         }
+    }
+    if lighting.has_lighting && !lighting.footer_summary.is_empty() {
+        items.push(lighting.footer_summary.clone());
     }
     if items.is_empty() {
         items.push(format!("Protocol: {protocol_short}"));
@@ -821,6 +1023,7 @@ mod tests {
                     name: Some("Default".to_owned()),
                     mode: Some(ProfileMode::Onboard),
                 }),
+                lighting: None,
             },
             warnings: vec![],
         };
@@ -1249,5 +1452,141 @@ mod tests {
         };
         let fallback_model = MouseDetailModel::from_inspection(&without_stages);
         assert!(fallback_model.dpi.stages.is_none());
+    }
+
+    #[test]
+    fn test_from_inspection_lighting_absent_and_present() {
+        use hidra_core::capabilities::{
+            LightingEffect, LightingTelemetry, LightingZoneInfo, LightingZoneState, RgbColor,
+        };
+
+        let without_lighting = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![],
+            telemetry: DeviceTelemetry::default(),
+            warnings: vec![],
+        };
+        let model_without = MouseDetailModel::from_inspection(&without_lighting);
+        assert!(!model_without.lighting.has_lighting);
+        assert!(!model_without.lighting.enabled);
+        assert!(model_without.lighting.zones.is_empty());
+
+        let with_lighting = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(None, DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::Lighting],
+            telemetry: DeviceTelemetry {
+                lighting: Some(LightingTelemetry {
+                    enabled: true,
+                    zones: vec![LightingZoneInfo {
+                        index: 0,
+                        name: "Zone 1".to_owned(),
+                        supported_effects: vec![
+                            LightingEffect::Off,
+                            LightingEffect::Static,
+                            LightingEffect::Breathing,
+                        ],
+                        supports_per_zone_color: true,
+                    }],
+                    states: vec![LightingZoneState {
+                        index: 0,
+                        enabled: true,
+                        effect: LightingEffect::Static,
+                        primary_color: Some(RgbColor {
+                            r: 0x10,
+                            g: 0xB9,
+                            b: 0x81,
+                        }),
+                        secondary_color: None,
+                        brightness: Some(80),
+                        speed: Some(50),
+                    }],
+                    sleep_on_idle_supported: true,
+                    sleep_on_idle_enabled: Some(true),
+                    onboard_supported: false,
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+
+        let model_with = MouseDetailModel::from_inspection(&with_lighting);
+        assert!(model_with.lighting.has_lighting);
+        assert!(model_with.lighting.enabled);
+        assert!(model_with.lighting.sleep_on_idle_supported);
+        assert_eq!(model_with.lighting.sleep_on_idle_enabled, Some(true));
+        assert!(!model_with.lighting.onboard_supported);
+        assert_eq!(model_with.lighting.zones.len(), 1);
+        assert_eq!(model_with.lighting.zones[0].primary_color_hex, "#10B981");
+        assert_eq!(model_with.lighting.zones[0].brightness, 80);
+        assert_eq!(model_with.lighting.zones[0].speed, 50);
+        assert_eq!(model_with.lighting.footer_summary, "RGB: #10B981 (80%)");
+        assert!(
+            model_with
+                .stage_footer_items
+                .contains(&"RGB: #10B981 (80%)".to_owned())
+        );
+
+        let mut off_lighting = with_lighting;
+        let telemetry = off_lighting.telemetry.lighting.as_mut().unwrap();
+        telemetry.enabled = false;
+        telemetry.states[0].enabled = false;
+        telemetry.states[0].effect = LightingEffect::Off;
+
+        let model_off = MouseDetailModel::from_inspection(&off_lighting);
+        assert!(model_off.lighting.has_lighting);
+        assert!(!model_off.lighting.enabled);
+        assert_eq!(model_off.lighting.footer_summary, "RGB: Off");
+        assert!(
+            model_off
+                .stage_footer_items
+                .contains(&"RGB: Off".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_has_mixed_fields_detects_differences_anchored_on_zone_zero() {
+        use hidra_core::capabilities::LightingEffect;
+
+        let zone0 = LightingZoneView {
+            index: 0,
+            name: "Zone 1".to_owned(),
+            enabled: true,
+            effect: LightingEffect::Static,
+            supported_effects: vec![LightingEffect::Off, LightingEffect::Static],
+            primary_color_hex: "#10B981".to_owned(),
+            secondary_color_hex: None,
+            brightness: 80,
+            speed: 50,
+            supports_per_zone_color: true,
+        };
+
+        // Single zone or identical zones -> nothing mixed.
+        assert_eq!(
+            has_mixed_fields(std::slice::from_ref(&zone0)),
+            MixedLightingFields::default()
+        );
+        let mut zone1_same = zone0.clone();
+        zone1_same.index = 1;
+        zone1_same.name = "Zone 2".to_owned();
+        assert_eq!(
+            has_mixed_fields(&[zone0.clone(), zone1_same]),
+            MixedLightingFields::default()
+        );
+
+        // Differing effect, color, brightness, and speed.
+        let mut zone1_diff = zone0.clone();
+        zone1_diff.index = 1;
+        zone1_diff.name = "Zone 2".to_owned();
+        zone1_diff.effect = LightingEffect::Breathing;
+        zone1_diff.primary_color_hex = "#38BDF8".to_owned();
+        zone1_diff.brightness = 40;
+        zone1_diff.speed = 75;
+
+        let mixed = has_mixed_fields(&[zone0, zone1_diff]);
+        assert!(mixed.effect);
+        assert!(mixed.primary_color);
+        assert!(mixed.brightness);
+        assert!(mixed.speed);
+        assert!(mixed.any());
     }
 }

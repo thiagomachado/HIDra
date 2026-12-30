@@ -78,7 +78,7 @@ fn resolve_model(
 }
 
 fn fallback_unknown_model(device_id: &str) -> MouseDetailModel {
-    use crate::mouse_detail_model::DeviceInfoView;
+    use crate::mouse_detail_model::{DeviceInfoView, LightingSectionView};
 
     MouseDetailModel {
         id: device_id.to_owned(),
@@ -87,6 +87,7 @@ fn fallback_unknown_model(device_id: &str) -> MouseDetailModel {
         battery: None,
         dpi: DpiSectionView::default(),
         polling: PollingSectionView::default(),
+        lighting: LightingSectionView::default(),
         profile: None,
         onboard_slot_footer: None,
         firmware_footer: None,
@@ -1588,6 +1589,7 @@ mod tests {
                     name: Some("Default".to_owned()),
                     mode: Some(ProfileMode::Onboard),
                 }),
+                lighting: None,
             },
             warnings: vec![ProbeWarning::ProbeTimeout],
         }

@@ -1,9 +1,10 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
-use crate::mouse_detail_model::can_disable_dpi_slot;
+use crate::mouse_detail_model::{DetailTab, LightingPreset, can_disable_dpi_slot};
 use crate::theme::ThemeMode;
 use hidra_core::backup::{BackupStore, FsBackupStore};
 use hidra_core::capabilities::{
-    DeviceCapability, DeviceEvent, DeviceInspection, DpiStageConfig, ProfileMode,
+    DeviceCapability, DeviceEvent, DeviceInspection, DpiStageConfig, LightingEffect,
+    LightingTelemetry, LightingZoneInfo, LightingZoneState, ProfileMode, RgbColor,
 };
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
@@ -58,6 +59,12 @@ pub enum ApplyError {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetailEditState {
+    pub active_tab: DetailTab,
+    pub selected_lighting_zone: Option<u8>,
+    pub lighting_hex_draft: Option<String>,
+    pub lighting_brightness_draft: Option<u8>,
+    pub lighting_speed_draft: Option<u8>,
+    pub last_active_lighting: Option<LightingZoneState>,
     pub is_applying: bool,
     pub is_saving_onboard: bool,
     pub confirming_onboard_save: bool,
@@ -121,6 +128,20 @@ pub enum Message {
     SetDpi(u16),
     SetPollingRate(u16),
     SetProfileMode(ProfileMode),
+    SelectDetailTab(DetailTab),
+    ToggleLightingMaster,
+    SelectLightingZone(Option<u8>),
+    SelectLightingEffect(LightingEffect),
+    LightingColorHexChanged(String),
+    LightingColorHexSubmitted,
+    SelectLightingSwatch(RgbColor),
+    SelectLightingSecondarySwatch(RgbColor),
+    LightingBrightnessChanged(u8),
+    LightingBrightnessReleased,
+    LightingSpeedChanged(u8),
+    LightingSpeedReleased,
+    ToggleLightingSleepOnIdle,
+    ApplyLightingPreset(LightingPreset),
     ApplyChangeFinished {
         device_id: String,
         request_id: u64,
@@ -375,6 +396,10 @@ impl AppState {
                                 .map(|s| resolve_selected_dpi_slot(s, current_dpi))
                                 .unwrap_or(0);
                             edit.dpi_stages_draft = stages;
+                        }
+                        if edit.active_tab == DetailTab::Lighting && !has_lighting_capability(&data)
+                        {
+                            edit.active_tab = DetailTab::SensorAndDpi;
                         }
                         InspectionState::Loaded(data)
                     }
@@ -676,6 +701,483 @@ impl AppState {
                 let pending = self.begin_apply_change(ConfigChange::SetProfileMode { mode });
                 (pending.is_some(), pending)
             }
+            Message::SelectDetailTab(tab) => {
+                let ActiveScreen::MouseDetail {
+                    inspection, edit, ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if tab == DetailTab::Lighting {
+                    let allowed = matches!(
+                        inspection,
+                        InspectionState::Loaded(data) if has_lighting_capability(data)
+                    );
+                    if !allowed {
+                        return (false, None);
+                    }
+                }
+                if edit.active_tab == tab {
+                    return (false, None);
+                }
+                edit.active_tab = tab;
+                (true, None)
+            }
+            Message::ToggleLightingMaster => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        if lighting.enabled {
+                            if let Some(active) = lighting
+                                .states
+                                .iter()
+                                .find(|s| s.enabled)
+                                .or_else(|| lighting.states.first())
+                            {
+                                edit.last_active_lighting = Some(active.clone());
+                            }
+                            ConfigChange::SetLighting {
+                                zone_index: None,
+                                enabled: false,
+                                effect: LightingEffect::Off,
+                                primary_color: None,
+                                secondary_color: None,
+                                brightness: None,
+                                speed: None,
+                            }
+                        } else {
+                            let cached = edit.last_active_lighting.as_ref();
+                            let effect = cached
+                                .map(|s| s.effect)
+                                .filter(|&e| e != LightingEffect::Off)
+                                .unwrap_or(LightingEffect::Static);
+                            let primary_color =
+                                cached.and_then(|s| s.primary_color).or(Some(RgbColor {
+                                    r: 0x10,
+                                    g: 0xB9,
+                                    b: 0x81,
+                                }));
+                            let secondary_color = cached.and_then(|s| s.secondary_color);
+                            let brightness =
+                                Some(cached.and_then(|s| s.brightness).unwrap_or(80).max(5));
+                            let speed =
+                                Some(cached.and_then(|s| s.speed).unwrap_or(50).clamp(10, 100));
+                            ConfigChange::SetLighting {
+                                zone_index: None,
+                                enabled: true,
+                                effect,
+                                primary_color,
+                                secondary_color,
+                                brightness,
+                                speed,
+                            }
+                        }
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
+            Message::SelectLightingZone(zone_index) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if !has_lighting_capability(data) {
+                    return (false, None);
+                }
+                if let Some(idx) = zone_index
+                    && !data
+                        .telemetry
+                        .lighting
+                        .as_ref()
+                        .is_some_and(|l| l.zones.iter().any(|z| z.index == idx))
+                {
+                    return (false, None);
+                }
+                if edit.selected_lighting_zone == zone_index {
+                    return (false, None);
+                }
+                edit.selected_lighting_zone = zone_index;
+                edit.lighting_hex_draft = None;
+                edit.lighting_brightness_draft = None;
+                edit.lighting_speed_draft = None;
+                (true, None)
+            }
+            Message::SelectLightingEffect(effect) => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        let Some(zone_info) =
+                            target_lighting_zone_info(lighting, edit.selected_lighting_zone)
+                        else {
+                            return (false, None);
+                        };
+                        if !zone_info.supported_effects.contains(&effect) {
+                            return (false, None);
+                        }
+                        let state =
+                            target_lighting_zone_state(lighting, edit.selected_lighting_zone);
+                        if effect == LightingEffect::Off {
+                            if let Some(s) = state.filter(|s| s.enabled) {
+                                edit.last_active_lighting = Some(s.clone());
+                            }
+                            ConfigChange::SetLighting {
+                                zone_index: edit.selected_lighting_zone,
+                                enabled: false,
+                                effect: LightingEffect::Off,
+                                primary_color: None,
+                                secondary_color: None,
+                                brightness: None,
+                                speed: None,
+                            }
+                        } else {
+                            build_active_lighting_change(
+                                edit.selected_lighting_zone,
+                                state,
+                                Some(effect),
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
+                        }
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
+            Message::LightingColorHexChanged(raw) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying || edit.is_saving_onboard || !has_lighting_capability(data) {
+                    return (false, None);
+                }
+                edit.lighting_hex_draft = Some(raw);
+                (true, None)
+            }
+            Message::LightingColorHexSubmitted => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(raw) = edit.lighting_hex_draft.take() else {
+                            return (false, None);
+                        };
+                        let Some(color) = RgbColor::from_hex(raw.trim()) else {
+                            return (false, None);
+                        };
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        let state =
+                            target_lighting_zone_state(lighting, edit.selected_lighting_zone);
+                        build_active_lighting_change(
+                            edit.selected_lighting_zone,
+                            state,
+                            None,
+                            Some(color),
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
+            Message::SelectLightingSwatch(color) => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        edit.lighting_hex_draft = None;
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        let state =
+                            target_lighting_zone_state(lighting, edit.selected_lighting_zone);
+                        build_active_lighting_change(
+                            edit.selected_lighting_zone,
+                            state,
+                            None,
+                            Some(color),
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
+            Message::SelectLightingSecondarySwatch(color) => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        let state =
+                            target_lighting_zone_state(lighting, edit.selected_lighting_zone);
+                        build_active_lighting_change(
+                            edit.selected_lighting_zone,
+                            state,
+                            None,
+                            None,
+                            Some(color),
+                            None,
+                            None,
+                        )
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
+            Message::LightingBrightnessChanged(val) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying || edit.is_saving_onboard || !has_lighting_capability(data) {
+                    return (false, None);
+                }
+                edit.lighting_brightness_draft = Some(val.clamp(5, 100));
+                (true, None)
+            }
+            Message::LightingBrightnessReleased => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(brightness) = edit.lighting_brightness_draft.take() else {
+                            return (false, None);
+                        };
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        let state =
+                            target_lighting_zone_state(lighting, edit.selected_lighting_zone);
+                        build_active_lighting_change(
+                            edit.selected_lighting_zone,
+                            state,
+                            None,
+                            None,
+                            None,
+                            Some(brightness.clamp(5, 100)),
+                            None,
+                        )
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
+            Message::LightingSpeedChanged(val) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying || edit.is_saving_onboard || !has_lighting_capability(data) {
+                    return (false, None);
+                }
+                edit.lighting_speed_draft = Some(val.clamp(10, 100));
+                (true, None)
+            }
+            Message::LightingSpeedReleased => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(speed) = edit.lighting_speed_draft.take() else {
+                            return (false, None);
+                        };
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        let state =
+                            target_lighting_zone_state(lighting, edit.selected_lighting_zone);
+                        if state.is_some_and(|s| {
+                            matches!(s.effect, LightingEffect::Static | LightingEffect::Off)
+                        }) {
+                            return (false, None);
+                        }
+                        build_active_lighting_change(
+                            edit.selected_lighting_zone,
+                            state,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(speed.clamp(10, 100)),
+                        )
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
+            Message::ToggleLightingSleepOnIdle => {
+                let enabled = match &self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        if !lighting.sleep_on_idle_supported {
+                            return (false, None);
+                        }
+                        !lighting.sleep_on_idle_enabled.unwrap_or(false)
+                    }
+                    _ => return (false, None),
+                };
+                let pending =
+                    self.begin_apply_change(ConfigChange::SetLightingSleepOnIdle { enabled });
+                (pending.is_some(), pending)
+            }
+            Message::ApplyLightingPreset(preset) => {
+                let change = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying
+                        && !edit.is_saving_onboard
+                        && has_lighting_capability(data) =>
+                    {
+                        let Some(lighting) = data.telemetry.lighting.as_ref() else {
+                            return (false, None);
+                        };
+                        let Some(zone_info) =
+                            target_lighting_zone_info(lighting, edit.selected_lighting_zone)
+                        else {
+                            return (false, None);
+                        };
+                        let (enabled, preferred_effect, primary_color, brightness, speed) =
+                            preset.spec();
+                        if !enabled {
+                            if let Some(active) = lighting
+                                .states
+                                .iter()
+                                .find(|s| s.enabled)
+                                .or_else(|| lighting.states.first())
+                            {
+                                edit.last_active_lighting = Some(active.clone());
+                            }
+                            ConfigChange::SetLighting {
+                                zone_index: edit.selected_lighting_zone,
+                                enabled: false,
+                                effect: LightingEffect::Off,
+                                primary_color: None,
+                                secondary_color: None,
+                                brightness: None,
+                                speed: None,
+                            }
+                        } else {
+                            let effect = if zone_info.supported_effects.contains(&preferred_effect)
+                            {
+                                preferred_effect
+                            } else if zone_info
+                                .supported_effects
+                                .contains(&LightingEffect::Static)
+                            {
+                                LightingEffect::Static
+                            } else {
+                                zone_info
+                                    .supported_effects
+                                    .iter()
+                                    .copied()
+                                    .find(|&e| e != LightingEffect::Off)
+                                    .unwrap_or(LightingEffect::Static)
+                            };
+                            ConfigChange::SetLighting {
+                                zone_index: edit.selected_lighting_zone,
+                                enabled: true,
+                                effect,
+                                primary_color,
+                                secondary_color: None,
+                                brightness: Some(brightness),
+                                speed: Some(speed),
+                            }
+                        }
+                    }
+                    _ => return (false, None),
+                };
+                let pending = self.begin_apply_change(change);
+                (pending.is_some(), pending)
+            }
             Message::ApplyChangeFinished {
                 device_id,
                 request_id,
@@ -713,6 +1215,11 @@ impl AppState {
                         } else {
                             apply_result.notes
                         };
+                        if edit.active_tab == DetailTab::Lighting
+                            && !has_lighting_capability(&apply_result.inspection)
+                        {
+                            edit.active_tab = DetailTab::SensorAndDpi;
+                        }
                         *inspection = InspectionState::Loaded(apply_result.inspection);
                         if !skip_unsaved {
                             edit.has_unsaved_onboard_changes = true;
@@ -1176,6 +1683,77 @@ fn inspect_via_service(
     service.inspect(device_id).map_err(|err| err.to_string())
 }
 
+fn has_lighting_capability(data: &DeviceInspection) -> bool {
+    data.capabilities
+        .iter()
+        .any(|cap| matches!(cap, DeviceCapability::Lighting))
+        && data.telemetry.lighting.is_some()
+}
+
+fn target_lighting_zone_info(
+    lighting: &LightingTelemetry,
+    selected_zone: Option<u8>,
+) -> Option<&LightingZoneInfo> {
+    match selected_zone {
+        Some(idx) => lighting.zones.iter().find(|z| z.index == idx),
+        None => lighting.zones.first(),
+    }
+}
+
+fn target_lighting_zone_state(
+    lighting: &LightingTelemetry,
+    selected_zone: Option<u8>,
+) -> Option<&LightingZoneState> {
+    match selected_zone {
+        Some(idx) => lighting.states.iter().find(|s| s.index == idx),
+        None => lighting.states.first(),
+    }
+}
+
+fn build_active_lighting_change(
+    zone_index: Option<u8>,
+    current: Option<&LightingZoneState>,
+    effect_override: Option<LightingEffect>,
+    primary_override: Option<RgbColor>,
+    secondary_override: Option<RgbColor>,
+    brightness_override: Option<u8>,
+    speed_override: Option<u8>,
+) -> ConfigChange {
+    let effect = effect_override
+        .or_else(|| current.map(|s| s.effect))
+        .filter(|&e| e != LightingEffect::Off)
+        .unwrap_or(LightingEffect::Static);
+    let primary_color = primary_override
+        .or_else(|| current.and_then(|s| s.primary_color))
+        .or(Some(RgbColor {
+            r: 0x10,
+            g: 0xB9,
+            b: 0x81,
+        }));
+    let secondary_color = secondary_override.or_else(|| current.and_then(|s| s.secondary_color));
+    let brightness = Some(
+        brightness_override
+            .or_else(|| current.and_then(|s| s.brightness))
+            .unwrap_or(80)
+            .clamp(5, 100),
+    );
+    let speed = Some(
+        speed_override
+            .or_else(|| current.and_then(|s| s.speed))
+            .unwrap_or(50)
+            .clamp(10, 100),
+    );
+    ConfigChange::SetLighting {
+        zone_index,
+        enabled: true,
+        effect,
+        primary_color,
+        secondary_color,
+        brightness,
+        speed,
+    }
+}
+
 fn apply_optimistic_change(data: &mut DeviceInspection, change: &ConfigChange) {
     match change {
         ConfigChange::SetDpi { dpi } => {
@@ -1189,6 +1767,42 @@ fn apply_optimistic_change(data: &mut DeviceInspection, change: &ConfigChange) {
         ConfigChange::SetProfileMode { mode } => {
             if let Some(profile) = &mut data.telemetry.profile {
                 profile.mode = Some(*mode);
+            }
+        }
+        ConfigChange::SetLighting {
+            zone_index,
+            enabled,
+            effect,
+            primary_color,
+            secondary_color,
+            brightness,
+            speed,
+        } => {
+            if let Some(lighting) = &mut data.telemetry.lighting {
+                for state in &mut lighting.states {
+                    if zone_index.is_none_or(|idx| state.index == idx) {
+                        state.enabled = *enabled;
+                        state.effect = *effect;
+                        if primary_color.is_some() {
+                            state.primary_color = *primary_color;
+                        }
+                        if secondary_color.is_some() {
+                            state.secondary_color = *secondary_color;
+                        }
+                        if brightness.is_some() {
+                            state.brightness = *brightness;
+                        }
+                        if speed.is_some() {
+                            state.speed = *speed;
+                        }
+                    }
+                }
+                lighting.enabled = lighting.states.iter().any(|s| s.enabled);
+            }
+        }
+        ConfigChange::SetLightingSleepOnIdle { enabled } => {
+            if let Some(lighting) = &mut data.telemetry.lighting {
+                lighting.sleep_on_idle_enabled = Some(*enabled);
             }
         }
         _ => {}
@@ -3147,5 +3761,277 @@ mod tests {
             stages: None,
         });
         assert_eq!(default_enabled_slot_dpi(&step_insp, &stages), 800);
+    }
+
+    fn loaded_lighting_detail_state(
+        supported_effects: Vec<hidra_core::capabilities::LightingEffect>,
+    ) -> AppState {
+        use hidra_core::capabilities::{
+            LightingEffect, LightingTelemetry, LightingZoneInfo, LightingZoneState, RgbColor,
+        };
+
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".to_owned())));
+        let mut inspection = sample_inspection("mouse:1");
+        inspection.capabilities.push(DeviceCapability::Lighting);
+        inspection.telemetry.lighting = Some(LightingTelemetry {
+            enabled: true,
+            zones: vec![
+                LightingZoneInfo {
+                    index: 0,
+                    name: "Zone 1".to_owned(),
+                    supported_effects: supported_effects.clone(),
+                    supports_per_zone_color: true,
+                },
+                LightingZoneInfo {
+                    index: 1,
+                    name: "Zone 2".to_owned(),
+                    supported_effects,
+                    supports_per_zone_color: true,
+                },
+            ],
+            states: vec![
+                LightingZoneState {
+                    index: 0,
+                    enabled: true,
+                    effect: LightingEffect::Breathing,
+                    primary_color: Some(RgbColor {
+                        r: 0x10,
+                        g: 0xB9,
+                        b: 0x81,
+                    }),
+                    secondary_color: None,
+                    brightness: Some(80),
+                    speed: Some(60),
+                },
+                LightingZoneState {
+                    index: 1,
+                    enabled: true,
+                    effect: LightingEffect::Breathing,
+                    primary_color: Some(RgbColor {
+                        r: 0x38,
+                        g: 0xBD,
+                        b: 0xF8,
+                    }),
+                    secondary_color: None,
+                    brightness: Some(80),
+                    speed: Some(60),
+                },
+            ],
+            sleep_on_idle_supported: true,
+            sleep_on_idle_enabled: Some(false),
+            onboard_supported: false,
+        });
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(Box::new(inspection)),
+        }));
+        state
+    }
+
+    #[test]
+    fn test_toggle_lighting_master_caches_and_restores_last_active_lighting() {
+        use hidra_core::capabilities::{LightingEffect, RgbColor};
+
+        let mut state = loaded_lighting_detail_state(vec![
+            LightingEffect::Off,
+            LightingEffect::Static,
+            LightingEffect::Breathing,
+        ]);
+
+        // Toggle On -> Off caches active zone state and emits SetLighting { enabled: false }.
+        let (applied, pending) = state.apply_message_inner(Message::ToggleLightingMaster);
+        assert!(applied);
+        match pending {
+            Some(PendingTask::ApplyChange {
+                change:
+                    ConfigChange::SetLighting {
+                        zone_index: None,
+                        enabled: false,
+                        effect: LightingEffect::Off,
+                        ..
+                    },
+                ..
+            }) => {}
+            other => panic!("expected SetLighting off pending task, got {other:?}"),
+        }
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            let cached = edit
+                .last_active_lighting
+                .as_ref()
+                .expect("last_active_lighting should be cached on On -> Off");
+            assert_eq!(cached.effect, LightingEffect::Breathing);
+            assert_eq!(
+                cached.primary_color,
+                Some(RgbColor {
+                    r: 0x10,
+                    g: 0xB9,
+                    b: 0x81,
+                })
+            );
+            assert_eq!(cached.brightness, Some(80));
+            assert_eq!(cached.speed, Some(60));
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Complete the off transition.
+        let ActiveScreen::MouseDetail {
+            request_id,
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        else {
+            panic!("expected loaded MouseDetail");
+        };
+        let off_req = *request_id;
+        let off_insp = data.clone();
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: off_req,
+            result: Ok(ApplyResult {
+                inspection: off_insp,
+                notes: vec![],
+            }),
+        }));
+
+        // Toggle Off -> On restores cached effect, color, brightness, and speed.
+        let (applied, pending) = state.apply_message_inner(Message::ToggleLightingMaster);
+        assert!(applied);
+        match pending {
+            Some(PendingTask::ApplyChange {
+                change:
+                    ConfigChange::SetLighting {
+                        zone_index: None,
+                        enabled: true,
+                        effect: LightingEffect::Breathing,
+                        primary_color:
+                            Some(RgbColor {
+                                r: 0x10,
+                                g: 0xB9,
+                                b: 0x81,
+                            }),
+                        brightness: Some(80),
+                        speed: Some(60),
+                        ..
+                    },
+                ..
+            }) => {}
+            other => panic!("expected restored SetLighting pending task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_toggle_lighting_sleep_on_idle_emits_dedicated_change_without_mutating_colors() {
+        use hidra_core::capabilities::{LightingEffect, RgbColor};
+
+        let mut state = loaded_lighting_detail_state(vec![
+            LightingEffect::Off,
+            LightingEffect::Static,
+            LightingEffect::Breathing,
+        ]);
+
+        let (applied, pending) = state.apply_message_inner(Message::ToggleLightingSleepOnIdle);
+        assert!(applied);
+        match pending {
+            Some(PendingTask::ApplyChange {
+                change: ConfigChange::SetLightingSleepOnIdle { enabled: true },
+                ..
+            }) => {}
+            other => panic!("expected SetLightingSleepOnIdle pending task, got {other:?}"),
+        }
+
+        if let ActiveScreen::MouseDetail {
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &state.screen
+        {
+            let lighting = data.telemetry.lighting.as_ref().unwrap();
+            assert_eq!(lighting.sleep_on_idle_enabled, Some(true));
+            assert_eq!(
+                lighting.states[0].primary_color,
+                Some(RgbColor {
+                    r: 0x10,
+                    g: 0xB9,
+                    b: 0x81,
+                })
+            );
+            assert_eq!(
+                lighting.states[1].primary_color,
+                Some(RgbColor {
+                    r: 0x38,
+                    g: 0xBD,
+                    b: 0xF8,
+                })
+            );
+        } else {
+            panic!("expected loaded MouseDetail");
+        }
+    }
+
+    #[test]
+    fn test_apply_lighting_preset_falls_back_to_static_when_preferred_effect_unsupported() {
+        use crate::mouse_detail_model::LightingPreset;
+        use hidra_core::capabilities::{LightingEffect, RgbColor};
+
+        // Only Off and Static are supported; PelagicCurrent prefers Wave.
+        let mut state = loaded_lighting_detail_state(vec![
+            LightingEffect::Off,
+            LightingEffect::Static,
+        ]);
+
+        let (applied, pending) =
+            state.apply_message_inner(Message::ApplyLightingPreset(LightingPreset::PelagicCurrent));
+        assert!(applied);
+        match pending {
+            Some(PendingTask::ApplyChange {
+                change:
+                    ConfigChange::SetLighting {
+                        zone_index: None,
+                        enabled: true,
+                        effect: LightingEffect::Static,
+                        primary_color:
+                            Some(RgbColor {
+                                r: 0x38,
+                                g: 0xBD,
+                                b: 0xF8,
+                            }),
+                        ..
+                    },
+                ..
+            }) => {}
+            other => panic!("expected Static fallback preset pending task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_active_tab_falls_back_to_sensor_and_dpi_when_inspection_lacks_lighting() {
+        use crate::mouse_detail_model::DetailTab;
+        use hidra_core::capabilities::LightingEffect;
+
+        let mut state = loaded_lighting_detail_state(vec![
+            LightingEffect::Off,
+            LightingEffect::Static,
+        ]);
+        assert!(state.apply_message(Message::SelectDetailTab(DetailTab::Lighting)));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.active_tab, DetailTab::Lighting);
+        }
+
+        // Trigger a refresh and finish with an inspection without Lighting.
+        assert!(state.apply_message(Message::RefreshRequested));
+        let ActiveScreen::MouseDetail { request_id, .. } = &state.screen else {
+            panic!("expected MouseDetail");
+        };
+        let req_id = *request_id;
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: req_id,
+            result: Ok(Box::new(sample_inspection("mouse:1"))),
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.active_tab, DetailTab::SensorAndDpi);
+        }
     }
 }
