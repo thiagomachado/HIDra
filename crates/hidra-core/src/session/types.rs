@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::TransportError;
 use crate::backup::{BackupEntry, BackupError};
-use crate::capabilities::{InspectError, ProfileMode};
+use crate::capabilities::{InspectError, LightingEffect, ProfileMode, RgbColor};
 
 /// Typed configuration mutation queued on a `ConfigSession`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +15,18 @@ pub enum ConfigChange {
     SetProfileMode { mode: ProfileMode },
     RemapButton { source_cid: u16, target_cid: u16 },
     ResetButton { source_cid: u16 },
+    SetLighting {
+        zone_index: Option<u8>,
+        enabled: bool,
+        effect: LightingEffect,
+        primary_color: Option<RgbColor>,
+        secondary_color: Option<RgbColor>,
+        brightness: Option<u8>,
+        speed: Option<u8>,
+    },
+    SetLightingSleepOnIdle {
+        enabled: bool,
+    },
 }
 
 /// Read-only descriptor of a device control/button reported by a vendor driver.
