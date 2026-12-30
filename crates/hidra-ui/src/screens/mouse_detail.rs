@@ -2048,7 +2048,7 @@ fn lighting_preview_card<'a>(
         "LEDs disabled".to_owned()
     };
 
-    container(
+    let card = container(
         column![
             container(preview_svg)
                 .width(Length::Fill)
@@ -2076,7 +2076,17 @@ fn lighting_preview_card<'a>(
         .width(Length::Fill),
     )
     .width(Length::Fill)
-    .style(lighting_preview_container_style(palette))
+    .style(lighting_preview_container_style(palette));
+
+    column![
+        card,
+        text("Schematic preview · Actual LED positions may vary by device.")
+            .font(font_ui(Weight::Normal))
+            .size(11)
+            .color(palette.text_muted),
+    ]
+    .spacing(6)
+    .width(Length::Fill)
     .into()
 }
 
