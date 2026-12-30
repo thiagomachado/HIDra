@@ -161,6 +161,7 @@ pub enum Message {
         device_id: String,
         event: DeviceEvent,
     },
+    CopyFeedback(String),
     DismissFeedback,
 }
 
@@ -1477,6 +1478,7 @@ impl AppState {
                     }
                 }
             }
+            Message::CopyFeedback(_) => (false, None),
             Message::DismissFeedback => {
                 let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen else {
                     return (false, None);
@@ -1492,6 +1494,9 @@ impl AppState {
 
     /// Updates application state and returns any asynchronous task to execute.
     pub fn update(&mut self, message: Message) -> iced::Task<Message> {
+        if let Message::CopyFeedback(text) = message {
+            return iced::clipboard::write(text);
+        }
         let is_home_refresh = matches!(message, Message::RefreshRequested)
             && matches!(self.screen, ActiveScreen::Home);
         let may_start_inspect = matches!(

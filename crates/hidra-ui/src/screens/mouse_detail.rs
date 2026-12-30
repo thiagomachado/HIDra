@@ -585,12 +585,22 @@ fn feedback_banner<'a>(feedback: &ActionFeedback, palette: Palette) -> Element<'
         );
     }
 
+    let copy_text = feedback.messages.join("\n");
+    let copy_btn = button(text("Copy").font(font_ui(Weight::Medium)).size(11))
+        .padding(Padding::from([5, 10]))
+        .style(secondary_button_style(palette))
+        .on_press(Message::CopyFeedback(copy_text));
+
     let dismiss_btn = button(text("Dismiss").font(font_ui(Weight::Medium)).size(11))
         .padding(Padding::from([5, 10]))
         .style(secondary_button_style(palette))
         .on_press(Message::DismissFeedback);
 
-    let body = row![msg_col, dismiss_btn]
+    let actions = row![copy_btn, dismiss_btn]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+    let body = row![msg_col, actions]
         .spacing(12)
         .align_y(Alignment::Center)
         .width(Length::Fill);

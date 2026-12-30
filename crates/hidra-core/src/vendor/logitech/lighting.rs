@@ -443,14 +443,20 @@ pub(crate) fn apply_lighting(
     };
 
     for zone_index in zones {
-        if effective_effect == LightingEffect::Static
-            && let Some(feat_8081) = idx_8081
+        if matches!(
+            effective_effect,
+            LightingEffect::Static | LightingEffect::Off
+        ) && let Some(feat_8081) = idx_8081
         {
-            let color = change.primary_color.unwrap_or(RgbColor {
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            });
+            let color = if effective_effect == LightingEffect::Off {
+                RgbColor { r: 0, g: 0, b: 0 }
+            } else {
+                change.primary_color.unwrap_or(RgbColor {
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                })
+            };
             apply_static_via_8081(transport, device_index, feat_8081, zone_index, color)?;
             continue;
         }
@@ -784,7 +790,7 @@ mod tests {
         assert_eq!(transport.sent[0].params[3], 0x22);
         assert_eq!(transport.sent[0].params[4], 0x33);
 
-        // Off -> 0x8071 fn 0x03 with EFFECT_ID_OFF
+        // Off (when 0x8081 is present) -> 0x8081 fn 0x06 (0, 0, 0) + commit fn 0x07
         transport.sent.clear();
         apply_lighting(
             &mut transport,
@@ -803,10 +809,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(transport.sent.len(), 1);
-        assert_eq!(transport.sent[0].feature_index, 0x0A);
-        assert_eq!(transport.sent[0].function_id, FN_8071_SET_EFFECT);
-        assert_eq!(transport.sent[0].params[1], EFFECT_ID_OFF);
+        assert_eq!(transport.sent.len(), 2);
+        assert_eq!(transport.sent[0].feature_index, 0x09);
+        assert_eq!(transport.sent[0].function_id, FN_8081_SET_RANGE_RGB);
+        assert_eq!(&transport.sent[0].params[0..3], &[0x00, 0x00, 0x00]);
+        assert_eq!(transport.sent[1].feature_index, 0x09);
+        assert_eq!(transport.sent[1].function_id, FN_8081_COMMIT);
 
         // Static per-zone -> 0x8081 fn 0x06 + commit fn 0x07
         transport.sent.clear();
