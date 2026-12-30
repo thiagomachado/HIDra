@@ -2278,46 +2278,7 @@ fn lighting_inspector_section<'a>(
     };
     let controls_enabled = lighting.enabled && !is_busy && active_zone.is_some();
 
-    let zone_scope = selected_zone
-        .and_then(|idx| lighting.zones.iter().find(|z| z.index == idx))
-        .map(|z| z.name.as_str())
-        .unwrap_or("All Zones");
-    let zone_count_label = if lighting.zones.len() == 1 {
-        "1 addressable zone".to_owned()
-    } else {
-        format!("{} addressable zones", lighting.zones.len())
-    };
-    let status_hex = if lighting.enabled {
-        active_zone
-            .map(|z| z.primary_color_hex.as_str())
-            .unwrap_or("#10B981")
-    } else {
-        "Off"
-    };
-
     let mut section = column![
-        inspector_section_title("RGB LIGHTING", palette),
-        row![
-            text(if lighting.enabled { "On" } else { "Off" })
-                .font(font_ui(Weight::Semibold))
-                .size(13)
-                .color(if lighting.enabled {
-                    palette.accent
-                } else {
-                    palette.text_muted
-                }),
-            Space::new().width(Length::Fill),
-            text(status_hex.to_owned())
-                .font(font_mono(Weight::Medium))
-                .size(12)
-                .color(palette.text_primary),
-        ]
-        .align_y(Alignment::Center),
-        text(format!("{zone_scope} · {zone_count_label}"))
-            .font(font_ui(Weight::Normal))
-            .size(12)
-            .color(palette.text_secondary),
-        horizontal_rule(palette.border),
         row![
             inspector_section_title("EFFECTS", palette),
             mixed_badge(mixed.effect, palette),
