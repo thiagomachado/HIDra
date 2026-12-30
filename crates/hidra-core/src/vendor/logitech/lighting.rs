@@ -23,11 +23,12 @@ const MAX_CLUSTERS: usize = 8;
 const MAX_EFFECTS_PER_CLUSTER: usize = 16;
 const MAX_ZONES: usize = 16;
 
-// 0x8071 RGBEffects function IDs
+// 0x8071 RGBEffects function IDs (verified on G705 ver=3)
 const FN_8071_GET_INFO: u8 = 0x00;
 const FN_8071_GET_EFFECT: u8 = 0x01;
 const FN_8071_SET_EFFECT: u8 = 0x03;
 const FN_8071_SLEEP_ON_IDLE: u8 = 0x05;
+const FN_8071_GET_POWER_SAVE: u8 = 0x07;
 
 // 0x8081 PerKeyLighting2 function IDs
 const FN_8081_GET_ZONE_INFO: u8 = 0x00;
@@ -57,16 +58,20 @@ pub(crate) struct LightingApplyRequest {
     pub speed: Option<u8>,
 }
 
-fn map_effect_from_id(id: u8) -> Option<LightingEffect> {
+fn map_effect_from_u16_id(id: u16) -> Option<LightingEffect> {
     match id {
-        EFFECT_ID_OFF => Some(LightingEffect::Off),
-        EFFECT_ID_STATIC => Some(LightingEffect::Static),
-        EFFECT_ID_BREATHING => Some(LightingEffect::Breathing),
-        EFFECT_ID_SPECTRUM => Some(LightingEffect::Spectrum),
-        EFFECT_ID_WAVE => Some(LightingEffect::Wave),
-        EFFECT_ID_REACTIVE => Some(LightingEffect::Reactive),
+        0x0000 => Some(LightingEffect::Off),
+        0x0001 => Some(LightingEffect::Static),
+        0x0002 | 0x000a => Some(LightingEffect::Breathing),
+        0x0003 | 0x0015 => Some(LightingEffect::Spectrum),
+        0x0004 => Some(LightingEffect::Wave),
+        0x0005 => Some(LightingEffect::Reactive),
         _ => None,
     }
+}
+
+fn map_effect_from_id(id: u8) -> Option<LightingEffect> {
+    map_effect_from_u16_id(u16::from(id))
 }
 
 fn map_effect_to_id(effect: LightingEffect) -> u8 {
@@ -114,24 +119,6 @@ fn probe_optional(
         }
         Err(_) => Ok(None),
     }
-}
-
-/// Parses a `0x8071` `fn 0x00` device info reply payload (16 bytes after header).
-/// Returns bounded cluster count (`<= MAX_CLUSTERS`).
-fn parse_8071_cluster_count(payload: &[u8]) -> usize {
-    if payload.is_empty() {
-        return 0;
-    }
-    (payload[0] as usize).min(MAX_CLUSTERS)
-}
-
-/// Parses a `0x8071` `fn 0x00` cluster info reply payload (16 bytes after header).
-/// Returns bounded effect count (`<= MAX_EFFECTS_PER_CLUSTER`).
-fn parse_8071_effect_count(payload: &[u8]) -> usize {
-    if payload.len() < 2 {
-        return 0;
-    }
-    (payload[1] as usize).min(MAX_EFFECTS_PER_CLUSTER)
 }
 
 /// Parses a `0x8071` `fn 0x01` active effect state reply payload (16 bytes after header).
@@ -249,65 +236,80 @@ pub(crate) fn inspect_lighting(
 
     let mut zones: Vec<LightingZoneInfo> = Vec::new();
     let mut states: Vec<LightingZoneState> = Vec::new();
+    let mut global_8071_effects: Vec<LightingEffect> = Vec::new();
     let mut sleep_on_idle_supported = false;
     let mut sleep_on_idle_enabled = None;
 
     if let Some(feat_idx) = idx_8071 {
-        if let Some(info_reply) =
-            probe_optional(transport, device_index, feat_idx, FN_8071_GET_INFO, &[])?
-        {
-            let cluster_count = parse_8071_cluster_count(&info_reply[4..]);
-            for cluster_idx in 0..cluster_count {
-                let c = cluster_idx as u8;
-                let mut supported_effects = vec![LightingEffect::Off];
-                if let Some(cluster_reply) = probe_optional(
+        // Real 0x8071 ver=3 enumeration (verified on G705):
+        // fn=0x00 [cluster, effect_idx] -> [cluster, effect_idx, eff_id_hi, eff_id_lo, ...].
+        for cluster_idx in 0..MAX_CLUSTERS {
+            let c = cluster_idx as u8;
+            let mut cluster_effects: Vec<LightingEffect> = Vec::new();
+            let mut found_any = false;
+            for effect_idx in 0..MAX_EFFECTS_PER_CLUSTER {
+                let e = effect_idx as u8;
+                let Some(reply) = probe_optional(
                     transport,
                     device_index,
                     feat_idx,
                     FN_8071_GET_INFO,
-                    &[c, 0xFF, 0x00],
-                )? {
-                    let effect_count = parse_8071_effect_count(&cluster_reply[4..]);
-                    for effect_idx in 0..effect_count {
-                        if let Some(effect_reply) = probe_optional(
-                            transport,
-                            device_index,
-                            feat_idx,
-                            FN_8071_GET_INFO,
-                            &[c, effect_idx as u8, 0x00],
-                        )? && let Some(effect) = map_effect_from_id(effect_reply[4])
-                        {
-                            push_unique_effect(&mut supported_effects, effect);
-                        }
-                    }
-                }
-                let state = probe_optional(
-                    transport,
-                    device_index,
-                    feat_idx,
-                    FN_8071_GET_EFFECT,
-                    &[c],
+                    &[c, e],
                 )?
-                .map_or_else(|| default_zone_state(c), |r| parse_8071_zone_state(c, &r[4..]));
-
-                zones.push(LightingZoneInfo {
-                    index: c,
-                    name: format!("Zone {}", c + 1),
-                    supported_effects,
-                    supports_per_zone_color: idx_8081.is_some(),
-                });
-                states.push(state);
+                else {
+                    break;
+                };
+                found_any = true;
+                let effect_id = u16::from_be_bytes([reply[6], reply[7]]);
+                if let Some(effect) = map_effect_from_u16_id(effect_id) {
+                    push_unique_effect(&mut cluster_effects, effect);
+                    push_unique_effect(&mut global_8071_effects, effect);
+                }
             }
+            if !found_any {
+                break;
+            }
+            let state = probe_optional(
+                transport,
+                device_index,
+                feat_idx,
+                FN_8071_GET_EFFECT,
+                &[c],
+            )?
+            .map_or_else(|| default_zone_state(c), |r| parse_8071_zone_state(c, &r[4..]));
+
+            zones.push(LightingZoneInfo {
+                index: c,
+                name: format!("Zone {}", c + 1),
+                supported_effects: cluster_effects,
+                supports_per_zone_color: idx_8081.is_some(),
+            });
+            states.push(state);
         }
 
-        // Probe sleep-on-idle capability (verified on G705: fn=5 params=[0] -> OK [0]).
-        if let Some(sleep_reply) = probe_optional(
+        // Probe real power-save timeout (verified on G705: fn=0x07 [] -> 00 00 00 ff ff 01 2c, 300s).
+        if let Some(ps_reply) = probe_optional(
             transport,
             device_index,
             feat_idx,
-            FN_8071_SLEEP_ON_IDLE,
-            &[0x00],
+            FN_8071_GET_POWER_SAVE,
+            &[],
         )? {
+            let timeout_secs = u16::from_be_bytes([ps_reply[9], ps_reply[10]]);
+            if timeout_secs > 0 {
+                sleep_on_idle_supported = true;
+                sleep_on_idle_enabled = Some(ps_reply[4] != 0);
+            }
+        }
+        if !sleep_on_idle_supported
+            && let Some(sleep_reply) = probe_optional(
+                transport,
+                device_index,
+                feat_idx,
+                FN_8071_SLEEP_ON_IDLE,
+                &[0x00],
+            )?
+        {
             sleep_on_idle_supported = true;
             sleep_on_idle_enabled = Some(sleep_reply[4] != 0);
         }
@@ -356,11 +358,18 @@ pub(crate) fn inspect_lighting(
                 existing.supports_per_zone_color = true;
                 push_unique_effect(&mut existing.supported_effects, LightingEffect::Off);
                 push_unique_effect(&mut existing.supported_effects, LightingEffect::Static);
+                for &effect in &global_8071_effects {
+                    push_unique_effect(&mut existing.supported_effects, effect);
+                }
             } else if zones.len() < MAX_ZONES {
+                let mut supported_effects = vec![LightingEffect::Off, LightingEffect::Static];
+                for &effect in &global_8071_effects {
+                    push_unique_effect(&mut supported_effects, effect);
+                }
                 zones.push(LightingZoneInfo {
                     index: zone_id,
                     name: format!("Zone {}", zone_id + 1),
-                    supported_effects: vec![LightingEffect::Off, LightingEffect::Static],
+                    supported_effects,
                     supports_per_zone_color: true,
                 });
                 states.push(default_zone_state(zone_id));
@@ -712,29 +721,44 @@ mod tests {
     #[test]
     fn inspect_decodes_g705_shaped_replies_and_sleep_on_idle() {
         // Real G705 probe replies:
-        // 0x8071 fn=0 params=[] -> 00 00 00 ...
-        // 0x8071 fn=1 params=[0] -> ERR 0x05 (LOGITECH_INTERNAL)
-        // 0x8071 fn=5 params=[0] -> OK 00 00 ...
-        // 0x8081 fn=0 params=[0, zone_id, 0] -> OK [zone_id, 0x00, 0x0f, ...]
+        // 0x8071 fn=0x00 [0, 0..=3] -> 0x0000 (Off), 0x0001 (Static), 0x000a (Breathing), 0x0015 (Spectrum)
+        // 0x8071 fn=0x01 [0] -> ERR 0x05 (LOGITECH_INTERNAL)
+        // 0x8071 fn=0x07 [] -> 00 00 00 ff ff 01 2c (300s = 5m power-save timeout)
+        // 0x8081 fn=0x00 [] -> OK [0x00, 0x00, 0x0f, ...]
         let mut transport = QueuedMockTransport::new(|dev, feat, fn_id, sw, params| {
             match (feat, fn_id) {
-                (0x0A, FN_8071_GET_INFO) => Ok(reply_ok(dev, feat, fn_id, sw, &[0x00; 16])),
+                (0x0A, FN_8071_GET_INFO) => {
+                    let c = params[0];
+                    let e = params[1];
+                    match (c, e) {
+                        (0, 0) => Ok(reply_ok(dev, feat, fn_id, sw, &[0, 0, 0x00, 0x00])),
+                        (0, 1) => Ok(reply_ok(dev, feat, fn_id, sw, &[0, 1, 0x00, 0x01])),
+                        (0, 2) => Ok(reply_ok(
+                            dev,
+                            feat,
+                            fn_id,
+                            sw,
+                            &[0, 2, 0x00, 0x0a, 0xc0, 0x01, 0x1e, 0x0b],
+                        )),
+                        (0, 3) => Ok(reply_ok(
+                            dev,
+                            feat,
+                            fn_id,
+                            sw,
+                            &[0, 3, 0x00, 0x15, 0xc0, 0x05, 0x03, 0xe0],
+                        )),
+                        _ => Ok(reply_err(dev, feat, fn_id, sw, 0x02)),
+                    }
+                }
                 (0x0A, FN_8071_GET_EFFECT) => Ok(reply_err(dev, feat, fn_id, sw, 0x05)),
-                (0x0A, FN_8071_SLEEP_ON_IDLE) => {
-                    if params[0] <= 1 {
-                        Ok(reply_ok(dev, feat, fn_id, sw, &[params[0], 0x00]))
-                    } else {
-                        Ok(reply_err(dev, feat, fn_id, sw, 0x02))
-                    }
-                }
-                (0x09, FN_8081_GET_ZONE_INFO) => {
-                    let zone_id = params[1];
-                    if zone_id < 3 {
-                        Ok(reply_ok(dev, feat, fn_id, sw, &[zone_id, 0x00, 0x0F]))
-                    } else {
-                        Ok(reply_err(dev, feat, fn_id, sw, 0x02))
-                    }
-                }
+                (0x0A, FN_8071_GET_POWER_SAVE) => Ok(reply_ok(
+                    dev,
+                    feat,
+                    fn_id,
+                    sw,
+                    &[0x00, 0x00, 0x00, 0xff, 0xff, 0x01, 0x2c],
+                )),
+                (0x09, FN_8081_GET_ZONE_INFO) => Ok(reply_ok(dev, feat, fn_id, sw, &[0x00, 0x00, 0x0F])),
                 _ => Ok(reply_err(dev, feat, fn_id, sw, 0x07)),
             }
         });
@@ -749,12 +773,12 @@ mod tests {
         assert_eq!(telemetry.zones.len(), 3);
         assert_eq!(telemetry.states.len(), 3);
         assert!(telemetry.zones.iter().all(|z| z.supports_per_zone_color));
-        assert!(telemetry.zones[0]
-            .supported_effects
-            .contains(&LightingEffect::Static));
-        assert!(telemetry.zones[0]
-            .supported_effects
-            .contains(&LightingEffect::Off));
+        for z in &telemetry.zones {
+            assert!(z.supported_effects.contains(&LightingEffect::Off));
+            assert!(z.supported_effects.contains(&LightingEffect::Static));
+            assert!(z.supported_effects.contains(&LightingEffect::Breathing));
+            assert!(z.supported_effects.contains(&LightingEffect::Spectrum));
+        }
     }
 
     #[test]
