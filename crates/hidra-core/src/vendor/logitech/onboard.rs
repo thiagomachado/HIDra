@@ -244,6 +244,21 @@ fn read_runtime_dpi(
     Ok((current > 0).then_some(current))
 }
 
+fn write_runtime_dpi(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    dpi: u16,
+) -> Result<(), SessionError> {
+    let Some(dpi_idx) = resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)?
+    else {
+        return Ok(());
+    };
+    let [hi, lo] = dpi.to_be_bytes();
+    send_and_receive_checked(transport, device_index, dpi_idx, 0x03, &[0x00, hi, lo])
+        .map_err(|err| map_call_error(err, &format!("activating saved DPI {dpi}")))?;
+    Ok(())
+}
+
 fn read_runtime_polling_rate_hz(
     transport: &mut dyn HidTransport,
     device_index: u8,
@@ -454,8 +469,13 @@ pub(crate) fn save_hidpp_onboard_profile(
     let readback = read_sector(transport, device_index, onboard_idx, sector_id, sector_size)?;
     if readback != sector {
         return Err(SessionError::Protocol(format!(
-            "onboard profile Slot {slot} write was not persisted by the device (read-back mismatch)"
+            "onboard Profile {slot} write was not persisted by the device (read-back mismatch)"
         )));
+    }
+
+    // Activate the saved DPI value immediately so the sensor doesn't stay on a different stage.
+    if let Some(dpi_value) = dpi {
+        write_runtime_dpi(transport, device_index, dpi_value)?;
     }
 
     let mut notes = Vec::new();

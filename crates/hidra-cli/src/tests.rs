@@ -1456,8 +1456,8 @@ fn test_profile_save_with_yes_succeeds_text_and_json() {
     )
     .unwrap();
     assert!(
-        text_out.contains("Slot 2"),
-        "expected text output to mention Slot 2, got: {text_out}"
+        text_out.contains("Profile 2"),
+        "expected text output to mention Profile 2, got: {text_out}"
     );
     assert!(text_out.contains(dev_id));
     assert!(text_out.contains(note));
@@ -1530,14 +1530,14 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
     .unwrap();
     let prompt_yes = String::from_utf8(out_yes).unwrap();
     assert!(
-        prompt_yes.contains("Overwrite onboard Slot 2? [y/N]: "),
+        prompt_yes.contains("Overwrite onboard Profile 2? [y/N]: "),
         "unexpected prompt: {prompt_yes}"
     );
     assert!(
         prompt_yes.contains("Host mode"),
         "expected Host mode note in prompt, got: {prompt_yes}"
     );
-    assert!(res_yes.contains("Slot 2"));
+    assert!(res_yes.contains("Profile 2"));
     assert_eq!(*service_yes.save_calls.lock().unwrap(), vec![dev_id]);
 
     // Onboard mode + "yes" proceeds without Host-mode note.
@@ -1557,7 +1557,7 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
     )
     .unwrap();
     let prompt_onboard = String::from_utf8(out_yes_word).unwrap();
-    assert!(prompt_onboard.contains("Overwrite onboard Slot 1? [y/N]: "));
+    assert!(prompt_onboard.contains("Overwrite onboard Profile 1? [y/N]: "));
     assert!(
         !prompt_onboard.contains("Host mode"),
         "did not expect Host mode note for Onboard mode: {prompt_onboard}"

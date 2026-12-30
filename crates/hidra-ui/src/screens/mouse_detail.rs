@@ -1085,8 +1085,8 @@ fn onboard_save_control<'a>(
             .or_else(|| profile.active_slot.filter(|&s| s > 0))
             .unwrap_or(1);
         let slot_count = profile.slot_count.unwrap_or(1).max(selected_slot);
-        let prompt = format!("Overwrite Slot {selected_slot}?");
-        let confirm_label = format!("Overwrite Slot {selected_slot}");
+        let prompt = format!("Overwrite Profile {selected_slot}?");
+        let confirm_label = format!("Overwrite Profile {selected_slot}");
 
         let mut confirm_col = column![
             text(prompt)
@@ -1103,7 +1103,7 @@ fn onboard_save_control<'a>(
                 let is_selected = slot == selected_slot;
                 slot_row = slot_row.push(
                     button(
-                        text(format!("Slot {slot}"))
+                        text(format!("Profile {slot}"))
                             .font(font_mono(if is_selected {
                                 Weight::Semibold
                             } else {
@@ -1119,7 +1119,7 @@ fn onboard_save_control<'a>(
             }
             confirm_col = confirm_col.push(
                 column![
-                    text("Target slot")
+                    text("Target profile")
                         .font(font_ui(Weight::Normal))
                         .size(11)
                         .color(palette.text_muted),

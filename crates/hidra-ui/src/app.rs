@@ -673,7 +673,7 @@ impl AppState {
                 match result {
                     Ok(outcome) => {
                         edit.has_unsaved_onboard_changes = false;
-                        edit.onboard_status = Some(format!("Saved to Slot {}", outcome.slot));
+                        edit.onboard_status = Some(format!("Saved to Profile {}", outcome.slot));
                         edit.feedback = None;
                     }
                     Err(err) => {
@@ -2099,7 +2099,7 @@ mod tests {
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
             assert!(!edit.has_unsaved_onboard_changes);
             assert!(!edit.is_saving_onboard);
-            assert_eq!(edit.onboard_status.as_deref(), Some("Saved to Slot 1"));
+            assert_eq!(edit.onboard_status.as_deref(), Some("Saved to Profile 1"));
             assert!(edit.feedback.is_none());
         } else {
             panic!("expected MouseDetail screen");

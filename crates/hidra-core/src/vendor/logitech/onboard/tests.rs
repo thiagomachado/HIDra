@@ -121,6 +121,9 @@ fn test_save_onboard_reads_patches_crc_and_writes_preserving_other_bytes() {
     for chunk in expected_sector.chunks(16) {
         responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
     }
+    // Re-apply saved DPI via 0x2201 fn 0x03
+    responses.push(Ok(feature_lookup_reply(DPI_IDX)));
+    responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
 
     let mut transport = MockTransport::new(responses);
     let result =
@@ -286,6 +289,9 @@ fn test_save_onboard_in_host_mode_still_writes_and_returns_note() {
     for chunk in expected_sector.chunks(16) {
         responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
     }
+    // Re-apply saved DPI via 0x2201 fn 0x03
+    responses.push(Ok(feature_lookup_reply(DPI_IDX)));
+    responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
 
     let mut transport = MockTransport::new(responses);
     let result =
@@ -488,6 +494,9 @@ fn test_save_onboard_profile_format_0x05_with_255_byte_sector_tail_aligned_read(
         0x05,
         &expected_sector_v5[sector_size - 16..sector_size],
     )));
+    // Re-apply saved DPI via 0x2201 fn 0x03
+    responses.push(Ok(feature_lookup_reply(DPI_IDX)));
+    responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
 
     let mut transport = MockTransport::new(responses);
     let result =

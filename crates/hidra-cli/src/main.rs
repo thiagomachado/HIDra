@@ -251,7 +251,7 @@ fn confirm_onboard_save(
         writeln!(writer, "{HOST_MODE_SAVE_NOTE}").map_err(|err| format!("I/O error: {err}"))?;
     }
     let prompt = match slot {
-        Some(slot) => format!("Overwrite onboard Slot {slot}? [y/N]: "),
+        Some(slot) => format!("Overwrite onboard Profile {slot}? [y/N]: "),
         None => "Overwrite active onboard profile slot? [y/N]: ".to_string(),
     };
     write!(writer, "{prompt}").map_err(|err| format!("I/O error: {err}"))?;
