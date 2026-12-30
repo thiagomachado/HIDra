@@ -16,7 +16,9 @@ pub use backup::{
     FsBackupStore, MemoryBackupStore, RestoreSource, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
     VendorBlobSnapshot,
 };
-pub use capabilities::{DeviceCapability, DeviceInspection, DeviceTelemetry, InspectError};
+pub use capabilities::{
+    DeviceCapability, DeviceInspection, DeviceTelemetry, DpiStageConfig, InspectError,
+};
 pub use device_config::{
     DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigError, DeviceConfigFile,
     DeviceConfigStore, FsDeviceConfigStore, MemoryDeviceConfigStore, is_concrete_category,

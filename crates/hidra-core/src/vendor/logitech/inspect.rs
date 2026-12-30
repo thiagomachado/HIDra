@@ -348,6 +348,7 @@ fn inspect_dpi(session: &mut QuerySession<'_>, features: &HashMap<u16, u8>) {
             session.details.telemetry.dpi = Some(DpiTelemetry {
                 current,
                 default: (raw_default != 0).then_some(raw_default),
+                stages: None,
             });
         }
     }

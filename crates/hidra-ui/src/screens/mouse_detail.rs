@@ -1353,6 +1353,7 @@ mod tests {
                 dpi: Some(DpiTelemetry {
                     current: 1600,
                     default: Some(800),
+                    stages: None,
                 }),
                 polling_rate_hz: Some(1000),
                 profile: Some(ProfileSummary {
@@ -1492,6 +1493,7 @@ mod tests {
         insp.telemetry.dpi = Some(DpiTelemetry {
             current: 800,
             default: None,
+            stages: None,
         });
         insp.telemetry.profile = Some(ProfileSummary {
             active_slot: Some(1),

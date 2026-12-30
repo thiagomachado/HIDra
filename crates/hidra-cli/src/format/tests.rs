@@ -291,6 +291,7 @@ fn formats_full_hid_inspection_text_and_json() {
             dpi: Some(DpiTelemetry {
                 current: 1600,
                 default: Some(800),
+                stages: None,
             }),
             polling_rate_hz: Some(1000),
             profile: Some(ProfileSummary {
