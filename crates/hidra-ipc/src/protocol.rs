@@ -313,11 +313,11 @@ mod tests {
 
     fn sample_hid_device() -> HidDevice {
         HidDevice {
-            id: "046d:c08b@1-2:1".to_string(),
-            manufacturer: "Logitech".to_string(),
-            model: "G502 HERO".to_string(),
-            vendor_id: 0x046d,
-            product_id: 0xc08b,
+            id: "1234:5678@1-2:1".to_string(),
+            manufacturer: "Generic".to_string(),
+            model: "Mouse".to_string(),
+            vendor_id: 0x1234,
+            product_id: 0x5678,
             protocol: DeviceProtocol::UsbHid,
             device_type: Some(DeviceType::Mouse),
             slot: None,
@@ -365,7 +365,7 @@ mod tests {
         let req = IpcRequest {
             protocol_version: PROTOCOL_VERSION,
             payload: RequestPayload::ApplyChanges {
-                target: "046d:c08b@1-2:1".to_string(),
+                target: "1234:5678@1-2:1".to_string(),
                 changes: changes.clone(),
             },
         };
@@ -378,7 +378,7 @@ mod tests {
         let resp = IpcResponse {
             protocol_version: PROTOCOL_VERSION,
             result: Ok(ResponsePayload::ApplyChanges(ApplyChangesOutcome {
-                device_id: "046d:c08b@1-2:1".to_string(),
+                device_id: "1234:5678@1-2:1".to_string(),
                 applied_changes: changes,
                 notes: vec!["lighting updated".to_string()],
             })),
@@ -478,11 +478,11 @@ mod tests {
         let legacy_json = r#"{
             "device": {
                 "Hid": {
-                    "id": "046d:c08b@1-2:1",
-                    "manufacturer": "Logitech",
-                    "model": "G502 HERO",
-                    "vendor_id": 1133,
-                    "product_id": 49291,
+                    "id": "1234:5678@1-2:1",
+                    "manufacturer": "Generic",
+                    "model": "Mouse",
+                    "vendor_id": 4660,
+                    "product_id": 22136,
                     "protocol": "UsbHid",
                     "device_type": "Mouse",
                     "slot": null,
