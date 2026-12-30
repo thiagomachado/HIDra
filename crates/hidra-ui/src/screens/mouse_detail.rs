@@ -921,7 +921,7 @@ fn right_inspector<'a>(
                     column![inspector_section_title("ON-BOARD PROFILE", palette)].spacing(6);
                 if let Some(slot) = &profile.slot_label {
                     prof_col =
-                        prof_col.push(inspector_kv("Active Slot", slot.clone(), palette, true));
+                        prof_col.push(inspector_kv("Active Profile", slot.clone(), palette, true));
                 }
                 if let Some(name) = &profile.name {
                     prof_col = prof_col.push(inspector_kv("Name", name.clone(), palette, false));
