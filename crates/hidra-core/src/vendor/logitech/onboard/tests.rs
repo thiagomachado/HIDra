@@ -580,7 +580,11 @@ fn push_sector_read_responses(
             offset
         };
         let chunk_end = (read_offset + 16).min(size);
-        responses.push(Ok(reply(ONBOARD_IDX, 0x05, &sector[read_offset..chunk_end])));
+        responses.push(Ok(reply(
+            ONBOARD_IDX,
+            0x05,
+            &sector[read_offset..chunk_end],
+        )));
         offset += 16.min(remaining);
     }
 }
@@ -1217,10 +1221,7 @@ fn test_save_onboard_explicit_slot_succeeds_when_host_mode_reports_active_slot_z
         .expect("explicit slot save should succeed when fn 0x04 returns 0");
     assert_eq!(result.slot, 1);
     assert!(
-        result
-            .notes
-            .iter()
-            .any(|n| n.contains("Host mode")),
+        result.notes.iter().any(|n| n.contains("Host mode")),
         "expected Host mode advisory note, got: {:?}",
         result.notes
     );

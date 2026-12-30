@@ -469,7 +469,10 @@ fn inspect_onboard_profiles(session: &mut QuerySession<'_>, features: &HashMap<u
     }
 }
 
-fn inspect_dpi_controls(session: &mut QuerySession<'_>, features: &HashMap<u16, u8>) -> (bool, bool) {
+fn inspect_dpi_controls(
+    session: &mut QuerySession<'_>,
+    features: &HashMap<u16, u8>,
+) -> (bool, bool) {
     let Some(&idx) = features.get(&FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS) else {
         return (false, false);
     };
@@ -542,7 +545,10 @@ pub fn inspect_hidpp_device(
             }
             Ok(None) => {}
             Err(SessionError::Transport(TransportError::PermissionDenied)) => {
-                push_warning(&mut session.details.warnings, ProbeWarning::PermissionDenied);
+                push_warning(
+                    &mut session.details.warnings,
+                    ProbeWarning::PermissionDenied,
+                );
                 session.halted = true;
                 return session.details;
             }

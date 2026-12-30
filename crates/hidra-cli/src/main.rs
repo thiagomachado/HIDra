@@ -156,11 +156,7 @@ enum ProfileCommands {
             help = "Comma-separated DPI stage values (e.g. 400,800,1600,3200,off)"
         )]
         dpi_slots: Option<String>,
-        #[arg(
-            long,
-            value_name = "N",
-            help = "1-based default DPI stage index"
-        )]
+        #[arg(long, value_name = "N", help = "1-based default DPI stage index")]
         default_dpi_slot: Option<u8>,
         #[arg(
             long,
@@ -306,7 +302,9 @@ fn parse_dpi_slots(spec: &str) -> Result<Vec<Option<u16>>, String> {
             slots.push(None);
         } else {
             let value = token.parse::<u16>().map_err(|_| {
-                format!("Invalid DPI slot value '{token}'; expected a positive integer, 'off', or '-'")
+                format!(
+                    "Invalid DPI slot value '{token}'; expected a positive integer, 'off', or '-'"
+                )
             })?;
             if value == 0 || value == u16::MAX {
                 return Err(format!(
@@ -357,8 +355,8 @@ fn run_profile_save(
         return Err(SAVE_CONFIRMATION_REFUSED.to_string());
     }
 
-    let needs_index_patch =
-        opts.dpi_slots.is_none() && (opts.default_dpi_slot.is_some() || opts.switched_dpi_slot.is_some());
+    let needs_index_patch = opts.dpi_slots.is_none()
+        && (opts.default_dpi_slot.is_some() || opts.switched_dpi_slot.is_some());
     let inspection = if !opts.yes || needs_index_patch {
         Some(
             service
@@ -398,8 +396,7 @@ fn run_profile_save(
         if let Some(requested_slot) = opts.slot
             && active_slot != Some(requested_slot)
         {
-            let active_desc =
-                active_slot.map_or_else(|| "unknown".to_string(), |s| s.to_string());
+            let active_desc = active_slot.map_or_else(|| "unknown".to_string(), |s| s.to_string());
             return Err(format!(
                 "Cannot update DPI slot indices for non-active slot {requested_slot} (active slot is {active_desc}) without --dpi-slots; pass --dpi-slots explicitly to avoid overwriting slot {requested_slot} with the active slot's stages"
             ));

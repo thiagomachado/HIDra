@@ -119,6 +119,7 @@ impl DpiStagesView {
     }
 
     /// Returns `true` when the slot at `idx` can be disabled without violating safety invariants.
+    #[cfg(test)]
     pub fn can_disable_slot(&self, idx: usize) -> bool {
         self.slots.get(idx).is_some_and(|s| s.can_disable)
     }

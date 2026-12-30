@@ -289,8 +289,13 @@ pub fn save_device_onboard_profile_with(
     let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
     let captured = registry.capture_snapshot(&entry.device, &entry.group, hid_backend)?;
     let backup_path = backup_store.save(&captured.snapshot)?;
-    let saved =
-        registry.save_onboard_profile(&entry.device, &entry.group, slot, dpi_stages, hid_backend)?;
+    let saved = registry.save_onboard_profile(
+        &entry.device,
+        &entry.group,
+        slot,
+        dpi_stages,
+        hid_backend,
+    )?;
     Ok(OnboardSaveReport {
         device_id: entry.device.id,
         slot: saved.slot,
