@@ -11,33 +11,71 @@ use crate::vendor::logitech::inspect::{
 /// Supported `0x8100` (`OnboardProfiles`) memory model identifier.
 pub(crate) const SUPPORTED_MEMORY_MODEL_ID: u8 = 0x01;
 
-/// Supported `0x8100` (`OnboardProfiles`) profile format identifier.
-///
-/// Layout:
-/// - `0x00`: report rate (period in ms: `1000 / hz`, or `0` if unsupported)
-/// - `0x01`: `default_dpi_idx` (0-based index into the 5 DPI slots)
-/// - `0x02`: `switched_dpi_idx`
-/// - `0x03..0x0D`: 5× `u16` little-endian DPI stage slots
-/// - last 2 bytes of sector: big-endian CRC-16/CCITT over `&sector[..sector.len() - 2]`
+/// Supported `0x8100` (`OnboardProfiles`) profile format identifier (classic layout).
 pub(crate) const SUPPORTED_PROFILE_FORMAT_ID: u8 = 0x01;
 
-/// Byte offset of the report rate period field in the supported profile format.
+/// Supported `0x8100` (`OnboardProfiles`) profile format identifier (e.g. G705 / newer mice).
+/// Verified on hardware: 255-byte sector (`0x00..=0xFE`), big-endian CRC-16/CCITT at `253..255`.
+pub(crate) const PROFILE_FORMAT_ID_V5: u8 = 0x05;
+
+/// Byte offset of the report rate period field in supported profile formats.
 pub(crate) const PROFILE_OFFSET_REPORT_RATE: usize = 0x00;
 
-/// Byte offset of the default (active) DPI slot index in the supported profile format.
+/// Byte offset of the default (active) DPI slot index in supported profile formats.
 pub(crate) const PROFILE_OFFSET_DEFAULT_DPI_IDX: usize = 0x01;
 
-/// Byte offset of the switched DPI slot index in the supported profile format.
+/// Byte offset of the switched DPI slot index in supported profile formats.
 #[allow(dead_code)]
 pub(crate) const PROFILE_OFFSET_SWITCHED_DPI_IDX: usize = 0x02;
 
 /// Starting byte offset of the 5 little-endian `u16` DPI stage slots.
 pub(crate) const PROFILE_OFFSET_DPI_SLOTS: usize = 0x03;
 
-/// Number of DPI stage slots stored in the supported profile format.
+/// Number of DPI stage slots stored in supported profile formats.
 pub(crate) const PROFILE_DPI_SLOT_COUNT: usize = 5;
 
-const MIN_PROFILE_SECTOR_LEN: usize = PROFILE_OFFSET_DPI_SLOTS + PROFILE_DPI_SLOT_COUNT * 2 + 2;
+/// Declarative binary layout for a Logitech HID++ `0x8100` profile format,
+/// keyed by `(memory_model_id, profile_format_id)` instead of device model or PID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProfileLayout {
+    memory_model_id: u8,
+    profile_format_id: u8,
+    report_rate_offset: usize,
+    default_dpi_idx_offset: usize,
+    dpi_slots_offset: usize,
+    dpi_slot_count: usize,
+}
+
+impl ProfileLayout {
+    const fn min_sector_len(self) -> usize {
+        self.dpi_slots_offset + self.dpi_slot_count * 2 + 2
+    }
+}
+
+const SUPPORTED_LAYOUTS: [ProfileLayout; 2] = [
+    ProfileLayout {
+        memory_model_id: SUPPORTED_MEMORY_MODEL_ID,
+        profile_format_id: SUPPORTED_PROFILE_FORMAT_ID,
+        report_rate_offset: PROFILE_OFFSET_REPORT_RATE,
+        default_dpi_idx_offset: PROFILE_OFFSET_DEFAULT_DPI_IDX,
+        dpi_slots_offset: PROFILE_OFFSET_DPI_SLOTS,
+        dpi_slot_count: PROFILE_DPI_SLOT_COUNT,
+    },
+    ProfileLayout {
+        memory_model_id: SUPPORTED_MEMORY_MODEL_ID,
+        profile_format_id: PROFILE_FORMAT_ID_V5,
+        report_rate_offset: PROFILE_OFFSET_REPORT_RATE,
+        default_dpi_idx_offset: PROFILE_OFFSET_DEFAULT_DPI_IDX,
+        dpi_slots_offset: PROFILE_OFFSET_DPI_SLOTS,
+        dpi_slot_count: PROFILE_DPI_SLOT_COUNT,
+    },
+];
+
+fn lookup_profile_layout(memory_model_id: u8, profile_format_id: u8) -> Option<ProfileLayout> {
+    SUPPORTED_LAYOUTS.iter().copied().find(|layout| {
+        layout.memory_model_id == memory_model_id && layout.profile_format_id == profile_format_id
+    })
+}
 
 const ONBOARD_CHUNK_SIZE: usize = 16;
 const MODE_HOST: u8 = 2;
@@ -123,27 +161,28 @@ fn read_descriptor(
     })
 }
 
-fn validate_descriptor(desc: &OnboardDescriptor) -> Result<(), SessionError> {
-    if desc.memory_model_id != SUPPORTED_MEMORY_MODEL_ID
-        || desc.profile_format_id != SUPPORTED_PROFILE_FORMAT_ID
-    {
-        return Err(SessionError::Protocol(format!(
-            "unsupported onboard profile layout (memory_model_id=0x{:02X}, profile_format_id=0x{:02X})",
-            desc.memory_model_id, desc.profile_format_id
-        )));
-    }
+fn validate_descriptor(desc: &OnboardDescriptor) -> Result<ProfileLayout, SessionError> {
+    let layout = lookup_profile_layout(desc.memory_model_id, desc.profile_format_id).ok_or_else(
+        || {
+            SessionError::Protocol(format!(
+                "unsupported onboard profile layout (memory_model_id=0x{:02X}, profile_format_id=0x{:02X})",
+                desc.memory_model_id, desc.profile_format_id
+            ))
+        },
+    )?;
     if desc.slot_count == 0 {
         return Err(SessionError::Protocol(
             "onboard profile descriptor reported zero profile slots".to_string(),
         ));
     }
-    if usize::from(desc.sector_size) < MIN_PROFILE_SECTOR_LEN {
+    let min_len = layout.min_sector_len();
+    if usize::from(desc.sector_size) < min_len {
         return Err(SessionError::Protocol(format!(
             "onboard profile sector size {} is too small (minimum {})",
-            desc.sector_size, MIN_PROFILE_SECTOR_LEN
+            desc.sector_size, min_len
         )));
     }
-    Ok(())
+    Ok(layout)
 }
 
 fn read_mode(
@@ -208,15 +247,15 @@ fn read_runtime_polling_rate_hz(
     Ok(None)
 }
 
-fn encode_report_rate_period_ms(hz: u16) -> Result<u8, SessionError> {
+fn encode_report_rate_period_ms(hz: u16, profile_format_id: u8) -> Result<u8, SessionError> {
     if hz == 0 || hz > 1000 || !1000u16.is_multiple_of(hz) {
         return Err(SessionError::Protocol(format!(
-            "polling rate {hz} Hz cannot be encoded in onboard profile format 0x{SUPPORTED_PROFILE_FORMAT_ID:02X}"
+            "polling rate {hz} Hz cannot be encoded in onboard profile format 0x{profile_format_id:02X}"
         )));
     }
     u8::try_from(1000 / hz).map_err(|_| {
         SessionError::Protocol(format!(
-            "polling rate {hz} Hz cannot be encoded in onboard profile format 0x{SUPPORTED_PROFILE_FORMAT_ID:02X}"
+            "polling rate {hz} Hz cannot be encoded in onboard profile format 0x{profile_format_id:02X}"
         ))
     })
 }
@@ -232,7 +271,17 @@ fn read_sector(
     let [sec_hi, sec_lo] = sector_id.to_be_bytes();
     let mut offset = 0usize;
     while offset < sector_size {
-        let [off_hi, off_lo] = (offset as u16).to_be_bytes();
+        let remaining = sector_size - offset;
+        let (read_offset, skip) =
+            if remaining < ONBOARD_CHUNK_SIZE && sector_size >= ONBOARD_CHUNK_SIZE {
+                // Some firmware (e.g. sector_size = 255) rejects `offset + 16 > sector_size`
+                // with HID++ 0x02 (invalid argument); align the final 16-byte read to the tail.
+                let tail_offset = sector_size - ONBOARD_CHUNK_SIZE;
+                (tail_offset, offset - tail_offset)
+            } else {
+                (offset, 0)
+            };
+        let [off_hi, off_lo] = (read_offset as u16).to_be_bytes();
         let reply = send_and_receive_checked(
             transport,
             device_index,
@@ -243,11 +292,11 @@ fn read_sector(
         .map_err(|err| {
             map_call_error(
                 err,
-                &format!("reading onboard sector {sector_id} at offset 0x{offset:04X}"),
+                &format!("reading onboard sector {sector_id} at offset 0x{read_offset:04X}"),
             )
         })?;
-        let take = ONBOARD_CHUNK_SIZE.min(sector_size - offset);
-        sector.extend_from_slice(&reply[4..4 + take]);
+        let take = ONBOARD_CHUNK_SIZE.min(remaining);
+        sector.extend_from_slice(&reply[4 + skip..4 + skip + take]);
         offset += take;
     }
     Ok(sector)
@@ -255,14 +304,16 @@ fn read_sector(
 
 fn patch_profile_sector(
     sector: &mut [u8],
+    layout: &ProfileLayout,
     dpi: Option<u16>,
     polling_rate_hz: Option<u16>,
 ) -> Result<(), SessionError> {
-    if sector.len() < MIN_PROFILE_SECTOR_LEN {
+    let min_len = layout.min_sector_len();
+    if sector.len() < min_len {
         return Err(SessionError::Protocol(format!(
             "onboard profile sector length {} is too small to patch (minimum {})",
             sector.len(),
-            MIN_PROFILE_SECTOR_LEN
+            min_len
         )));
     }
 
@@ -276,17 +327,19 @@ fn patch_profile_sector(
     }
 
     if let Some(hz) = polling_rate_hz {
-        sector[PROFILE_OFFSET_REPORT_RATE] = encode_report_rate_period_ms(hz)?;
+        sector[layout.report_rate_offset] =
+            encode_report_rate_period_ms(hz, layout.profile_format_id)?;
     }
 
     if let Some(dpi_value) = dpi {
-        let default_dpi_idx = usize::from(sector[PROFILE_OFFSET_DEFAULT_DPI_IDX]);
-        if default_dpi_idx >= PROFILE_DPI_SLOT_COUNT {
+        let default_dpi_idx = usize::from(sector[layout.default_dpi_idx_offset]);
+        if default_dpi_idx >= layout.dpi_slot_count {
             return Err(SessionError::Protocol(format!(
-                "default DPI slot index {default_dpi_idx} is out of range (0..{PROFILE_DPI_SLOT_COUNT})"
+                "default DPI slot index {default_dpi_idx} is out of range (0..{})",
+                layout.dpi_slot_count
             )));
         }
-        let slot_offset = PROFILE_OFFSET_DPI_SLOTS + default_dpi_idx * 2;
+        let slot_offset = layout.dpi_slots_offset + default_dpi_idx * 2;
         sector[slot_offset..slot_offset + 2].copy_from_slice(&dpi_value.to_le_bytes());
     }
 
@@ -357,7 +410,7 @@ pub(crate) fn save_hidpp_onboard_profile(
         })?;
 
     let desc = read_descriptor(transport, device_index, onboard_idx)?;
-    validate_descriptor(&desc)?;
+    let layout = validate_descriptor(&desc)?;
 
     let mode = read_mode(transport, device_index, onboard_idx)?;
     let slot = read_active_slot(transport, device_index, onboard_idx, desc.slot_count)?;
@@ -374,7 +427,7 @@ pub(crate) fn save_hidpp_onboard_profile(
         usize::from(desc.sector_size),
     )?;
 
-    patch_profile_sector(&mut sector, dpi, polling_rate_hz)?;
+    patch_profile_sector(&mut sector, &layout, dpi, polling_rate_hz)?;
     write_sector(transport, device_index, onboard_idx, sector_id, &sector)?;
 
     let mut notes = Vec::new();
