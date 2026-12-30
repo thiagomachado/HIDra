@@ -162,6 +162,9 @@ impl UnixEventStream {
 
     /// Blocks until the next pushed [`DeviceEvent`] arrives or the connection closes.
     pub fn read_event(&mut self) -> Result<DeviceEvent, IpcError> {
+        self.stream
+            .set_read_timeout(None)
+            .map_err(|err| IpcError::Transport(err.to_string()))?;
         let envelope: IpcEvent = read_frame(&mut self.stream).map_err(map_frame_error)?;
         if envelope.protocol_version != PROTOCOL_VERSION {
             return Err(IpcError::IncompatibleProtocol {
@@ -170,6 +173,37 @@ impl UnixEventStream {
             });
         }
         Ok(envelope.event)
+    }
+
+    /// Waits up to `timeout` for the next pushed [`DeviceEvent`].
+    /// Returns `Ok(None)` when the timeout elapses without incoming data.
+    pub fn read_event_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<DeviceEvent>, IpcError> {
+        self.stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| IpcError::Transport(err.to_string()))?;
+        match read_frame::<_, IpcEvent>(&mut self.stream) {
+            Ok(envelope) => {
+                if envelope.protocol_version != PROTOCOL_VERSION {
+                    return Err(IpcError::IncompatibleProtocol {
+                        server_version: envelope.protocol_version,
+                        client_version: PROTOCOL_VERSION,
+                    });
+                }
+                Ok(Some(envelope.event))
+            }
+            Err(FrameError::Io(ref err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(map_frame_error(err)),
+        }
     }
 }
 

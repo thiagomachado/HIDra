@@ -1108,26 +1108,49 @@ fn device_events_stream(device_id: &String) -> impl iced::futures::Stream<Item =
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| hidra_ipc::DEFAULT_SOCKET_PATH.to_string());
-            let target = device_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let client =
-                    hidra_ipc::UnixSocketClient::new(std::path::PathBuf::from(socket_path));
-                let Ok(mut stream) = client.subscribe_events(&target) else {
-                    return;
-                };
-                while let Ok(event) = stream.read_event() {
-                    if output
-                        .try_send(Message::DeviceEventReceived {
-                            device_id: target.clone(),
-                            event,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+
+            struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for StopOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
                 }
-            })
-            .await;
+            }
+
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _stop_guard = StopOnDrop(std::sync::Arc::clone(&stop));
+            let target = device_id.clone();
+
+            // Use a detached OS thread instead of `tokio::task::spawn_blocking` so shutting down
+            // the iced/tokio runtime on window close never hangs waiting for a blocking socket read.
+            let _ = std::thread::Builder::new()
+                .name("hidra-ui-events".to_string())
+                .spawn(move || {
+                    let client =
+                        hidra_ipc::UnixSocketClient::new(std::path::PathBuf::from(socket_path));
+                    let Ok(mut stream) = client.subscribe_events(&target) else {
+                        return;
+                    };
+                    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                        match stream.read_event_timeout(std::time::Duration::from_millis(250)) {
+                            Ok(Some(event)) => {
+                                if output
+                                    .try_send(Message::DeviceEventReceived {
+                                        device_id: target.clone(),
+                                        event,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+            // Stay alive until iced cancels the subscription; dropping `_stop_guard` stops the thread.
+            std::future::pending::<()>().await;
         },
     )
 }
