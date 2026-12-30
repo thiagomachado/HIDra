@@ -843,13 +843,14 @@ impl AppState {
                     })
                     .or(Some(1));
                 let active_slot = data.telemetry.profile.as_ref().and_then(|p| p.active_slot);
-                let dpi_stages =
-                    if target_slot.is_some() && target_slot != active_slot && !edit.dpi_stages_dirty
-                    {
-                        None
-                    } else {
-                        edit.dpi_stages_draft.clone()
-                    };
+                let dpi_stages = if target_slot.is_some()
+                    && target_slot != active_slot
+                    && !edit.dpi_stages_dirty
+                {
+                    None
+                } else {
+                    edit.dpi_stages_draft.clone()
+                };
                 self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
                 let next_req_id = self.next_inspection_request_id;
                 *request_id = next_req_id;
@@ -2763,7 +2764,9 @@ mod tests {
                 dpi_stages: Some(_),
                 ..
             }) => {}
-            other => panic!("expected SaveToOnboard with Some(dpi_stages) for active slot, got {other:?}"),
+            other => panic!(
+                "expected SaveToOnboard with Some(dpi_stages) for active slot, got {other:?}"
+            ),
         }
 
         // Explicitly modified stages -> non-active slot 2 gets dpi_stages: Some(...)
@@ -2779,7 +2782,9 @@ mod tests {
                 dpi_stages: Some(stages),
                 ..
             }) => assert_eq!(stages.default_index, 1),
-            other => panic!("expected SaveToOnboard with Some(dpi_stages) when dirty, got {other:?}"),
+            other => {
+                panic!("expected SaveToOnboard with Some(dpi_stages) when dirty, got {other:?}")
+            }
         }
     }
 

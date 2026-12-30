@@ -559,7 +559,10 @@ fn dpi_section<'a>(
     palette: Palette,
 ) -> Element<'a, Message> {
     if let Some(inspected_stages) = &dpi.stages {
-        let draft_view = edit.dpi_stages_draft.as_ref().map(DpiStagesView::from_config);
+        let draft_view = edit
+            .dpi_stages_draft
+            .as_ref()
+            .map(DpiStagesView::from_config);
         let stages = draft_view.as_ref().unwrap_or(inspected_stages);
         return multi_slot_dpi_section(dpi, stages, edit, is_busy, palette);
     }

@@ -1733,10 +1733,19 @@ fn test_inspect_formats_dpi_stages_in_text_and_json() {
     };
 
     let text = format::format_inspection(&inspection);
-    assert!(text.contains("DPI Stages:"), "missing DPI Stages in:\n{text}");
-    assert!(text.contains("[1] 400 (default)"), "missing slot 1 in:\n{text}");
+    assert!(
+        text.contains("DPI Stages:"),
+        "missing DPI Stages in:\n{text}"
+    );
+    assert!(
+        text.contains("[1] 400 (default)"),
+        "missing slot 1 in:\n{text}"
+    );
     assert!(text.contains("[2] 800"), "missing slot 2 in:\n{text}");
-    assert!(text.contains("[3] 1600 (shift)"), "missing slot 3 in:\n{text}");
+    assert!(
+        text.contains("[3] 1600 (shift)"),
+        "missing slot 3 in:\n{text}"
+    );
     assert!(text.contains("[4] 3200"), "missing slot 4 in:\n{text}");
     assert!(text.contains("[5] off"), "missing slot 5 in:\n{text}");
     assert!(text.contains("cycle"), "missing cycle control in:\n{text}");
@@ -1821,7 +1830,10 @@ fn test_profile_save_index_only_update_uses_active_slot_stages() {
     assert_eq!(*service.inspect_calls.lock().unwrap(), vec![dev_id]);
     let saved = service.saved_dpi_stages.lock().unwrap();
     let stages = saved[0].as_ref().expect("expected patched dpi_stages");
-    assert_eq!(stages.slots, vec![Some(400), Some(800), Some(1600), None, None]);
+    assert_eq!(
+        stages.slots,
+        vec![Some(400), Some(800), Some(1600), None, None]
+    );
     assert_eq!(stages.default_index, 1);
     assert_eq!(stages.switched_index, Some(2));
     assert!(stages.has_cycle_control);
