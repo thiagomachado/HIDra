@@ -126,8 +126,8 @@ fn test_save_onboard_reads_patches_crc_and_writes_preserving_other_bytes() {
     responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
 
     let mut transport = MockTransport::new(responses);
-    let result =
-        save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).expect("save should succeed");
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None)
+        .expect("save should succeed");
 
     assert_eq!(result.slot, 2);
     assert!(result.notes.is_empty());
@@ -200,7 +200,7 @@ fn test_save_onboard_rejects_unknown_memory_model_without_writing() {
         Ok(build_desc_reply(0x99, 0x99, 0x01, 3, 256)),
     ];
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None).unwrap_err();
     assert!(matches!(
         err,
         SessionError::UnsupportedDevice { .. } | SessionError::Protocol(_)
@@ -227,7 +227,7 @@ fn test_save_onboard_rejects_zero_or_out_of_range_slot() {
             Ok(reply(ONBOARD_IDX, 0x04, &bad_slot.to_be_bytes())),
         ];
         let mut transport = MockTransport::new(responses);
-        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
+        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None).unwrap_err();
         assert!(matches!(err, SessionError::Protocol(_)));
         assert!(
             !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -240,7 +240,7 @@ fn test_save_onboard_rejects_zero_or_out_of_range_slot() {
 fn test_save_onboard_missing_0x8100_feature_returns_protocol_error() {
     let responses = vec![Ok(feature_lookup_reply(0x00))];
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None).unwrap_err();
     assert!(matches!(err, SessionError::Protocol(_)));
     assert!(
         !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -294,8 +294,8 @@ fn test_save_onboard_in_host_mode_still_writes_and_returns_note() {
     responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
 
     let mut transport = MockTransport::new(responses);
-    let result =
-        save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).expect("save should succeed");
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None)
+        .expect("save should succeed");
 
     assert_eq!(result.slot, 1);
     assert!(
@@ -331,7 +331,7 @@ fn test_save_onboard_rejects_zero_or_tiny_sector_size_without_writing() {
             )),
         ];
         let mut transport = MockTransport::new(responses);
-        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
+        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None).unwrap_err();
         assert!(matches!(err, SessionError::Protocol(_)));
         assert!(
             !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -374,7 +374,7 @@ fn test_save_onboard_rejects_corrupted_sector_crc_without_writing() {
     }
 
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None).unwrap_err();
     match err {
         SessionError::Protocol(msg) => {
             assert!(
@@ -418,7 +418,7 @@ fn test_save_onboard_rejects_unsupported_extended_polling_rate_without_writing()
     }
 
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None).unwrap_err();
     assert!(matches!(err, SessionError::Protocol(ref msg) if msg.contains("2000 Hz")));
     assert!(
         !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -500,7 +500,7 @@ fn test_save_onboard_profile_format_0x05_with_255_byte_sector_tail_aligned_read(
 
     let mut transport = MockTransport::new(responses);
     let result =
-        save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).expect("save format 0x05");
+        save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, None).expect("save format 0x05");
     assert_eq!(result.slot, 1);
     assert!(result.notes.is_empty());
 
@@ -547,5 +547,619 @@ fn test_save_onboard_profile_format_0x05_with_255_byte_sector_tail_aligned_read(
         &written_sector[0x00A0..0x00A0 + marker.len()],
         marker,
         "untouched profile name bytes must be preserved"
+    );
+}
+
+fn build_dpi_range_reply(min: u16, step: u16, max: u16) -> Vec<u8> {
+    let mut payload = vec![0x00];
+    payload.extend_from_slice(&min.to_be_bytes());
+    payload.extend_from_slice(&(0xE000 + step).to_be_bytes());
+    payload.extend_from_slice(&max.to_be_bytes());
+    reply(DPI_IDX, 0x01, &payload)
+}
+
+fn build_dpi_presets_reply(presets: &[u16]) -> Vec<u8> {
+    let mut payload = vec![0x00];
+    for p in presets {
+        payload.extend_from_slice(&p.to_be_bytes());
+    }
+    reply(DPI_IDX, 0x01, &payload)
+}
+
+fn push_sector_read_responses(
+    responses: &mut Vec<Result<Vec<u8>, crate::backend::TransportError>>,
+    sector: &[u8],
+) {
+    let size = sector.len();
+    let mut offset = 0usize;
+    while offset < size {
+        let remaining = size - offset;
+        let read_offset = if remaining < 16 && size >= 16 {
+            size - 16
+        } else {
+            offset
+        };
+        let chunk_end = (read_offset + 16).min(size);
+        responses.push(Ok(reply(ONBOARD_IDX, 0x05, &sector[read_offset..chunk_end])));
+        offset += 16.min(remaining);
+    }
+}
+
+fn is_dpi_write_frame(frame: &[u8]) -> bool {
+    frame.len() >= 4 && frame[2] == DPI_IDX && (frame[3] >> 4) == 0x03
+}
+
+#[test]
+fn test_read_onboard_dpi_stages_decodes_disabled_slots_and_sanitizes_invalid_switched_idx() {
+    let sector_size = 32usize;
+    // Case 1: valid default_index=1, valid switched_index=3, 0x0000 and 0xFFFF disabled slots
+    let mut sector_valid = build_sample_sector(sector_size, 1, 1);
+    sector_valid[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 3;
+    let raw_slots: [u16; 5] = [0x0000, 800, 0xFFFF, 1600, 3200];
+    for (i, val) in raw_slots.iter().enumerate() {
+        let off = PROFILE_OFFSET_DPI_SLOTS + i * 2;
+        sector_valid[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+    let crc = crc16_ccitt(&sector_valid[..sector_size - 2]);
+    sector_valid[sector_size - 2..].copy_from_slice(&crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+    ];
+    push_sector_read_responses(&mut responses, &sector_valid);
+
+    let mut transport = MockTransport::new(responses);
+    let stages = read_onboard_dpi_stages(&mut transport, DEV_IDX)
+        .expect("read should succeed")
+        .expect("stages should be Some");
+    assert_eq!(
+        stages.slots,
+        vec![None, Some(800), None, Some(1600), Some(3200)]
+    );
+    assert_eq!(stages.default_index, 1);
+    assert_eq!(stages.switched_index, Some(3));
+
+    // Case 2: out-of-range switched_index (0xFF) sanitizes to None without dropping stages
+    let mut sector_oor = sector_valid.clone();
+    sector_oor[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 0xFF;
+    let crc = crc16_ccitt(&sector_oor[..sector_size - 2]);
+    sector_oor[sector_size - 2..].copy_from_slice(&crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+    ];
+    push_sector_read_responses(&mut responses, &sector_oor);
+
+    let mut transport = MockTransport::new(responses);
+    let stages = read_onboard_dpi_stages(&mut transport, DEV_IDX)
+        .expect("read should succeed")
+        .expect("stages should be Some");
+    assert_eq!(
+        stages.slots,
+        vec![None, Some(800), None, Some(1600), Some(3200)]
+    );
+    assert_eq!(stages.default_index, 1);
+    assert_eq!(stages.switched_index, None);
+
+    // Case 3: switched_index pointing to a disabled slot (index 2 -> 0xFFFF) sanitizes to None
+    let mut sector_disabled_sw = sector_valid.clone();
+    sector_disabled_sw[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 2;
+    let crc = crc16_ccitt(&sector_disabled_sw[..sector_size - 2]);
+    sector_disabled_sw[sector_size - 2..].copy_from_slice(&crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+    ];
+    push_sector_read_responses(&mut responses, &sector_disabled_sw);
+
+    let mut transport = MockTransport::new(responses);
+    let stages = read_onboard_dpi_stages(&mut transport, DEV_IDX)
+        .expect("read should succeed")
+        .expect("stages should be Some");
+    assert_eq!(
+        stages.slots,
+        vec![None, Some(800), None, Some(1600), Some(3200)]
+    );
+    assert_eq!(stages.default_index, 1);
+    assert_eq!(stages.switched_index, None);
+}
+
+#[test]
+fn test_read_onboard_dpi_stages_returns_none_for_unsupported_layout() {
+    let responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(0x02, 0x09, 0x01, 3, 256)),
+    ];
+    let mut transport = MockTransport::new(responses);
+    let result = read_onboard_dpi_stages(&mut transport, DEV_IDX).expect("should return Ok(None)");
+    assert_eq!(result, None);
+}
+
+#[test]
+fn test_read_onboard_dpi_stages_rejects_corrupted_crc() {
+    let sector_size = 32usize;
+    let mut sector = build_sample_sector(sector_size, 1, 0);
+    sector[sector_size - 1] ^= 0x55;
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            1,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+    ];
+    push_sector_read_responses(&mut responses, &sector);
+
+    let mut transport = MockTransport::new(responses);
+    let err = read_onboard_dpi_stages(&mut transport, DEV_IDX).unwrap_err();
+    assert!(matches!(err, SessionError::Protocol(_)));
+}
+
+#[test]
+fn test_save_onboard_with_dpi_stages_writes_all_slots_default_and_switched_atomically() {
+    for (format_id, sector_size) in [
+        (SUPPORTED_PROFILE_FORMAT_ID, 32usize),
+        (PROFILE_FORMAT_ID_V5, 255usize),
+    ] {
+        let original_sector = build_sample_sector(sector_size, 2, 0);
+        let new_stages = DpiStageConfig {
+            slots: vec![Some(400), Some(800), None, Some(1600), Some(3200)],
+            default_index: 1,
+            switched_index: Some(0),
+            has_cycle_control: true,
+            has_shift_control: true,
+        };
+
+        let mut expected_sector = original_sector.clone();
+        expected_sector[PROFILE_OFFSET_REPORT_RATE] = 1; // 1000 Hz
+        expected_sector[PROFILE_OFFSET_DEFAULT_DPI_IDX] = 1;
+        expected_sector[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 0;
+        let expected_vals: [u16; 5] = [400, 800, 0, 1600, 3200];
+        for (i, val) in expected_vals.iter().enumerate() {
+            let off = PROFILE_OFFSET_DPI_SLOTS + i * 2;
+            expected_sector[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        let expected_crc = crc16_ccitt(&expected_sector[..sector_size - 2]);
+        expected_sector[sector_size - 2..].copy_from_slice(&expected_crc.to_be_bytes());
+
+        let chunk_count = sector_size.div_ceil(16);
+        let mut responses = vec![
+            Ok(feature_lookup_reply(ONBOARD_IDX)),
+            Ok(build_desc_reply(
+                SUPPORTED_MEMORY_MODEL_ID,
+                format_id,
+                0x01,
+                1,
+                sector_size as u16,
+            )),
+            Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+            // Constraints read via 0x2201 fn 0x01
+            Ok(feature_lookup_reply(DPI_IDX)),
+            Ok(build_dpi_range_reply(100, 50, 25600)),
+            // Active slot read via 0x8100 fn 0x04
+            Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+            // Polling rate read via 0x8061 -> 1000 Hz
+            Ok(feature_lookup_reply(EXT_RATE_IDX)),
+            Ok(reply(EXT_RATE_IDX, 0x01, &[3])),
+        ];
+        push_sector_read_responses(&mut responses, &original_sector);
+        responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+        for _ in 0..chunk_count {
+            responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+        }
+        responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+        push_sector_read_responses(&mut responses, &expected_sector);
+        // Active slot DPI activation via 0x2201 fn 0x03
+        responses.push(Ok(feature_lookup_reply(DPI_IDX)));
+        responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
+
+        let mut transport = MockTransport::new(responses);
+        let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, Some(&new_stages))
+            .expect("atomic multi-slot save should succeed");
+        assert_eq!(result.slot, 1);
+
+        let mut written_sector = Vec::new();
+        for frame in transport
+            .written
+            .iter()
+            .filter(|f| f[2] == ONBOARD_IDX && (f[3] >> 4) == 0x07)
+        {
+            written_sector.extend_from_slice(&frame[4..20]);
+        }
+        written_sector.truncate(sector_size);
+        assert_eq!(written_sector, expected_sector, "format 0x{format_id:02X}");
+
+        let dpi_writes: Vec<&Vec<u8>> = transport
+            .written
+            .iter()
+            .filter(|f| is_dpi_write_frame(f))
+            .collect();
+        assert_eq!(dpi_writes.len(), 1);
+        assert_eq!(
+            u16::from_be_bytes([dpi_writes[0][5], dpi_writes[0][6]]),
+            800
+        );
+    }
+}
+
+#[test]
+fn test_save_onboard_with_dpi_stages_none_switched_preserves_original_byte() {
+    let sector_size = 32usize;
+    let mut original_sector = build_sample_sector(sector_size, 1, 0);
+    let sentinel_switched = 0x04u8;
+    original_sector[PROFILE_OFFSET_SWITCHED_DPI_IDX] = sentinel_switched;
+    let orig_crc = crc16_ccitt(&original_sector[..sector_size - 2]);
+    original_sector[sector_size - 2..].copy_from_slice(&orig_crc.to_be_bytes());
+
+    let new_stages = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1200), Some(1600), Some(3200)],
+        default_index: 2,
+        switched_index: None,
+        has_cycle_control: true,
+        has_shift_control: false,
+    };
+
+    let mut expected_sector = original_sector.clone();
+    expected_sector[PROFILE_OFFSET_DEFAULT_DPI_IDX] = 2;
+    // switched_index byte MUST remain 0x04
+    let expected_crc = crc16_ccitt(&expected_sector[..sector_size - 2]);
+    expected_sector[sector_size - 2..].copy_from_slice(&expected_crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            1,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+        Ok(feature_lookup_reply(DPI_IDX)),
+        Ok(build_dpi_range_reply(100, 50, 25600)),
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+        Ok(feature_lookup_reply(EXT_RATE_IDX)),
+        Ok(reply(EXT_RATE_IDX, 0x01, &[3])),
+    ];
+    push_sector_read_responses(&mut responses, &original_sector);
+    responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+    push_sector_read_responses(&mut responses, &expected_sector);
+    responses.push(Ok(feature_lookup_reply(DPI_IDX)));
+    responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
+
+    let mut transport = MockTransport::new(responses);
+    save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, Some(&new_stages))
+        .expect("save should succeed");
+
+    let mut written_sector = Vec::new();
+    for frame in transport
+        .written
+        .iter()
+        .filter(|f| f[2] == ONBOARD_IDX && (f[3] >> 4) == 0x07)
+    {
+        written_sector.extend_from_slice(&frame[4..20]);
+    }
+    assert_eq!(
+        written_sector[PROFILE_OFFSET_SWITCHED_DPI_IDX],
+        sentinel_switched
+    );
+}
+
+#[test]
+fn test_save_onboard_rejects_invalid_dpi_stages_without_writing() {
+    let range_constraints = DpiConstraints {
+        min: Some(100),
+        max: Some(8000),
+        step: Some(50),
+        presets: Vec::new(),
+    };
+    let preset_constraints = DpiConstraints {
+        min: Some(400),
+        max: Some(3200),
+        step: None,
+        presets: vec![400, 800, 1600, 3200],
+    };
+
+    let invalid_cases = vec![
+        (
+            "zero active slots",
+            DpiStageConfig {
+                slots: vec![None, None, None, None, None],
+                default_index: 0,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "wrong slot count",
+            DpiStageConfig {
+                slots: vec![Some(800), Some(1600)],
+                default_index: 0,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "default_index out of range",
+            DpiStageConfig {
+                slots: vec![Some(800), None, None, None, None],
+                default_index: 5,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "default_index points to disabled slot",
+            DpiStageConfig {
+                slots: vec![Some(800), None, None, None, None],
+                default_index: 1,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "switched_index out of range",
+            DpiStageConfig {
+                slots: vec![Some(800), None, None, None, None],
+                default_index: 0,
+                switched_index: Some(5),
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "switched_index points to disabled slot",
+            DpiStageConfig {
+                slots: vec![Some(800), None, None, None, None],
+                default_index: 0,
+                switched_index: Some(1),
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "DPI below min",
+            DpiStageConfig {
+                slots: vec![Some(50), None, None, None, None],
+                default_index: 0,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "DPI above max",
+            DpiStageConfig {
+                slots: vec![Some(9000), None, None, None, None],
+                default_index: 0,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "DPI off step",
+            DpiStageConfig {
+                slots: vec![Some(825), None, None, None, None],
+                default_index: 0,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &range_constraints,
+        ),
+        (
+            "DPI not in presets",
+            DpiStageConfig {
+                slots: vec![Some(1200), None, None, None, None],
+                default_index: 0,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            },
+            &preset_constraints,
+        ),
+    ];
+
+    for (label, stages, constraints) in invalid_cases {
+        let mut responses = vec![
+            Ok(feature_lookup_reply(ONBOARD_IDX)),
+            Ok(build_desc_reply(
+                SUPPORTED_MEMORY_MODEL_ID,
+                SUPPORTED_PROFILE_FORMAT_ID,
+                0x01,
+                1,
+                32,
+            )),
+            Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+            Ok(feature_lookup_reply(DPI_IDX)),
+        ];
+        if constraints.presets.is_empty() {
+            responses.push(Ok(build_dpi_range_reply(
+                constraints.min.unwrap(),
+                constraints.step.unwrap(),
+                constraints.max.unwrap(),
+            )));
+        } else {
+            responses.push(Ok(build_dpi_presets_reply(&constraints.presets)));
+        }
+
+        let mut transport = MockTransport::new(responses);
+        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None, Some(&stages))
+            .expect_err(&format!("case '{label}' must be rejected"));
+        assert!(
+            matches!(err, SessionError::Protocol(_)),
+            "case '{label}' expected Protocol error, got {err:?}"
+        );
+        assert!(
+            !transport.written.iter().any(|f| is_onboard_write_frame(f)),
+            "case '{label}' must not emit any 0x8100 write frames"
+        );
+    }
+}
+
+#[test]
+fn test_save_onboard_non_active_slot_does_not_overwrite_runtime_dpi() {
+    let sector_size = 32usize;
+    let original_sector = build_sample_sector(sector_size, 1, 0);
+    let new_stages = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600), None, None],
+        default_index: 2,
+        switched_index: Some(0),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+
+    let mut expected_sector = original_sector.clone();
+    expected_sector[PROFILE_OFFSET_DEFAULT_DPI_IDX] = 2;
+    expected_sector[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 0;
+    let vals: [u16; 5] = [400, 800, 1600, 0, 0];
+    for (i, v) in vals.iter().enumerate() {
+        let off = PROFILE_OFFSET_DPI_SLOTS + i * 2;
+        expected_sector[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let crc = crc16_ccitt(&expected_sector[..sector_size - 2]);
+    expected_sector[sector_size - 2..].copy_from_slice(&crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+        Ok(feature_lookup_reply(DPI_IDX)),
+        Ok(build_dpi_range_reply(100, 50, 25600)),
+        // Active slot is 1, while requested_slot is Some(2)
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+        Ok(feature_lookup_reply(EXT_RATE_IDX)),
+        Ok(reply(EXT_RATE_IDX, 0x01, &[3])),
+    ];
+    push_sector_read_responses(&mut responses, &original_sector);
+    responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+    push_sector_read_responses(&mut responses, &expected_sector);
+
+    let mut transport = MockTransport::new(responses);
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX, Some(2), Some(&new_stages))
+        .expect("save to non-active slot should succeed");
+    assert_eq!(result.slot, 2);
+    assert!(
+        !transport.written.iter().any(|f| is_dpi_write_frame(f)),
+        "must not overwrite runtime DPI when saving a non-active slot"
+    );
+}
+
+#[test]
+fn test_save_onboard_active_slot_activates_saved_default_dpi() {
+    let sector_size = 32usize;
+    let original_sector = build_sample_sector(sector_size, 1, 0);
+    let new_stages = DpiStageConfig {
+        slots: vec![Some(400), Some(1600), Some(3200), None, None],
+        default_index: 1, // 1600 DPI
+        switched_index: Some(0),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+
+    let mut expected_sector = original_sector.clone();
+    expected_sector[PROFILE_OFFSET_DEFAULT_DPI_IDX] = 1;
+    expected_sector[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 0;
+    let vals: [u16; 5] = [400, 1600, 3200, 0, 0];
+    for (i, v) in vals.iter().enumerate() {
+        let off = PROFILE_OFFSET_DPI_SLOTS + i * 2;
+        expected_sector[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let crc = crc16_ccitt(&expected_sector[..sector_size - 2]);
+    expected_sector[sector_size - 2..].copy_from_slice(&crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+        Ok(feature_lookup_reply(DPI_IDX)),
+        Ok(build_dpi_range_reply(100, 50, 25600)),
+        // Active slot is 1, requested_slot is Some(1)
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+        Ok(feature_lookup_reply(EXT_RATE_IDX)),
+        Ok(reply(EXT_RATE_IDX, 0x01, &[3])),
+    ];
+    push_sector_read_responses(&mut responses, &original_sector);
+    responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+    push_sector_read_responses(&mut responses, &expected_sector);
+    responses.push(Ok(feature_lookup_reply(DPI_IDX)));
+    responses.push(Ok(reply(DPI_IDX, 0x03, &[])));
+
+    let mut transport = MockTransport::new(responses);
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX, Some(1), Some(&new_stages))
+        .expect("save to active slot should succeed");
+    assert_eq!(result.slot, 1);
+
+    let dpi_writes: Vec<&Vec<u8>> = transport
+        .written
+        .iter()
+        .filter(|f| is_dpi_write_frame(f))
+        .collect();
+    assert_eq!(dpi_writes.len(), 1);
+    assert_eq!(
+        u16::from_be_bytes([dpi_writes[0][5], dpi_writes[0][6]]),
+        1600
     );
 }

@@ -236,7 +236,8 @@ impl VendorDriver for LogitechDriver {
     ) -> Result<VendorOnboardSave, SessionError> {
         let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
         let mut transport = backend.open(&device.path)?;
-        let saved = onboard::save_hidpp_onboard_profile(transport.as_mut(), device_index, slot)?;
+        let saved =
+            onboard::save_hidpp_onboard_profile(transport.as_mut(), device_index, slot, None)?;
         Ok(VendorOnboardSave {
             slot: saved.slot,
             notes: saved.notes,
