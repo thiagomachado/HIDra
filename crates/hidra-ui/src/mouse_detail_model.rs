@@ -552,8 +552,7 @@ fn format_capability(cap: &DeviceCapability) -> String {
             }
         }
         DeviceCapability::OnboardProfiles { slot_count } => match slot_count {
-            Some(1) => "Onboard Profiles (1 slot)".to_owned(),
-            Some(count) => format!("Onboard Profiles ({count} slots)"),
+            Some(count) => format!("Onboard Profiles ({count})"),
             None => "Onboard Profiles".to_owned(),
         },
         DeviceCapability::ButtonMapping => "Button Mapping".to_owned(),
