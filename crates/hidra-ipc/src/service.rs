@@ -61,7 +61,11 @@ pub trait HidraService {
         snapshot: &DeviceSnapshot,
     ) -> Result<RestoreSnapshotOutcome, IpcError>;
 
-    fn save_to_onboard(&self, target: &str) -> Result<OnboardSavedOutcome, IpcError> {
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        _slot: Option<u8>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
         Err(IpcError::UnsupportedDevice {
             id: target.to_string(),
         })
@@ -176,8 +180,14 @@ impl HidraService for LocalHidraService {
         })
     }
 
-    fn save_to_onboard(&self, target: &str) -> Result<OnboardSavedOutcome, IpcError> {
-        self.with_resolved_backends(|hid, non_hid| execute_save_to_onboard(target, hid, non_hid))
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
+        self.with_resolved_backends(|hid, non_hid| {
+            execute_save_to_onboard(target, slot, hid, non_hid)
+        })
     }
 }
 
@@ -248,8 +258,12 @@ impl HidraService for LocalHidraServiceRef<'_> {
         execute_restore_snapshot(target, snapshot, self.hid_backend, self.non_hid_backend)
     }
 
-    fn save_to_onboard(&self, target: &str) -> Result<OnboardSavedOutcome, IpcError> {
-        execute_save_to_onboard(target, self.hid_backend, self.non_hid_backend)
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
+        execute_save_to_onboard(target, slot, self.hid_backend, self.non_hid_backend)
     }
 }
 
@@ -359,6 +373,7 @@ fn execute_restore_snapshot(
 
 fn execute_save_to_onboard(
     target: &str,
+    slot: Option<u8>,
     hid_backend: &dyn HidBackend,
     non_hid_backend: &dyn NonHidBackend,
 ) -> Result<OnboardSavedOutcome, IpcError> {
@@ -366,6 +381,7 @@ fn execute_save_to_onboard(
     let backup_store = MemoryBackupStore::new();
     let report = save_device_onboard_profile_with(
         target,
+        slot,
         hid_backend,
         non_hid_backend,
         &registry,

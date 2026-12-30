@@ -216,9 +216,14 @@ impl HidraService for UnixSocketClient {
         }
     }
 
-    fn save_to_onboard(&self, target: &str) -> Result<OnboardSavedOutcome, IpcError> {
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
         match self.send_request(RequestPayload::SaveToOnboard {
             target: target.to_string(),
+            slot,
         })? {
             ResponsePayload::OnboardSaved(outcome) => Ok(outcome),
             other => Err(IpcError::Protocol(format!(

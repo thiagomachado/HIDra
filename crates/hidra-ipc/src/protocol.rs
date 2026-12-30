@@ -51,6 +51,8 @@ pub enum RequestPayload {
     },
     SaveToOnboard {
         target: String,
+        #[serde(default)]
+        slot: Option<u8>,
     },
 }
 

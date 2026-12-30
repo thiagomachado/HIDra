@@ -141,12 +141,15 @@ enum ProfileCommands {
         #[arg(long, help = "Output commit report as JSON")]
         json: bool,
     },
-    #[command(
-        about = "Overwrite the active onboard memory profile slot with current runtime settings"
-    )]
+    #[command(about = "Overwrite an onboard memory profile slot with current runtime settings")]
     Save {
         #[arg(help = "Device ID, device path, or path:slot")]
         target: String,
+        #[arg(
+            long,
+            help = "1-based onboard profile slot to overwrite (defaults to active slot)"
+        )]
+        slot: Option<u8>,
         #[arg(short, long, help = "Skip interactive confirmation prompt")]
         yes: bool,
         #[arg(long, help = "Output save report as JSON")]
@@ -261,44 +264,52 @@ fn confirm_onboard_save(
     Ok(matches!(answer.as_str(), "y" | "yes"))
 }
 
-fn run_profile_save(
-    target: &str,
+struct ProfileSaveOptions {
+    slot: Option<u8>,
     yes: bool,
     json: bool,
+}
+
+fn run_profile_save(
+    target: &str,
+    opts: ProfileSaveOptions,
     service: &dyn HidraService,
     is_terminal: bool,
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> Result<String, String> {
-    let save_target = if !yes {
-        if json || !is_terminal {
+    let (save_target, resolved_slot) = if !opts.yes {
+        if opts.json || !is_terminal {
             return Err(SAVE_CONFIRMATION_REFUSED.to_string());
         }
         let inspection = service
             .inspect(target)
             .map_err(|err| format::format_ipc_error(&err))?;
-        let slot = inspection
-            .telemetry
-            .profile
-            .as_ref()
-            .and_then(|p| p.active_slot);
+        let display_slot = opts.slot.or_else(|| {
+            inspection
+                .telemetry
+                .profile
+                .as_ref()
+                .and_then(|p| p.active_slot)
+        });
         let mode = inspection.telemetry.profile.as_ref().and_then(|p| p.mode);
-        let confirmed = confirm_onboard_save(slot, mode, is_terminal, reader, writer)?;
+        let confirmed = confirm_onboard_save(display_slot, mode, is_terminal, reader, writer)?;
         if !confirmed {
             return Ok("Cancelled; onboard memory was not modified.\n".to_string());
         }
-        match &inspection.device {
+        let dev_id = match &inspection.device {
             InspectedDevice::Hid(dev) => dev.id.clone(),
             InspectedDevice::NonHid(dev) => dev.id.clone(),
-        }
+        };
+        (dev_id, display_slot)
     } else {
-        target.to_string()
+        (target.to_string(), opts.slot)
     };
 
     let outcome = service
-        .save_to_onboard(&save_target)
+        .save_to_onboard(&save_target, resolved_slot)
         .map_err(|err| format::format_ipc_error(&err))?;
-    if json {
+    if opts.json {
         format::format_onboard_saved_json(&outcome)
             .map_err(|err| format!("Failed to serialize onboard save report as JSON: {err}"))
     } else {
@@ -411,7 +422,13 @@ fn run_with_service(
             backup_store,
         ),
         Commands::Profile {
-            command: ProfileCommands::Save { target, yes, json },
+            command:
+                ProfileCommands::Save {
+                    target,
+                    slot,
+                    yes,
+                    json,
+                },
         } => {
             let stdin = io::stdin();
             let is_terminal = stdin.is_terminal();
@@ -419,8 +436,7 @@ fn run_with_service(
             let mut writer = io::stderr();
             run_profile_save(
                 &target,
-                yes,
-                json,
+                ProfileSaveOptions { slot, yes, json },
                 service,
                 is_terminal,
                 &mut reader,

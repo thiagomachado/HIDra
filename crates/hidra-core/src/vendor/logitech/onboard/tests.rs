@@ -112,9 +112,19 @@ fn test_save_onboard_reads_patches_crc_and_writes_preserving_other_bytes() {
     responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
     // 0x8100 fn 0x08 memoryWriteEnd ack
     responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+    // Read-back verification of the patched sector
+    let mut expected_sector = original_sector.clone();
+    expected_sector[0x00] = (1000 / target_rate_hz) as u8;
+    expected_sector[0x07..0x09].copy_from_slice(&target_dpi.to_le_bytes());
+    let expected_crc = crc16_ccitt(&expected_sector[..sector_size - 2]);
+    expected_sector[sector_size - 2..].copy_from_slice(&expected_crc.to_be_bytes());
+    for chunk in expected_sector.chunks(16) {
+        responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
+    }
 
     let mut transport = MockTransport::new(responses);
-    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX).expect("save should succeed");
+    let result =
+        save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).expect("save should succeed");
 
     assert_eq!(result.slot, 2);
     assert!(result.notes.is_empty());
@@ -187,7 +197,7 @@ fn test_save_onboard_rejects_unknown_memory_model_without_writing() {
         Ok(build_desc_reply(0x99, 0x99, 0x01, 3, 256)),
     ];
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
     assert!(matches!(
         err,
         SessionError::UnsupportedDevice { .. } | SessionError::Protocol(_)
@@ -214,7 +224,7 @@ fn test_save_onboard_rejects_zero_or_out_of_range_slot() {
             Ok(reply(ONBOARD_IDX, 0x04, &bad_slot.to_be_bytes())),
         ];
         let mut transport = MockTransport::new(responses);
-        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
         assert!(matches!(err, SessionError::Protocol(_)));
         assert!(
             !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -227,7 +237,7 @@ fn test_save_onboard_rejects_zero_or_out_of_range_slot() {
 fn test_save_onboard_missing_0x8100_feature_returns_protocol_error() {
     let responses = vec![Ok(feature_lookup_reply(0x00))];
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
     assert!(matches!(err, SessionError::Protocol(_)));
     assert!(
         !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -268,9 +278,18 @@ fn test_save_onboard_in_host_mode_still_writes_and_returns_note() {
     responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
     responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
     responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+    let mut expected_sector = original_sector.clone();
+    expected_sector[0x00] = 1; // 1000 Hz
+    expected_sector[0x03..0x05].copy_from_slice(&1600u16.to_le_bytes());
+    let expected_crc = crc16_ccitt(&expected_sector[..sector_size - 2]);
+    expected_sector[sector_size - 2..].copy_from_slice(&expected_crc.to_be_bytes());
+    for chunk in expected_sector.chunks(16) {
+        responses.push(Ok(reply(ONBOARD_IDX, 0x05, chunk)));
+    }
 
     let mut transport = MockTransport::new(responses);
-    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX).expect("save should succeed");
+    let result =
+        save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).expect("save should succeed");
 
     assert_eq!(result.slot, 1);
     assert!(
@@ -306,7 +325,7 @@ fn test_save_onboard_rejects_zero_or_tiny_sector_size_without_writing() {
             )),
         ];
         let mut transport = MockTransport::new(responses);
-        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+        let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
         assert!(matches!(err, SessionError::Protocol(_)));
         assert!(
             !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -349,7 +368,7 @@ fn test_save_onboard_rejects_corrupted_sector_crc_without_writing() {
     }
 
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
     match err {
         SessionError::Protocol(msg) => {
             assert!(
@@ -393,7 +412,7 @@ fn test_save_onboard_rejects_unsupported_extended_polling_rate_without_writing()
     }
 
     let mut transport = MockTransport::new(responses);
-    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX).unwrap_err();
+    let err = save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).unwrap_err();
     assert!(matches!(err, SessionError::Protocol(ref msg) if msg.contains("2000 Hz")));
     assert!(
         !transport.written.iter().any(|f| is_onboard_write_frame(f)),
@@ -450,9 +469,29 @@ fn test_save_onboard_profile_format_0x05_with_255_byte_sector_tail_aligned_read(
         responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
     }
     responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+    let mut expected_sector_v5 = original_sector.clone();
+    expected_sector_v5[PROFILE_OFFSET_REPORT_RATE] = 1;
+    let active_dpi_off = PROFILE_OFFSET_DPI_SLOTS + 2 * 2;
+    expected_sector_v5[active_dpi_off..active_dpi_off + 2].copy_from_slice(&3200u16.to_le_bytes());
+    let expected_crc_v5 = crc16_ccitt(&expected_sector_v5[..sector_size - 2]);
+    expected_sector_v5[sector_size - 2..].copy_from_slice(&expected_crc_v5.to_be_bytes());
+    for chunk_idx in 0..15 {
+        let start = chunk_idx * 16;
+        responses.push(Ok(reply(
+            ONBOARD_IDX,
+            0x05,
+            &expected_sector_v5[start..start + 16],
+        )));
+    }
+    responses.push(Ok(reply(
+        ONBOARD_IDX,
+        0x05,
+        &expected_sector_v5[sector_size - 16..sector_size],
+    )));
 
     let mut transport = MockTransport::new(responses);
-    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX).expect("save format 0x05");
+    let result =
+        save_hidpp_onboard_profile(&mut transport, DEV_IDX, None).expect("save format 0x05");
     assert_eq!(result.slot, 1);
     assert!(result.notes.is_empty());
 
@@ -463,8 +502,10 @@ fn test_save_onboard_profile_format_0x05_with_255_byte_sector_tail_aligned_read(
         .filter(|f| f[2] == ONBOARD_IDX && (f[3] >> 4) == 0x05)
         .map(|f| u16::from_be_bytes([f[6], f[7]]))
         .collect();
-    assert_eq!(read_offsets.len(), 16);
-    assert_eq!(*read_offsets.last().unwrap(), 0x00EF);
+    // 16 initial reads + 16 read-back verification reads = 32 total.
+    assert_eq!(read_offsets.len(), 32);
+    assert_eq!(read_offsets[15], 0x00EF);
+    assert_eq!(read_offsets[31], 0x00EF);
 
     // Verify memoryAddrWrite length is 255 bytes.
     let addr_write = transport
