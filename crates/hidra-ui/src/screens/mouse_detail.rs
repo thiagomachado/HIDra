@@ -1404,8 +1404,9 @@ fn lighting_body<'a>(
         .lighting_hex_draft
         .as_deref()
         .unwrap_or(active_hex);
+    let draft_rgb = RgbColor::from_hex(hex_value.trim()).unwrap_or(active_rgb);
     let preview_swatch_color = if lighting.enabled && !is_spectrum {
-        rgb_to_iced_color(active_rgb, 100)
+        rgb_to_iced_color(draft_rgb, 100)
     } else {
         Color::from_rgb8(0x24, 0x30, 0x2C)
     };
@@ -1429,9 +1430,85 @@ fn lighting_body<'a>(
         .spacing(8)
         .align_y(Alignment::Center);
 
+    // Visual Hue & Saturation color picker bars (zero extra dependencies)
+    let (hue, sat, val) = rgb_to_hsv(draft_rgb);
+    let val_safe = val.max(20);
+    let pure_hue_hex = hsv_to_rgb(hue, 100, val_safe).to_hex();
+    let hue_bar = svg::Svg::new(svg::Handle::from_memory(hue_gradient_svg()))
+        .width(Length::Fill)
+        .height(Length::Fixed(10.0))
+        .content_fit(ContentFit::Fill);
+    let sat_bar = svg::Svg::new(svg::Handle::from_memory(saturation_gradient_svg(&pure_hue_hex)))
+        .width(Length::Fill)
+        .height(Length::Fixed(10.0))
+        .content_fit(ContentFit::Fill);
+
+    let hue_control: Element<'a, Message> = if color_enabled {
+        slider(0..=360u16, hue, move |h| {
+            Message::LightingColorHexChanged(hsv_to_rgb(h, sat, val_safe).to_hex())
+        })
+        .step(1u16)
+        .on_release(Message::LightingColorHexSubmitted)
+        .width(Length::Fill)
+        .style(dpi_slider_style(palette))
+        .into()
+    } else {
+        dimmed_bar(f32::from(hue) / 360.0, palette)
+    };
+
+    let sat_control: Element<'a, Message> = if color_enabled {
+        slider(0..=100u8, sat, move |s| {
+            Message::LightingColorHexChanged(hsv_to_rgb(hue, s, val_safe).to_hex())
+        })
+        .step(1u8)
+        .on_release(Message::LightingColorHexSubmitted)
+        .width(Length::Fill)
+        .style(dpi_slider_style(palette))
+        .into()
+    } else {
+        dimmed_bar(f32::from(sat) / 100.0, palette)
+    };
+
+    let picker_controls = column![
+        column![
+            row![
+                text("Hue")
+                    .font(font_ui(Weight::Normal))
+                    .size(11)
+                    .color(sub_color),
+                Space::new().width(Length::Fill),
+                text(format!("{hue}°"))
+                    .font(font_mono(Weight::Normal))
+                    .size(11)
+                    .color(sub_color),
+            ],
+            container(hue_bar).width(Length::Fill).clip(true),
+            hue_control,
+        ]
+        .spacing(4),
+        column![
+            row![
+                text("Saturation")
+                    .font(font_ui(Weight::Normal))
+                    .size(11)
+                    .color(sub_color),
+                Space::new().width(Length::Fill),
+                text(format!("{sat}%"))
+                    .font(font_mono(Weight::Normal))
+                    .size(11)
+                    .color(sub_color),
+            ],
+            container(sat_bar).width(Length::Fill).clip(true),
+            sat_control,
+        ]
+        .spacing(4),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
     let mut primary_swatches = row![].spacing(6).align_y(Alignment::Center);
     for swatch in CURATED_SWATCHES {
-        let is_selected = lighting.enabled && !is_spectrum && swatch == active_rgb;
+        let is_selected = lighting.enabled && !is_spectrum && swatch == draft_rgb;
         let on_press = color_enabled.then_some(Message::SelectLightingSwatch(swatch));
         primary_swatches = primary_swatches.push(
             button(Space::new().width(22).height(22))
@@ -1456,6 +1533,7 @@ fn lighting_body<'a>(
         .spacing(8)
         .align_y(Alignment::Center),
         hex_row,
+        picker_controls,
         primary_swatches,
     ]
     .spacing(10)
@@ -1711,6 +1789,87 @@ fn dimmed_bar<'a>(ratio: f32, palette: Palette) -> Element<'a, Message> {
         .clip(true)
         .style(dpi_track_style(palette))
         .into()
+}
+
+fn rgb_to_hsv(rgb: RgbColor) -> (u16, u8, u8) {
+    let r = f32::from(rgb.r) / 255.0;
+    let g = f32::from(rgb.g) / 255.0;
+    let b = f32::from(rgb.b) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+
+    let h = if delta <= f32::EPSILON {
+        0.0
+    } else if (max - r).abs() <= f32::EPSILON {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() <= f32::EPSILON {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let s = if max <= f32::EPSILON {
+        0.0
+    } else {
+        (delta / max) * 100.0
+    };
+    let v = max * 100.0;
+    (h.round() as u16 % 360, s.round() as u8, v.round() as u8)
+}
+
+fn hsv_to_rgb(h: u16, s: u8, v: u8) -> RgbColor {
+    let h = f32::from(h % 360);
+    let s = f32::from(s.min(100)) / 100.0;
+    let v = f32::from(v.min(100)) / 100.0;
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match (h / 60.0).floor() as u8 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    RgbColor {
+        r: ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        g: ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        b: ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    }
+}
+
+fn hue_gradient_svg() -> Vec<u8> {
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 12" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="hue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF0000"/>
+      <stop offset="16.6%" stop-color="#FFFF00"/>
+      <stop offset="33.3%" stop-color="#00FF00"/>
+      <stop offset="50%" stop-color="#00FFFF"/>
+      <stop offset="66.6%" stop-color="#0000FF"/>
+      <stop offset="83.3%" stop-color="#FF00FF"/>
+      <stop offset="100%" stop-color="#FF0000"/>
+    </linearGradient>
+  </defs>
+  <rect width="360" height="12" rx="6" fill="url(#hue)"/>
+</svg>"##
+        .to_vec()
+}
+
+fn saturation_gradient_svg(pure_hue_hex: &str) -> Vec<u8> {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 12" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="sat" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F0F5F3"/>
+      <stop offset="100%" stop-color="{pure_hue_hex}"/>
+    </linearGradient>
+  </defs>
+  <rect width="200" height="12" rx="6" fill="url(#sat)"/>
+</svg>"##
+    )
+    .into_bytes()
 }
 
 fn zone_svg_color_and_opacity(
