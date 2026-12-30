@@ -2,7 +2,8 @@ use hidra_core::backend::TransportError;
 use hidra_core::backup::BackupKind;
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
-    FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode, ProfileSummary,
+    DpiStageConfig, FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode,
+    ProfileSummary,
 };
 use hidra_core::model::{
     DeviceProtocol, DeviceType, DiscoveryResult, HidDevice, NonHidDevice, ProbeWarning,
@@ -353,6 +354,46 @@ fn format_firmware_component(component: &FirmwareComponent) -> String {
     }
 }
 
+fn format_dpi_stages(stages: &DpiStageConfig) -> String {
+    let items: Vec<String> = stages
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            let num = idx + 1;
+            match slot {
+                Some(dpi) => {
+                    let mut tags = Vec::new();
+                    if idx == stages.default_index as usize {
+                        tags.push("default");
+                    }
+                    if stages.switched_index == Some(idx as u8) {
+                        tags.push("shift");
+                    }
+                    if tags.is_empty() {
+                        format!("[{num}] {dpi}")
+                    } else {
+                        format!("[{num}] {dpi} ({})", tags.join(", "))
+                    }
+                }
+                None => format!("[{num}] off"),
+            }
+        })
+        .collect();
+    let mut out = items.join(", ");
+    let mut controls = Vec::new();
+    if stages.has_cycle_control {
+        controls.push("cycle");
+    }
+    if stages.has_shift_control {
+        controls.push("shift");
+    }
+    if !controls.is_empty() {
+        out.push_str(&format!(" | controls: {}", controls.join(", ")));
+    }
+    out
+}
+
 fn format_profile_mode(mode: ProfileMode) -> String {
     match mode {
         ProfileMode::Onboard => "Onboard".to_string(),
@@ -469,6 +510,9 @@ pub fn format_inspection(inspection: &DeviceInspection) -> String {
             None => dpi.current.to_string(),
         };
         telemetry_lines.push(("DPI:", formatted));
+        if let Some(stages) = &dpi.stages {
+            telemetry_lines.push(("DPI Stages:", format_dpi_stages(stages)));
+        }
     }
     if let Some(hz) = inspection.telemetry.polling_rate_hz {
         telemetry_lines.push(("Polling Rate:", format!("{hz} Hz")));

@@ -163,6 +163,9 @@ fn parses_inspect_flags(
             command: ProfileCommands::Save {
                 target,
                 slot: None,
+                dpi_slots: None,
+                default_dpi_slot: None,
+                switched_dpi_slot: None,
                 yes: false,
                 json: false,
             }
@@ -177,6 +180,9 @@ fn parses_inspect_flags(
             command: ProfileCommands::Save {
                 target,
                 slot: None,
+                dpi_slots: None,
+                default_dpi_slot: None,
+                switched_dpi_slot: None,
                 yes: true,
                 json: true,
             }
@@ -191,6 +197,9 @@ fn parses_inspect_flags(
             command: ProfileCommands::Save {
                 target,
                 slot: None,
+                dpi_slots: None,
+                default_dpi_slot: None,
+                switched_dpi_slot: None,
                 yes: true,
                 json: false,
             }
@@ -1335,8 +1344,11 @@ fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
 struct MockSaveService {
     active_slot: Option<u8>,
     profile_mode: Option<ProfileMode>,
+    dpi_telemetry: Option<hidra_core::capabilities::DpiTelemetry>,
     notes: Vec<String>,
     save_calls: Mutex<Vec<String>>,
+    saved_slots: Mutex<Vec<Option<u8>>>,
+    saved_dpi_stages: Mutex<Vec<Option<hidra_core::DpiStageConfig>>>,
     inspect_calls: Mutex<Vec<String>>,
 }
 
@@ -1345,8 +1357,32 @@ impl MockSaveService {
         Self {
             active_slot,
             profile_mode,
+            dpi_telemetry: None,
             notes,
             save_calls: Mutex::new(Vec::new()),
+            saved_slots: Mutex::new(Vec::new()),
+            saved_dpi_stages: Mutex::new(Vec::new()),
+            inspect_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_dpi_stages(
+        active_slot: Option<u8>,
+        profile_mode: Option<ProfileMode>,
+        stages: hidra_core::DpiStageConfig,
+    ) -> Self {
+        Self {
+            active_slot,
+            profile_mode,
+            dpi_telemetry: Some(hidra_core::capabilities::DpiTelemetry {
+                current: 400,
+                default: Some(400),
+                stages: Some(stages),
+            }),
+            notes: vec![],
+            save_calls: Mutex::new(Vec::new()),
+            saved_slots: Mutex::new(Vec::new()),
+            saved_dpi_stages: Mutex::new(Vec::new()),
             inspect_calls: Mutex::new(Vec::new()),
         }
     }
@@ -1389,6 +1425,7 @@ impl HidraService for MockSaveService {
             }),
             capabilities: vec![],
             telemetry: DeviceTelemetry {
+                dpi: self.dpi_telemetry.clone(),
                 profile: Some(ProfileSummary {
                     active_slot: self.active_slot,
                     mode: self.profile_mode,
@@ -1432,9 +1469,14 @@ impl HidraService for MockSaveService {
         &self,
         target: &str,
         slot: Option<u8>,
-        _dpi_stages: Option<&hidra_core::DpiStageConfig>,
+        dpi_stages: Option<&hidra_core::DpiStageConfig>,
     ) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
         self.save_calls.lock().unwrap().push(target.to_string());
+        self.saved_slots.lock().unwrap().push(slot);
+        self.saved_dpi_stages
+            .lock()
+            .unwrap()
+            .push(dpi_stages.cloned());
         Ok(hidra_ipc::OnboardSavedOutcome {
             device_id: "046d:c094@usb-mouse-1".to_string(),
             slot: slot.or(self.active_slot).unwrap_or(1),
@@ -1520,6 +1562,9 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
         dev_id,
         ProfileSaveOptions {
             slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
             yes: false,
             json: false,
         },
@@ -1548,6 +1593,9 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
         dev_id,
         ProfileSaveOptions {
             slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
             yes: false,
             json: false,
         },
@@ -1572,6 +1620,9 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
         dev_id,
         ProfileSaveOptions {
             slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
             yes: false,
             json: false,
         },
@@ -1591,6 +1642,9 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
         dev_id,
         ProfileSaveOptions {
             slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
             yes: false,
             json: false,
         },
@@ -1616,6 +1670,9 @@ fn test_profile_save_non_interactive_without_yes_fails_without_writing() {
         dev_id,
         ProfileSaveOptions {
             slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
             yes: false,
             json: false,
         },
@@ -1631,4 +1688,220 @@ fn test_profile_save_non_interactive_without_yes_fails_without_writing() {
     );
     assert!(service.save_calls.lock().unwrap().is_empty());
     assert!(service.inspect_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_inspect_formats_dpi_stages_in_text_and_json() {
+    use hidra_core::capabilities::{
+        DeviceInspection, DeviceTelemetry, DpiStageConfig, DpiTelemetry, InspectedDevice,
+    };
+    use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+
+    let stages = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600), Some(3200), None],
+        default_index: 0,
+        switched_index: Some(2),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+    let inspection = DeviceInspection {
+        device: InspectedDevice::Hid(HidDevice {
+            id: "046d:c094@usb-mouse-1".to_string(),
+            vendor_id: 0x046d,
+            product_id: 0xc094,
+            manufacturer: "Logitech".to_string(),
+            model: "G502".to_string(),
+            protocol: DeviceProtocol::Vendor {
+                name: "HID++ 2.0".to_string(),
+                version: Some("HID++ 4.5".to_string()),
+            },
+            device_type: Some(DeviceType::Mouse),
+            path: "/dev/hidraw0".to_string(),
+            slot: Some(1),
+            warning: None,
+        }),
+        capabilities: vec![],
+        telemetry: DeviceTelemetry {
+            dpi: Some(DpiTelemetry {
+                current: 400,
+                default: Some(400),
+                stages: Some(stages.clone()),
+            }),
+            ..DeviceTelemetry::default()
+        },
+        warnings: vec![],
+    };
+
+    let text = format::format_inspection(&inspection);
+    assert!(text.contains("DPI Stages:"), "missing DPI Stages in:\n{text}");
+    assert!(text.contains("[1] 400 (default)"), "missing slot 1 in:\n{text}");
+    assert!(text.contains("[2] 800"), "missing slot 2 in:\n{text}");
+    assert!(text.contains("[3] 1600 (shift)"), "missing slot 3 in:\n{text}");
+    assert!(text.contains("[4] 3200"), "missing slot 4 in:\n{text}");
+    assert!(text.contains("[5] off"), "missing slot 5 in:\n{text}");
+    assert!(text.contains("cycle"), "missing cycle control in:\n{text}");
+    assert!(text.contains("shift"), "missing shift control in:\n{text}");
+
+    let json = format::format_inspection_json(&inspection).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        parsed["telemetry"]["dpi"]["stages"],
+        serde_json::to_value(&stages).unwrap()
+    );
+}
+
+#[test]
+fn test_profile_save_parses_dpi_slots_default_and_switched_1_based() {
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+
+    run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--dpi-slots",
+            "400,800,1600,3200,off",
+            "--default-dpi-slot",
+            "1",
+            "--switched-dpi-slot",
+            "3",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let saved = service.saved_dpi_stages.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    let stages = saved[0].as_ref().expect("expected dpi_stages to be Some");
+    assert_eq!(
+        stages.slots,
+        vec![Some(400), Some(800), Some(1600), Some(3200), None]
+    );
+    assert_eq!(stages.default_index, 0);
+    assert_eq!(stages.switched_index, Some(2));
+}
+
+#[test]
+fn test_profile_save_index_only_update_uses_active_slot_stages() {
+    use hidra_core::capabilities::DpiStageConfig;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let existing = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600), None, None],
+        default_index: 0,
+        switched_index: Some(2),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+    let service = MockSaveService::with_dpi_stages(Some(1), Some(ProfileMode::Onboard), existing);
+
+    run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--default-dpi-slot",
+            "2",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(*service.inspect_calls.lock().unwrap(), vec![dev_id]);
+    let saved = service.saved_dpi_stages.lock().unwrap();
+    let stages = saved[0].as_ref().expect("expected patched dpi_stages");
+    assert_eq!(stages.slots, vec![Some(400), Some(800), Some(1600), None, None]);
+    assert_eq!(stages.default_index, 1);
+    assert_eq!(stages.switched_index, Some(2));
+    assert!(stages.has_cycle_control);
+    assert!(stages.has_shift_control);
+}
+
+#[test]
+fn test_profile_save_rejects_index_only_update_on_non_active_slot() {
+    use hidra_core::capabilities::DpiStageConfig;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let existing = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600)],
+        default_index: 0,
+        switched_index: None,
+        has_cycle_control: true,
+        has_shift_control: false,
+    };
+    let service = MockSaveService::with_dpi_stages(Some(1), Some(ProfileMode::Onboard), existing);
+
+    let err = run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--slot",
+            "2",
+            "--default-dpi-slot",
+            "1",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("--dpi-slots"),
+        "expected error instructing to pass --dpi-slots, got: {err}"
+    );
+    assert!(
+        service.save_calls.lock().unwrap().is_empty(),
+        "save_to_onboard must not be called for non-active slot index-only update"
+    );
+}
+
+#[test]
+fn test_profile_save_rejects_invalid_dpi_slots_list() {
+    assert!(parse_dpi_slots("0,800").is_err());
+    assert!(parse_dpi_slots("400,abc").is_err());
+    assert!(parse_dpi_slots("off,-").is_err());
+    assert!(parse_dpi_slots("").is_err());
+    assert!(parse_dpi_slots("400,,800").is_err());
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+
+    let err_zero_idx = run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--dpi-slots",
+            "400,800",
+            "--default-dpi-slot",
+            "0",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err_zero_idx.contains("1-based") || err_zero_idx.contains("0"),
+        "unexpected error for slot index 0: {err_zero_idx}"
+    );
+    assert!(service.save_calls.lock().unwrap().is_empty());
 }

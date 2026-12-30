@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(test)]
 use hidra_core::backend::{HidBackend, NonHidBackend};
 use hidra_core::backup::{BackupStore, FsBackupStore, RestoreSource};
-use hidra_core::capabilities::{InspectedDevice, ProfileMode};
+use hidra_core::capabilities::{DpiStageConfig, InspectedDevice, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::session::{BackupListReport, ConfigChange, RestoreReport, resolve_button_spec};
 #[cfg(test)]
@@ -150,6 +150,24 @@ enum ProfileCommands {
             help = "1-based onboard profile slot to overwrite (defaults to active slot)"
         )]
         slot: Option<u8>,
+        #[arg(
+            long,
+            value_name = "LIST",
+            help = "Comma-separated DPI stage values (e.g. 400,800,1600,3200,off)"
+        )]
+        dpi_slots: Option<String>,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "1-based default DPI stage index"
+        )]
+        default_dpi_slot: Option<u8>,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "1-based switched/DPI-shift stage index"
+        )]
+        switched_dpi_slot: Option<u8>,
         #[arg(short, long, help = "Skip interactive confirmation prompt")]
         yes: bool,
         #[arg(long, help = "Output save report as JSON")]
@@ -266,8 +284,63 @@ fn confirm_onboard_save(
 
 struct ProfileSaveOptions {
     slot: Option<u8>,
+    dpi_slots: Option<String>,
+    default_dpi_slot: Option<u8>,
+    switched_dpi_slot: Option<u8>,
     yes: bool,
     json: bool,
+}
+
+fn parse_dpi_slots(spec: &str) -> Result<Vec<Option<u16>>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("DPI slots list cannot be empty".to_string());
+    }
+    let mut slots = Vec::new();
+    for raw in trimmed.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(format!("Empty entry in --dpi-slots list: '{spec}'"));
+        }
+        if token.eq_ignore_ascii_case("off") || token == "-" {
+            slots.push(None);
+        } else {
+            let value = token.parse::<u16>().map_err(|_| {
+                format!("Invalid DPI slot value '{token}'; expected a positive integer, 'off', or '-'")
+            })?;
+            if value == 0 {
+                return Err("DPI slot value must be greater than 0".to_string());
+            }
+            slots.push(Some(value));
+        }
+    }
+    if slots.iter().all(Option::is_none) {
+        return Err("At least one DPI slot must be enabled".to_string());
+    }
+    Ok(slots)
+}
+
+fn resolve_1based_slot_index(
+    flag: &str,
+    slot_1based: u8,
+    slots: &[Option<u16>],
+) -> Result<u8, String> {
+    if slot_1based == 0 {
+        return Err(format!("{flag} must be a 1-based slot index (>= 1), got 0"));
+    }
+    let idx = (slot_1based - 1) as usize;
+    if idx >= slots.len() {
+        return Err(format!(
+            "{flag} {slot_1based} is out of range for {} DPI slots",
+            slots.len()
+        ));
+    }
+    if slots[idx].is_none() {
+        return Err(format!(
+            "{flag} {slot_1based} references a disabled DPI slot"
+        ));
+    }
+    Ok(idx as u8)
 }
 
 fn run_profile_save(
@@ -278,26 +351,95 @@ fn run_profile_save(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> Result<String, String> {
-    let (save_target, resolved_slot) = if !opts.yes {
-        if opts.json || !is_terminal {
-            return Err(SAVE_CONFIRMATION_REFUSED.to_string());
+    if !opts.yes && (opts.json || !is_terminal) {
+        return Err(SAVE_CONFIRMATION_REFUSED.to_string());
+    }
+
+    let needs_index_patch =
+        opts.dpi_slots.is_none() && (opts.default_dpi_slot.is_some() || opts.switched_dpi_slot.is_some());
+    let inspection = if !opts.yes || needs_index_patch {
+        Some(
+            service
+                .inspect(target)
+                .map_err(|err| format::format_ipc_error(&err))?,
+        )
+    } else {
+        None
+    };
+
+    let dpi_stages = if let Some(spec) = opts.dpi_slots.as_deref() {
+        let slots = parse_dpi_slots(spec)?;
+        let default_index = match opts.default_dpi_slot {
+            Some(s) => resolve_1based_slot_index("--default-dpi-slot", s, &slots)?,
+            None => slots
+                .iter()
+                .position(Option::is_some)
+                .ok_or_else(|| "At least one DPI slot must be enabled".to_string())?
+                as u8,
+        };
+        let switched_index = match opts.switched_dpi_slot {
+            Some(s) => Some(resolve_1based_slot_index("--switched-dpi-slot", s, &slots)?),
+            None => None,
+        };
+        Some(DpiStageConfig {
+            slots,
+            default_index,
+            switched_index,
+            has_cycle_control: false,
+            has_shift_control: false,
+        })
+    } else if needs_index_patch {
+        let insp = inspection
+            .as_ref()
+            .expect("inspection fetched when needs_index_patch is true");
+        let active_slot = insp.telemetry.profile.as_ref().and_then(|p| p.active_slot);
+        if let Some(requested_slot) = opts.slot
+            && active_slot != Some(requested_slot)
+        {
+            let active_desc =
+                active_slot.map_or_else(|| "unknown".to_string(), |s| s.to_string());
+            return Err(format!(
+                "Cannot update DPI slot indices for non-active slot {requested_slot} (active slot is {active_desc}) without --dpi-slots; pass --dpi-slots explicitly to avoid overwriting slot {requested_slot} with the active slot's stages"
+            ));
         }
-        let inspection = service
-            .inspect(target)
-            .map_err(|err| format::format_ipc_error(&err))?;
-        let display_slot = opts.slot.or_else(|| {
-            inspection
-                .telemetry
-                .profile
-                .as_ref()
-                .and_then(|p| p.active_slot)
-        });
-        let mode = inspection.telemetry.profile.as_ref().and_then(|p| p.mode);
+        let mut stages = insp
+            .telemetry
+            .dpi
+            .as_ref()
+            .and_then(|d| d.stages.clone())
+            .ok_or_else(|| {
+                "Device does not report multi-slot DPI stages; pass --dpi-slots explicitly"
+                    .to_string()
+            })?;
+        if let Some(s) = opts.default_dpi_slot {
+            stages.default_index =
+                resolve_1based_slot_index("--default-dpi-slot", s, &stages.slots)?;
+        }
+        if let Some(s) = opts.switched_dpi_slot {
+            stages.switched_index = Some(resolve_1based_slot_index(
+                "--switched-dpi-slot",
+                s,
+                &stages.slots,
+            )?);
+        }
+        Some(stages)
+    } else {
+        None
+    };
+
+    let (save_target, resolved_slot) = if !opts.yes {
+        let insp = inspection
+            .as_ref()
+            .expect("inspection fetched when !opts.yes");
+        let display_slot = opts
+            .slot
+            .or_else(|| insp.telemetry.profile.as_ref().and_then(|p| p.active_slot));
+        let mode = insp.telemetry.profile.as_ref().and_then(|p| p.mode);
         let confirmed = confirm_onboard_save(display_slot, mode, is_terminal, reader, writer)?;
         if !confirmed {
             return Ok("Cancelled; onboard memory was not modified.\n".to_string());
         }
-        let dev_id = match &inspection.device {
+        let dev_id = match &insp.device {
             InspectedDevice::Hid(dev) => dev.id.clone(),
             InspectedDevice::NonHid(dev) => dev.id.clone(),
         };
@@ -307,7 +449,7 @@ fn run_profile_save(
     };
 
     let outcome = service
-        .save_to_onboard(&save_target, resolved_slot, None)
+        .save_to_onboard(&save_target, resolved_slot, dpi_stages.as_ref())
         .map_err(|err| format::format_ipc_error(&err))?;
     if opts.json {
         format::format_onboard_saved_json(&outcome)
@@ -426,6 +568,9 @@ fn run_with_service(
                 ProfileCommands::Save {
                     target,
                     slot,
+                    dpi_slots,
+                    default_dpi_slot,
+                    switched_dpi_slot,
                     yes,
                     json,
                 },
@@ -436,7 +581,14 @@ fn run_with_service(
             let mut writer = io::stderr();
             run_profile_save(
                 &target,
-                ProfileSaveOptions { slot, yes, json },
+                ProfileSaveOptions {
+                    slot,
+                    dpi_slots,
+                    default_dpi_slot,
+                    switched_dpi_slot,
+                    yes,
+                    json,
+                },
                 service,
                 is_terminal,
                 &mut reader,
