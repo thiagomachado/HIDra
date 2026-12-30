@@ -462,7 +462,6 @@ pub(crate) fn validate_dpi_stages(
 ///
 /// Returns `Ok(None)` when the device does not expose `0x8100` or uses an unsupported
 /// `(memory_model_id, profile_format_id)` layout.
-#[allow(dead_code)]
 pub(crate) fn read_onboard_dpi_stages(
     transport: &mut dyn HidTransport,
     device_index: u8,

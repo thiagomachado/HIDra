@@ -2,8 +2,8 @@ mod common;
 
 use hidra_core::backend::{HidTransport, TransportError};
 use hidra_core::capabilities::{
-    BatteryChargeState, BatteryLevel, DeviceCapability, DpiTelemetry, FirmwareComponent,
-    FirmwareEntityType, ProfileMode, ProfileSummary,
+    BatteryChargeState, BatteryLevel, DeviceCapability, DpiStageConfig, DpiTelemetry,
+    FirmwareComponent, FirmwareEntityType, ProfileMode, ProfileSummary,
 };
 use hidra_core::model::ProbeWarning;
 use hidra_core::vendor::logitech::inspect::inspect_hidpp_device;
@@ -70,6 +70,9 @@ fn inspects_full_mouse_via_feature_set_with_unified_battery_range_dpi_ext_rate_a
         Ok(reply(dev, 0x06, 0x00, &[0x00, 0x00, 0x01, 5])),
         Ok(reply(dev, 0x06, 0x02, &[1])),
         Ok(reply(dev, 0x06, 0x04, &[0x00, 0x01])),
+        // read_onboard_dpi_stages: resolve 0x8100, fn 0x00 (unsupported layout -> Ok(None))
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x06])),
+        Ok(reply(dev, 0x06, 0x00, &[0x00, 0x00, 0x01, 5])),
     ]);
 
     let details = inspect_hidpp_device(&mut transport, dev);
@@ -414,4 +417,232 @@ fn parses_remaining_variants_deduplicates_lighting_and_caps_counts() {
         details.warnings,
         vec![ProbeWarning::ProtocolError("bus glitch".into())]
     );
+}
+
+fn crc16_ccitt(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn build_v5_sector(
+    size: usize,
+    default_idx: u8,
+    switched_idx: u8,
+    slots: [u16; 5],
+    corrupt_crc: bool,
+) -> Vec<u8> {
+    let mut sector = vec![0x00u8; size];
+    sector[0x00] = 1; // 1000 Hz
+    sector[0x01] = default_idx;
+    sector[0x02] = switched_idx;
+    for (i, dpi) in slots.iter().enumerate() {
+        let offset = 0x03 + i * 2;
+        sector[offset..offset + 2].copy_from_slice(&dpi.to_le_bytes());
+    }
+    let crc = crc16_ccitt(&sector[..size - 2]);
+    let written_crc = if corrupt_crc { crc ^ 0x00FF } else { crc };
+    sector[size - 2..].copy_from_slice(&written_crc.to_be_bytes());
+    sector
+}
+
+#[test]
+fn test_inspect_populates_dpi_stages_and_0x1b04_controls() {
+    let dev = 0x01;
+    let feat_set_idx = 0x01;
+    let dpi_idx = 0x02;
+    let onboard_idx = 0x03;
+    let buttons_idx = 0x04;
+    let sector_size = 32usize;
+    let sector = build_v5_sector(sector_size, 1, 0, [400, 800, 1600, 3200, 0], false);
+    let [sz_hi, sz_lo] = (sector_size as u16).to_be_bytes();
+
+    let mut responses = vec![
+        // IRoot(0x0001) -> feature set idx 1
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[feat_set_idx])),
+        // IFeatureSet.getCount() -> 4 features
+        Ok(reply(dev, feat_set_idx, 0x00, &[4])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x00, 0x01])), // idx 1
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x22, 0x01])), // idx 2
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x81, 0x00])), // idx 3
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x1B, 0x04])), // idx 4
+        // 0x2201 AdjustableDPI: range 100..=32000 step 50, current 800, default 800
+        Ok(reply(
+            dev,
+            dpi_idx,
+            0x01,
+            &[0x00, 0x00, 0x64, 0xE0, 0x32, 0x7D, 0x00],
+        )),
+        Ok(reply(dev, dpi_idx, 0x02, &[0x00, 0x03, 0x20, 0x03, 0x20])),
+        // 0x8100 OnboardProfiles (inspect_onboard_profiles)
+        Ok(reply(
+            dev,
+            onboard_idx,
+            0x00,
+            &[0x01, 0x05, 0x01, 1, 0x00, 0x00, 0x00, sz_hi, sz_lo],
+        )),
+        Ok(reply(dev, onboard_idx, 0x02, &[1])), // Onboard mode
+        Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])), // slot 1
+        // read_onboard_dpi_stages: resolve 0x8100, desc, mode, active slot, sector chunks
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[onboard_idx])),
+        Ok(reply(
+            dev,
+            onboard_idx,
+            0x00,
+            &[0x01, 0x05, 0x01, 1, 0x00, 0x00, 0x00, sz_hi, sz_lo],
+        )),
+        Ok(reply(dev, onboard_idx, 0x02, &[1])),
+        Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])),
+    ];
+    for chunk in sector.chunks(16) {
+        responses.push(Ok(reply(dev, onboard_idx, 0x05, chunk)));
+    }
+    // 0x1B04 SpecialKeysMSEButtons: count = 3, CIDs: 0x0050 (left), 0x00FD (dpi-switch), 0x00FE (dpi-up)
+    responses.push(Ok(reply(dev, buttons_idx, 0x00, &[3])));
+    responses.push(Ok(reply(dev, buttons_idx, 0x01, &[0x00, 0x50])));
+    responses.push(Ok(reply(dev, buttons_idx, 0x01, &[0x00, 0xFD])));
+    responses.push(Ok(reply(dev, buttons_idx, 0x01, &[0x00, 0xFE])));
+
+    let mut transport = MockTransport::new(responses);
+    let details = inspect_hidpp_device(&mut transport, dev);
+
+    let dpi = details.telemetry.dpi.expect("expected dpi telemetry");
+    assert_eq!(
+        dpi.stages,
+        Some(DpiStageConfig {
+            slots: vec![Some(400), Some(800), Some(1600), Some(3200), None],
+            default_index: 1,
+            switched_index: Some(0),
+            has_cycle_control: true,
+            has_shift_control: true,
+        })
+    );
+    assert!(details.warnings.is_empty());
+}
+
+#[test]
+fn test_inspect_leaves_stages_none_for_unsupported_onboard_layout() {
+    let dev = 0x01;
+    let feat_set_idx = 0x01;
+    let dpi_idx = 0x02;
+    let onboard_idx = 0x03;
+
+    let mut transport = MockTransport::new(vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[feat_set_idx])),
+        Ok(reply(dev, feat_set_idx, 0x00, &[3])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x00, 0x01])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x22, 0x01])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x81, 0x00])),
+        // 0x2201 AdjustableDPI
+        Ok(reply(
+            dev,
+            dpi_idx,
+            0x01,
+            &[0x00, 0x00, 0x64, 0xE0, 0x32, 0x7D, 0x00],
+        )),
+        Ok(reply(dev, dpi_idx, 0x02, &[0x00, 0x03, 0x20, 0x03, 0x20])),
+        // 0x8100 OnboardProfiles: unknown (memory_model_id=0x09, profile_format_id=0x99)
+        Ok(reply(
+            dev,
+            onboard_idx,
+            0x00,
+            &[0x09, 0x99, 0x01, 2, 0x00, 0x00, 0x00, 0x00, 0x20],
+        )),
+        Ok(reply(dev, onboard_idx, 0x02, &[1])),
+        Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])),
+        // read_onboard_dpi_stages: resolve 0x8100, desc (unknown layout -> Ok(None))
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[onboard_idx])),
+        Ok(reply(
+            dev,
+            onboard_idx,
+            0x00,
+            &[0x09, 0x99, 0x01, 2, 0x00, 0x00, 0x00, 0x00, 0x20],
+        )),
+    ]);
+
+    let details = inspect_hidpp_device(&mut transport, dev);
+
+    let dpi = details.telemetry.dpi.expect("expected dpi telemetry");
+    assert_eq!(dpi.stages, None);
+    assert!(details.warnings.is_empty());
+}
+
+#[test]
+fn test_inspect_records_warning_and_continues_on_stage_crc_error() {
+    let dev = 0x01;
+    let feat_set_idx = 0x01;
+    let dpi_idx = 0x02;
+    let onboard_idx = 0x03;
+    let sector_size = 32usize;
+    let sector = build_v5_sector(sector_size, 0, 0, [400, 800, 1600, 3200, 0], true);
+    let [sz_hi, sz_lo] = (sector_size as u16).to_be_bytes();
+
+    let mut responses = vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[feat_set_idx])),
+        Ok(reply(dev, feat_set_idx, 0x00, &[5])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x00, 0x01])), // idx 1
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x22, 0x01])), // idx 2
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x81, 0x00])), // idx 3
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x1B, 0x04])), // idx 4
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x71])), // idx 5
+        // 0x2201 AdjustableDPI
+        Ok(reply(
+            dev,
+            dpi_idx,
+            0x01,
+            &[0x00, 0x00, 0x64, 0xE0, 0x32, 0x7D, 0x00],
+        )),
+        Ok(reply(dev, dpi_idx, 0x02, &[0x00, 0x03, 0x20, 0x03, 0x20])),
+        // 0x8100 OnboardProfiles
+        Ok(reply(
+            dev,
+            onboard_idx,
+            0x00,
+            &[0x01, 0x05, 0x01, 1, 0x00, 0x00, 0x00, sz_hi, sz_lo],
+        )),
+        Ok(reply(dev, onboard_idx, 0x02, &[1])),
+        Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])),
+        // read_onboard_dpi_stages: resolve 0x8100, desc, mode, active slot, corrupted sector
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[onboard_idx])),
+        Ok(reply(
+            dev,
+            onboard_idx,
+            0x00,
+            &[0x01, 0x05, 0x01, 1, 0x00, 0x00, 0x00, sz_hi, sz_lo],
+        )),
+        Ok(reply(dev, onboard_idx, 0x02, &[1])),
+        Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])),
+    ];
+    for chunk in sector.chunks(16) {
+        responses.push(Ok(reply(dev, onboard_idx, 0x05, chunk)));
+    }
+
+    let mut transport = MockTransport::new(responses);
+    let details = inspect_hidpp_device(&mut transport, dev);
+
+    let dpi = details.telemetry.dpi.expect("expected dpi telemetry");
+    assert_eq!(dpi.stages, None);
+    assert!(
+        details
+            .warnings
+            .iter()
+            .any(|w| matches!(w, ProbeWarning::ProtocolError(msg) if msg.contains("CRC"))),
+        "expected CRC ProtocolError warning, got {:?}",
+        details.warnings
+    );
+    assert!(
+        details
+            .capabilities
+            .contains(&DeviceCapability::ButtonMapping)
+    );
+    assert!(details.capabilities.contains(&DeviceCapability::Lighting));
 }

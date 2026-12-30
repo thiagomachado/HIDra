@@ -7,7 +7,9 @@ use crate::capabilities::{
     ProfileSummary,
 };
 use crate::model::ProbeWarning;
+use crate::session::SessionError;
 use crate::vendor::logitech::hidpp::{FEATURE_IROOT, LONG_REPORT_LEN, send_and_receive_strict};
+use crate::vendor::logitech::onboard::read_onboard_dpi_stages;
 use crate::vendor::logitech::warning_from_transport_error;
 
 pub(crate) const FEATURE_ID_FEATURE_SET: u16 = 0x0001;
@@ -23,7 +25,11 @@ const FEATURE_ID_RGB_EFFECTS: u16 = 0x8071;
 pub(crate) const FEATURE_ID_ONBOARD_PROFILES: u16 = 0x8100;
 
 pub(crate) const MAX_FEATURE_SET_COUNT: u8 = 128;
+const MAX_CONTROL_COUNT: u8 = 64;
 const MAX_FW_ENTITIES: usize = 16;
+const CID_DPI_SWITCH: u16 = 0x00FD;
+const CID_DPI_UP: u16 = 0x00FE;
+const CID_DPI_DOWN: u16 = 0x00FF;
 pub(crate) const EXT_REPORT_RATES_HZ: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 const FALLBACK_FEATURE_IDS: [u16; 10] = [
     FEATURE_ID_DEVICE_FW_VERSION,
@@ -463,6 +469,36 @@ fn inspect_onboard_profiles(session: &mut QuerySession<'_>, features: &HashMap<u
     }
 }
 
+fn inspect_dpi_controls(session: &mut QuerySession<'_>, features: &HashMap<u16, u8>) -> (bool, bool) {
+    let Some(&idx) = features.get(&FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS) else {
+        return (false, false);
+    };
+    let Some(count_reply) = session.query(idx, 0x00, &[]) else {
+        return (false, false);
+    };
+
+    let count = count_reply[4].min(MAX_CONTROL_COUNT);
+    let mut has_cycle_control = false;
+    let mut has_shift_control = false;
+
+    for ctrl_idx in 0..count {
+        let Some(reply) = session.query(idx, 0x01, &[ctrl_idx]) else {
+            if session.halted {
+                return (has_cycle_control, has_shift_control);
+            }
+            continue;
+        };
+        let cid = u16::from_be_bytes([reply[4], reply[5]]);
+        if cid == CID_DPI_UP || cid == CID_DPI_DOWN {
+            has_cycle_control = true;
+        } else if cid == CID_DPI_SWITCH {
+            has_shift_control = true;
+        }
+    }
+
+    (has_cycle_control, has_shift_control)
+}
+
 /// Inspects capabilities and read-only telemetry for a single HID++ 2.0 device or slot.
 pub fn inspect_hidpp_device(
     transport: &mut dyn HidTransport,
@@ -485,6 +521,37 @@ pub fn inspect_hidpp_device(
         inspect_fn(&mut session, &features);
         if session.halted {
             return session.details;
+        }
+    }
+
+    if session.details.telemetry.dpi.is_some()
+        && features.contains_key(&FEATURE_ID_ONBOARD_PROFILES)
+    {
+        match read_onboard_dpi_stages(session.transport, session.device_index) {
+            Ok(Some(mut stages)) => {
+                let (has_cycle_control, has_shift_control) =
+                    inspect_dpi_controls(&mut session, &features);
+                if session.halted {
+                    return session.details;
+                }
+                stages.has_cycle_control = has_cycle_control;
+                stages.has_shift_control = has_shift_control;
+                if let Some(dpi) = session.details.telemetry.dpi.as_mut() {
+                    dpi.stages = Some(stages);
+                }
+            }
+            Ok(None) => {}
+            Err(SessionError::Transport(TransportError::PermissionDenied)) => {
+                push_warning(&mut session.details.warnings, ProbeWarning::PermissionDenied);
+                session.halted = true;
+                return session.details;
+            }
+            Err(err) => {
+                push_warning(
+                    &mut session.details.warnings,
+                    ProbeWarning::ProtocolError(err.to_string()),
+                );
+            }
         }
     }
 
