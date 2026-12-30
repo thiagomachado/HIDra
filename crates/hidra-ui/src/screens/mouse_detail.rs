@@ -2,7 +2,7 @@ use hidra_core::capabilities::{LightingEffect, ProfileMode, RgbColor};
 use iced::font::Weight;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Space, button, column, container, image, row, scrollable, slider, text, text_input,
+    Space, button, column, container, image, row, scrollable, slider, svg, text, text_input,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
 
@@ -1713,6 +1713,146 @@ fn dimmed_bar<'a>(ratio: f32, palette: Palette) -> Element<'a, Message> {
         .into()
 }
 
+fn zone_svg_color_and_opacity(
+    lighting: &LightingSectionView,
+    zone_index: usize,
+    display_brightness: u8,
+) -> (String, f32) {
+    const OFF_HEX: &str = "#24302C";
+    let Some(zone) = lighting.zones.get(zone_index) else {
+        return (OFF_HEX.to_owned(), 0.0);
+    };
+    if !lighting.enabled || !zone.enabled {
+        return (OFF_HEX.to_owned(), 0.85);
+    }
+    let hex = if zone.primary_color_hex.starts_with('#') {
+        zone.primary_color_hex.clone()
+    } else {
+        format!("#{}", zone.primary_color_hex)
+    };
+    let brightness = display_brightness.clamp(5, 100);
+    let opacity = (0.30 + 0.70 * (f32::from(brightness) / 100.0)).clamp(0.30, 1.0);
+    (hex, opacity)
+}
+
+fn build_mouse_preview_svg(
+    lighting: &LightingSectionView,
+    display_brightness: u8,
+    is_dark: bool,
+) -> Vec<u8> {
+    let body_fill = if is_dark { "#141B19" } else { "#E6ECEA" };
+    let body_stroke = if is_dark { "#354540" } else { "#9FB0AA" };
+    let seam_stroke = if is_dark { "#25322E" } else { "#BCCBC6" };
+    let wheel_fill = if is_dark { "#0D1211" } else { "#C9D6D2" };
+
+    let zone_count = lighting.zones.len();
+    let (z0_hex, z0_op) = zone_svg_color_and_opacity(lighting, 0, display_brightness);
+    let (z1_hex, z1_op) = zone_svg_color_and_opacity(lighting, 1, display_brightness);
+    let (z2_hex, z2_op) = zone_svg_color_and_opacity(lighting, 2, display_brightness);
+
+    let ambient_active = lighting.enabled && lighting.zones.iter().any(|z| z.enabled);
+    let ambient_hex = if ambient_active {
+        z0_hex.as_str()
+    } else {
+        "#000000"
+    };
+    let ambient_opacity = if ambient_active {
+        (0.06 + 0.16 * (f32::from(display_brightness.clamp(5, 100)) / 100.0)).clamp(0.0, 0.22)
+    } else {
+        0.0
+    };
+
+    let mut zones_svg = String::new();
+
+    // Zone 1 (scroll wheel ring)
+    if zone_count >= 1 {
+        let glow_op = if lighting.enabled && lighting.zones[0].enabled {
+            (z0_op * 0.42).clamp(0.0, 0.50)
+        } else {
+            0.0
+        };
+        if glow_op > 0.0 {
+            zones_svg.push_str(&format!(
+                r##"<rect x="148" y="45" width="24" height="44" rx="12" fill="none" stroke="{z0_hex}" stroke-width="7" stroke-opacity="{glow_op:.2}"/>"##
+            ));
+        }
+        zones_svg.push_str(&format!(
+            r##"<rect x="150" y="47" width="20" height="40" rx="10" fill="{wheel_fill}" stroke="{z0_hex}" stroke-width="3.2" stroke-opacity="{z0_op:.2}"/>"##
+        ));
+    } else {
+        zones_svg.push_str(&format!(
+            r##"<rect x="151" y="48" width="18" height="38" rx="9" fill="{wheel_fill}" stroke="{seam_stroke}" stroke-width="1.5"/>"##
+        ));
+    }
+
+    // Zone 2 (curved palm emblem arc)
+    if zone_count >= 2 {
+        let glow_op = if lighting.enabled && lighting.zones[1].enabled {
+            (z1_op * 0.36).clamp(0.0, 0.45)
+        } else {
+            0.0
+        };
+        if glow_op > 0.0 {
+            zones_svg.push_str(&format!(
+                r##"<path d="M 136 168 Q 160 154 184 168" fill="none" stroke="{z1_hex}" stroke-width="7" stroke-linecap="round" stroke-opacity="{glow_op:.2}"/>"##
+            ));
+        }
+        zones_svg.push_str(&format!(
+            r##"<path d="M 136 168 Q 160 154 184 168" fill="none" stroke="{z1_hex}" stroke-width="3.2" stroke-linecap="round" stroke-opacity="{z1_op:.2}"/>"##
+        ));
+    }
+
+    // Zone 3 (rear underglow rim)
+    if zone_count >= 3 {
+        let glow_op = if lighting.enabled && lighting.zones[2].enabled {
+            (z2_op * 0.38).clamp(0.0, 0.45)
+        } else {
+            0.0
+        };
+        if glow_op > 0.0 {
+            zones_svg.push_str(&format!(
+                r##"<path d="M 124 202 Q 160 220 196 202" fill="none" stroke="{z2_hex}" stroke-width="7" stroke-linecap="round" stroke-opacity="{glow_op:.2}"/>"##
+            ));
+        }
+        zones_svg.push_str(&format!(
+            r##"<path d="M 124 202 Q 160 220 196 202" fill="none" stroke="{z2_hex}" stroke-width="3" stroke-linecap="round" stroke-opacity="{z2_op:.2}"/>"##
+        ));
+    }
+
+    // Extra zones (4+) shown as clean side accents along the lower shell
+    if zone_count >= 4 {
+        for idx in 3..zone_count.min(6) {
+            let (hex, op) = zone_svg_color_and_opacity(lighting, idx, display_brightness);
+            let y = 128 + ((idx - 3) * 18) as u32;
+            zones_svg.push_str(&format!(
+                r##"<line x1="100" y1="{y}" x2="100" y2="{}" stroke="{hex}" stroke-width="2.5" stroke-linecap="round" stroke-opacity="{op:.2}"/>"##,
+                y + 10
+            ));
+            zones_svg.push_str(&format!(
+                r##"<line x1="220" y1="{y}" x2="220" y2="{}" stroke="{hex}" stroke-width="2.5" stroke-linecap="round" stroke-opacity="{op:.2}"/>"##,
+                y + 10
+            ));
+        }
+    }
+
+    let doc = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240">
+  <defs>
+    <radialGradient id="ambient" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="{ambient_hex}" stop-opacity="{ambient_opacity:.2}"/>
+      <stop offset="100%" stop-color="{ambient_hex}" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="160" cy="122" rx="145" ry="112" fill="url(#ambient)"/>
+  <path d="M 160 26 C 118 26 96 60 96 112 C 96 174 118 214 160 214 C 202 214 224 174 224 112 C 224 60 202 26 160 26 Z" fill="{body_fill}" stroke="{body_stroke}" stroke-width="1.8"/>
+  <path d="M 160 26 L 160 94" stroke="{seam_stroke}" stroke-width="1.4"/>
+  <path d="M 97 95 Q 160 104 223 95" fill="none" stroke="{seam_stroke}" stroke-width="1.4"/>
+  {zones_svg}
+</svg>"##
+    );
+    doc.into_bytes()
+}
+
 fn lighting_preview_card<'a>(
     lighting: &LightingSectionView,
     active_effect: LightingEffect,
@@ -1720,56 +1860,27 @@ fn lighting_preview_card<'a>(
     display_brightness: u8,
     palette: Palette,
 ) -> Element<'a, Message> {
-    let zone0 = lighting.zones.first();
-    let zone1 = lighting.zones.get(1);
+    let is_dark = palette.bg.r < 0.5;
+    let svg_bytes = build_mouse_preview_svg(lighting, display_brightness, is_dark);
+    let preview_svg = svg::Svg::new(svg::Handle::from_memory(svg_bytes))
+        .width(Length::Fill)
+        .height(Length::Fixed(184.0))
+        .content_fit(ContentFit::Contain);
 
-    let z0_on = lighting.enabled && zone0.is_some_and(|z| z.enabled);
-    let z0_color = zone0
-        .map(|z| rgb_to_iced_color(hex_to_rgb(&z.primary_color_hex), display_brightness))
-        .unwrap_or_else(|| Color::from_rgb8(0x24, 0x30, 0x2C));
-
-    let z1_on = if let Some(z1) = zone1 {
-        lighting.enabled && z1.enabled
+    let zone_count = lighting.zones.len();
+    let zone_label = if zone_count == 1 {
+        "1 zone".to_owned()
     } else {
-        z0_on
+        format!("{zone_count} zones")
     };
-    let z1_color = zone1
-        .map(|z| rgb_to_iced_color(hex_to_rgb(&z.primary_color_hex), display_brightness))
-        .unwrap_or(z0_color);
-
-    let scroll_led = container(Space::new().width(10).height(24))
-        .style(lighting_zone_badge_style(palette, z0_color, z0_on));
-
-    let emblem_led = container(Space::new().width(22).height(10))
-        .style(lighting_zone_badge_style(palette, z1_color, z1_on));
-
-    let mouse_silhouette = container(
-        column![
-            Space::new().height(16),
-            scroll_led,
-            Space::new().height(34),
-            emblem_led,
-            Space::new().height(18),
-        ]
-        .align_x(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .width(Length::Fixed(74.0))
-    .height(Length::Fixed(112.0))
-    .style(move |_theme| container::Style {
-        background: Some(palette.surface_2.into()),
-        border: Border {
-            color: palette.border,
-            width: 1.0,
-            radius: 36.0.into(),
-        },
-        ..container::Style::default()
-    });
 
     let left_caption = if lighting.enabled {
-        format!("{} · {active_hex}", lighting_effect_label(active_effect))
+        format!(
+            "{} · {active_hex} · {zone_label}",
+            lighting_effect_label(active_effect)
+        )
     } else {
-        "Lighting off · Maximum battery saving".to_owned()
+        format!("Lighting off · {zone_label}")
     };
 
     let right_caption = if lighting.enabled {
@@ -1780,9 +1891,9 @@ fn lighting_preview_card<'a>(
 
     container(
         column![
-            container(mouse_silhouette)
+            container(preview_svg)
                 .width(Length::Fill)
-                .padding(Padding::from([20, 0]))
+                .padding(Padding::from([12, 24]))
                 .center_x(Length::Fill),
             horizontal_rule(palette.border),
             row![
