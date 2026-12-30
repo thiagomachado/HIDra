@@ -10,7 +10,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(test)]
 use hidra_core::backend::{HidBackend, NonHidBackend};
 use hidra_core::backup::{BackupStore, FsBackupStore, RestoreSource};
-use hidra_core::capabilities::{DpiStageConfig, InspectedDevice, ProfileMode};
+use hidra_core::capabilities::{
+    DeviceCapability, DpiStageConfig, InspectedDevice, LightingEffect, LightingTelemetry,
+    ProfileMode, RgbColor,
+};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::session::{BackupListReport, ConfigChange, RestoreReport, resolve_button_spec};
 #[cfg(test)]
@@ -72,6 +75,11 @@ enum Commands {
     Button {
         #[command(subcommand)]
         command: ButtonCommands,
+    },
+    #[command(about = "Configure device lighting")]
+    Lighting {
+        #[command(subcommand)]
+        command: LightingCommands,
     },
     #[command(about = "Manage saved configuration backups")]
     Config {
@@ -202,6 +210,112 @@ enum ButtonCommands {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliLightingEffect {
+    Static,
+    Breathing,
+    Wave,
+    Spectrum,
+    Reactive,
+}
+
+impl From<CliLightingEffect> for LightingEffect {
+    fn from(effect: CliLightingEffect) -> Self {
+        match effect {
+            CliLightingEffect::Static => LightingEffect::Static,
+            CliLightingEffect::Breathing => LightingEffect::Breathing,
+            CliLightingEffect::Wave => LightingEffect::Wave,
+            CliLightingEffect::Spectrum => LightingEffect::Spectrum,
+            CliLightingEffect::Reactive => LightingEffect::Reactive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliToggle {
+    On,
+    Off,
+}
+
+impl CliToggle {
+    fn is_enabled(self) -> bool {
+        matches!(self, CliToggle::On)
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum LightingCommands {
+    #[command(about = "Show current device lighting state")]
+    Get {
+        #[arg(help = "Device ID, device path, or path:slot")]
+        target: String,
+        #[arg(long, help = "Output lighting state as JSON")]
+        json: bool,
+    },
+    #[command(about = "Turn device lighting on")]
+    On {
+        #[arg(help = "Device ID, device path, or path:slot")]
+        target: String,
+        #[arg(long, help = "Output commit report as JSON")]
+        json: bool,
+    },
+    #[command(about = "Turn device lighting off")]
+    Off {
+        #[arg(help = "Device ID, device path, or path:slot")]
+        target: String,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Target zone index (defaults to all zones)"
+        )]
+        zone: Option<u8>,
+        #[arg(long, help = "Output commit report as JSON")]
+        json: bool,
+    },
+    #[command(about = "Configure lighting effect, color, brightness, and speed")]
+    Set {
+        #[arg(help = "Device ID, device path, or path:slot")]
+        target: String,
+        #[arg(long, value_enum, help = "Lighting effect")]
+        effect: CliLightingEffect,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Target zone index (defaults to all zones)"
+        )]
+        zone: Option<u8>,
+        #[arg(long, value_name = "HEX", help = "Primary RGB color as #RRGGBB")]
+        color: Option<String>,
+        #[arg(long, value_name = "HEX", help = "Secondary RGB color as #RRGGBB")]
+        secondary_color: Option<String>,
+        #[arg(
+            long,
+            value_name = "PCT",
+            value_parser = clap::value_parser!(u8).range(5..=100),
+            help = "Brightness percentage (5-100)"
+        )]
+        brightness: Option<u8>,
+        #[arg(
+            long,
+            value_name = "PCT",
+            value_parser = clap::value_parser!(u8).range(10..=100),
+            help = "Animation speed percentage (10-100)"
+        )]
+        speed: Option<u8>,
+        #[arg(long, help = "Output commit report as JSON")]
+        json: bool,
+    },
+    #[command(about = "Enable or disable lighting sleep on idle")]
+    SleepOnIdle {
+        #[arg(help = "Device ID, device path, or path:slot")]
+        target: String,
+        #[arg(value_enum, help = "Turn sleep on idle on or off")]
+        state: CliToggle,
+        #[arg(long, help = "Output commit report as JSON")]
+        json: bool,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum ConfigCommands {
     #[command(about = "List saved configuration backups for a device")]
@@ -241,10 +355,40 @@ fn command_requires_backup_store(command: &Commands) -> bool {
             | Commands::Button {
                 command: ButtonCommands::List { .. }
             }
+            | Commands::Lighting {
+                command: LightingCommands::Get { .. }
+            }
             | Commands::Profile {
                 command: ProfileCommands::Save { .. }
             }
     )
+}
+
+fn require_lighting_capability(
+    service: &dyn HidraService,
+    target: &str,
+) -> Result<(String, Option<LightingTelemetry>), String> {
+    let inspection = service
+        .inspect(target)
+        .map_err(|err| format::format_ipc_error(&err))?;
+    let device_id = match inspection.device {
+        InspectedDevice::Hid(dev) => dev.id,
+        InspectedDevice::NonHid(dev) => dev.id,
+    };
+    if !inspection
+        .capabilities
+        .contains(&DeviceCapability::Lighting)
+    {
+        return Err(format!(
+            "Device '{device_id}' does not support lighting configuration"
+        ));
+    }
+    Ok((device_id, inspection.telemetry.lighting))
+}
+
+fn parse_hex_color_flag(flag: &str, raw: &str) -> Result<RgbColor, String> {
+    RgbColor::from_hex(raw)
+        .ok_or_else(|| format!("Invalid hex color '{raw}' for {flag}; expected #RRGGBB"))
 }
 
 const HOST_MODE_SAVE_NOTE: &str = "Note: Device is currently in Host mode. Saving writes current runtime settings to onboard flash, which will take effect after switching back to Onboard mode.";
@@ -637,6 +781,148 @@ fn run_with_service(
             run_commit_command(
                 &button_report.device_id,
                 &[ConfigChange::ResetButton { source_cid }],
+                json,
+                service,
+                backup_store,
+            )
+        }
+        Commands::Lighting {
+            command: LightingCommands::Get { target, json },
+        } => {
+            let (device_id, lighting) = require_lighting_capability(service, &target)?;
+            let lighting = lighting.ok_or_else(|| {
+                format!("Device '{device_id}' did not report lighting telemetry")
+            })?;
+            if json {
+                format::format_lighting_report_json(&device_id, &lighting)
+                    .map_err(|err| format!("Failed to serialize lighting report as JSON: {err}"))
+            } else {
+                Ok(format::format_lighting_report(&device_id, &lighting))
+            }
+        }
+        Commands::Lighting {
+            command: LightingCommands::On { target, json },
+        } => {
+            let (device_id, lighting) = require_lighting_capability(service, &target)?;
+            let (effect, primary_color, secondary_color, brightness, speed) = lighting
+                .as_ref()
+                .and_then(|l| l.states.first())
+                .filter(|s| s.effect != LightingEffect::Off)
+                .map(|s| {
+                    (
+                        s.effect,
+                        s.primary_color,
+                        s.secondary_color,
+                        s.brightness,
+                        s.speed,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let fallback = lighting
+                        .as_ref()
+                        .and_then(|l| l.zones.first())
+                        .and_then(|z| {
+                            z.supported_effects
+                                .iter()
+                                .copied()
+                                .find(|e| *e != LightingEffect::Off)
+                        })
+                        .unwrap_or(LightingEffect::Static);
+                    (fallback, None, None, None, None)
+                });
+            run_commit_command(
+                &device_id,
+                &[ConfigChange::SetLighting {
+                    zone_index: None,
+                    enabled: true,
+                    effect,
+                    primary_color,
+                    secondary_color,
+                    brightness,
+                    speed,
+                }],
+                json,
+                service,
+                backup_store,
+            )
+        }
+        Commands::Lighting {
+            command:
+                LightingCommands::Off {
+                    target,
+                    zone,
+                    json,
+                },
+        } => {
+            let (device_id, _lighting) = require_lighting_capability(service, &target)?;
+            run_commit_command(
+                &device_id,
+                &[ConfigChange::SetLighting {
+                    zone_index: zone,
+                    enabled: false,
+                    effect: LightingEffect::Off,
+                    primary_color: None,
+                    secondary_color: None,
+                    brightness: None,
+                    speed: None,
+                }],
+                json,
+                service,
+                backup_store,
+            )
+        }
+        Commands::Lighting {
+            command:
+                LightingCommands::Set {
+                    target,
+                    effect,
+                    zone,
+                    color,
+                    secondary_color,
+                    brightness,
+                    speed,
+                    json,
+                },
+        } => {
+            let primary_color = color
+                .as_deref()
+                .map(|raw| parse_hex_color_flag("--color", raw))
+                .transpose()?;
+            let secondary_color = secondary_color
+                .as_deref()
+                .map(|raw| parse_hex_color_flag("--secondary-color", raw))
+                .transpose()?;
+            let (device_id, _lighting) = require_lighting_capability(service, &target)?;
+            run_commit_command(
+                &device_id,
+                &[ConfigChange::SetLighting {
+                    zone_index: zone,
+                    enabled: true,
+                    effect: effect.into(),
+                    primary_color,
+                    secondary_color,
+                    brightness,
+                    speed,
+                }],
+                json,
+                service,
+                backup_store,
+            )
+        }
+        Commands::Lighting {
+            command:
+                LightingCommands::SleepOnIdle {
+                    target,
+                    state,
+                    json,
+                },
+        } => {
+            let (device_id, _lighting) = require_lighting_capability(service, &target)?;
+            run_commit_command(
+                &device_id,
+                &[ConfigChange::SetLightingSleepOnIdle {
+                    enabled: state.is_enabled(),
+                }],
                 json,
                 service,
                 backup_store,

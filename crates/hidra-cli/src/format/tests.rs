@@ -299,6 +299,7 @@ fn formats_full_hid_inspection_text_and_json() {
                 name: None,
                 mode: Some(ProfileMode::Onboard),
             }),
+            lighting: None,
         },
         warnings: vec![],
     };
