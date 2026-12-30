@@ -1120,6 +1120,7 @@ fn test_cli_list_persists_updated_device_config_in_client() {
             category_override: None,
             last_model: Some("PRO X SUPERLIGHT".to_string()),
             last_manufacturer: Some("Logitech".to_string()),
+            last_lighting: None,
             last_seen_at: "2026-01-01T00:00:00.000Z".to_string(),
         },
     );

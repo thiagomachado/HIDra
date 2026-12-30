@@ -1887,11 +1887,179 @@ async fn run_discovery() -> Result<DiscoveryResult, String> {
     }
 }
 
+fn apply_set_lighting_to_telemetry(
+    lighting: &mut hidra_core::capabilities::LightingTelemetry,
+    change: &ConfigChange,
+) {
+    let ConfigChange::SetLighting {
+        zone_index,
+        enabled,
+        effect,
+        primary_color,
+        secondary_color,
+        brightness,
+        speed,
+    } = change
+    else {
+        return;
+    };
+    for state in &mut lighting.states {
+        if let Some(target_idx) = *zone_index
+            && state.index != target_idx
+        {
+            continue;
+        }
+        state.enabled = *enabled;
+        state.effect = if *enabled {
+            *effect
+        } else {
+            hidra_core::capabilities::LightingEffect::Off
+        };
+        if primary_color.is_some() {
+            state.primary_color = *primary_color;
+        }
+        if secondary_color.is_some() {
+            state.secondary_color = *secondary_color;
+        }
+        if brightness.is_some() {
+            state.brightness = *brightness;
+        }
+        if speed.is_some() {
+            state.speed = *speed;
+        }
+    }
+    lighting.enabled = lighting.states.iter().any(|s| s.enabled);
+}
+
+fn persist_last_lighting(
+    device_id: &str,
+    change: &ConfigChange,
+    base_lighting: Option<&hidra_core::capabilities::LightingTelemetry>,
+) {
+    let ConfigChange::SetLighting { enabled, .. } = change else {
+        return;
+    };
+    let Ok(store) = FsDeviceConfigStore::open_default() else {
+        return;
+    };
+    let Ok(Some(mut cfg)) = store.load() else {
+        return;
+    };
+    let Some(entry) = cfg.devices.get_mut(device_id) else {
+        return;
+    };
+    let mut lighting = entry
+        .last_lighting
+        .clone()
+        .or_else(|| base_lighting.cloned())
+        .unwrap_or(hidra_core::capabilities::LightingTelemetry {
+            enabled: *enabled,
+            zones: Vec::new(),
+            states: Vec::new(),
+            sleep_on_idle_supported: false,
+            sleep_on_idle_enabled: None,
+            onboard_supported: false,
+        });
+    if lighting.states.is_empty()
+        && let Some(base) = base_lighting
+    {
+        lighting.zones = base.zones.clone();
+        lighting.states = base.states.clone();
+    }
+    apply_set_lighting_to_telemetry(&mut lighting, change);
+    entry.last_lighting = Some(lighting);
+    let _ = store.save(&cfg);
+}
+
+fn restore_saved_lighting_once(
+    service: &dyn HidraService,
+    device_id: &str,
+    inspection: &mut hidra_core::capabilities::DeviceInspection,
+) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static RESTORED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let restored = RESTORED.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_restore = restored
+        .lock()
+        .map(|mut set| set.insert(device_id.to_owned()))
+        .unwrap_or(false);
+    if !should_restore {
+        return;
+    }
+
+    if !inspection
+        .capabilities
+        .contains(&DeviceCapability::Lighting)
+    {
+        return;
+    }
+    let Some(refreshed_lighting) = inspection.telemetry.lighting.as_mut() else {
+        return;
+    };
+    let is_write_only = refreshed_lighting
+        .states
+        .iter()
+        .all(|s| s.primary_color.is_none() && s.brightness.is_none() && s.speed.is_none());
+    if !is_write_only {
+        return;
+    }
+
+    let Ok(store) = FsDeviceConfigStore::open_default() else {
+        return;
+    };
+    let Ok(Some(cfg)) = store.load() else {
+        return;
+    };
+    let Some(saved) = cfg
+        .devices
+        .get(device_id)
+        .and_then(|e| e.last_lighting.as_ref())
+    else {
+        return;
+    };
+    if saved.states.is_empty() {
+        return;
+    }
+
+    let changes: Vec<ConfigChange> = saved
+        .states
+        .iter()
+        .map(|s| ConfigChange::SetLighting {
+            zone_index: Some(s.index),
+            enabled: s.enabled,
+            effect: s.effect,
+            primary_color: s.primary_color,
+            secondary_color: s.secondary_color,
+            brightness: s.brightness,
+            speed: s.speed,
+        })
+        .collect();
+
+    if let Ok(backup_store) = FsBackupStore::open_default()
+        && hidra_ipc::commit_device_changes(service, &backup_store, device_id, &changes).is_ok()
+    {
+        for refreshed_state in &mut refreshed_lighting.states {
+            if let Some(saved_state) = saved
+                .states
+                .iter()
+                .find(|s| s.index == refreshed_state.index)
+            {
+                *refreshed_state = saved_state.clone();
+            }
+        }
+        refreshed_lighting.enabled = refreshed_lighting.states.iter().any(|s| s.enabled);
+    }
+}
+
 async fn run_inspection(device_id: String, request_id: u64) -> Message {
     let target = device_id.clone();
     let result = match tokio::task::spawn_blocking(move || {
         let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
-        inspect_via_service(service.as_ref(), &target).map(Box::new)
+        let mut inspection = inspect_via_service(service.as_ref(), &target)?;
+        restore_saved_lighting_once(service.as_ref(), &target, &mut inspection);
+        Ok(Box::new(inspection))
     })
     .await
     {
@@ -1912,7 +2080,9 @@ async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChan
             .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
         let backup_store = FsBackupStore::open_default()
             .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
-        apply_change_via_service(service.as_ref(), &backup_store, &target, &change)
+        let res = apply_change_via_service(service.as_ref(), &backup_store, &target, &change)?;
+        persist_last_lighting(&target, &change, res.inspection.telemetry.lighting.as_ref());
+        Ok(res)
     })
     .await
     {
@@ -2574,6 +2744,7 @@ mod tests {
                 category_override: None,
                 last_model: Some("PRO X SUPERLIGHT".to_string()),
                 last_manufacturer: Some("Logitech".to_string()),
+                last_lighting: None,
                 last_seen_at: "2026-01-01T00:00:00.000Z".to_string(),
             },
         );

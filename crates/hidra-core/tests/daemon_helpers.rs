@@ -366,6 +366,7 @@ fn test_memory_device_config_store_tracks_dirty_writes() {
             category_override: None,
             last_model: Some("PRO X SUPERLIGHT".to_string()),
             last_manufacturer: Some("Logitech".to_string()),
+            last_lighting: None,
             last_seen_at: "2026-12-21T12:00:00.000Z".to_string(),
         },
     );

@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capabilities::LightingTelemetry;
 use crate::model::DeviceType;
 
 pub use fs::FsDeviceConfigStore;
@@ -33,6 +34,9 @@ pub struct DeviceConfigEntry {
     pub category_override: Option<DeviceType>,
     pub last_model: Option<String>,
     pub last_manufacturer: Option<String>,
+    /// Last lighting state applied locally (used to restore write-only lighting devices on startup).
+    #[serde(default)]
+    pub last_lighting: Option<LightingTelemetry>,
     /// UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
     pub last_seen_at: String,
 }
@@ -53,6 +57,7 @@ impl DeviceConfigEntry {
             && self.category_override == other.category_override
             && self.last_model == other.last_model
             && self.last_manufacturer == other.last_manufacturer
+            && self.last_lighting == other.last_lighting
     }
 }
 
