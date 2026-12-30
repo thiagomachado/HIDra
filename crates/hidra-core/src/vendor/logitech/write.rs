@@ -682,15 +682,20 @@ pub(crate) fn apply_hidpp_changes(
 
     if let Some(features) = lighting_features {
         if !lighting_changes.is_empty() {
-            let current =
-                inspect_lighting(transport, device_index, &features)?.unwrap_or(LightingTelemetry {
-                    enabled: true,
-                    zones: Vec::new(),
-                    states: Vec::new(),
-                    sleep_on_idle_supported: false,
-                    sleep_on_idle_enabled: None,
-                    onboard_supported: false,
-                });
+            let needs_inspect = lighting_changes.iter().any(|req| req.zone_index.is_none());
+            let current = if needs_inspect {
+                inspect_lighting(transport, device_index, &features)?
+            } else {
+                None
+            }
+            .unwrap_or(LightingTelemetry {
+                enabled: true,
+                zones: Vec::new(),
+                states: Vec::new(),
+                sleep_on_idle_supported: false,
+                sleep_on_idle_enabled: None,
+                onboard_supported: false,
+            });
             for req in &lighting_changes {
                 apply_lighting(transport, device_index, &features, &current, req)?;
             }

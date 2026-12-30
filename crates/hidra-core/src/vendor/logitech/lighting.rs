@@ -241,7 +241,9 @@ pub(crate) fn inspect_lighting(
     let _ = &mut sleep_on_idle_supported;
     let mut sleep_on_idle_enabled = None;
 
-    if let Some(feat_idx) = idx_8071 {
+    if let Some(feat_idx) = idx_8071
+        && idx_8081.is_none()
+    {
         // Real 0x8071 ver=3 enumeration (verified on G705):
         // fn=0x00 [cluster, effect_idx] -> [cluster, effect_idx, eff_id_hi, eff_id_lo, ...].
         for cluster_idx in 0..MAX_CLUSTERS {
@@ -283,7 +285,7 @@ pub(crate) fn inspect_lighting(
                 index: c,
                 name: format!("Zone {}", c + 1),
                 supported_effects: cluster_effects,
-                supports_per_zone_color: idx_8081.is_some(),
+                supports_per_zone_color: false,
             });
             states.push(state);
         }
@@ -756,7 +758,7 @@ mod tests {
 
         assert!(!telemetry.onboard_supported);
         assert!(!telemetry.sleep_on_idle_supported);
-        assert_eq!(telemetry.sleep_on_idle_enabled, Some(false));
+        assert_eq!(telemetry.sleep_on_idle_enabled, None);
         assert_eq!(telemetry.zones.len(), 3);
         assert_eq!(telemetry.states.len(), 3);
         assert!(telemetry.zones.iter().all(|z| z.supports_per_zone_color));
