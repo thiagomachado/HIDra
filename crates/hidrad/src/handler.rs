@@ -3,11 +3,12 @@
 use std::sync::Mutex;
 
 use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
-use hidra_core::vendor::VendorRegistry;
+use hidra_core::vendor::{EventSubscription, VendorRegistry};
 use hidra_core::{
     MemoryBackupStore, MemoryDeviceConfigStore, capture_device_snapshot_with,
     discover_devices_with_config, inspect_device_with, list_device_buttons_with,
-    restore_device_snapshot_with, run_device_changes_with, save_device_onboard_profile_with,
+    open_device_event_stream_with, restore_device_snapshot_with, run_device_changes_with,
+    save_device_onboard_profile_with,
 };
 use hidra_ipc::{
     ApplyChangesOutcome, IpcError, IpcRequest, IpcResponse, OnboardSavedOutcome, PROTOCOL_VERSION,
@@ -25,7 +26,8 @@ pub fn required_action(payload: &RequestPayload) -> Option<PolkitAction> {
         RequestPayload::Discover { .. }
         | RequestPayload::Inspect { .. }
         | RequestPayload::ListButtons { .. }
-        | RequestPayload::CaptureSnapshot { .. } => Some(PolkitAction::Read),
+        | RequestPayload::CaptureSnapshot { .. }
+        | RequestPayload::SubscribeEvents { .. } => Some(PolkitAction::Read),
         RequestPayload::ApplyChanges { .. }
         | RequestPayload::RestoreSnapshot { .. }
         | RequestPayload::SaveToOnboard { .. } => Some(PolkitAction::Configure),
@@ -234,7 +236,53 @@ impl<A: Authorizer> DaemonHandler<A> {
                     notes: report.notes,
                 }))
             }
+            RequestPayload::SubscribeEvents { .. } => Err(IpcError::Internal(
+                "SubscribeEvents must be handled in streaming mode".to_string(),
+            )),
         })
+    }
+
+    /// Validates, authorizes, and opens a standalone event stream without holding the
+    /// hardware mutex across subsequent event reads.
+    pub fn open_event_stream(
+        &self,
+        peer: &PeerCredentials,
+        request: IpcRequest,
+    ) -> Result<EventSubscription, Box<IpcResponse>> {
+        let err_response = |err: IpcError| {
+            Box::new(IpcResponse {
+                protocol_version: PROTOCOL_VERSION,
+                result: Err(err),
+            })
+        };
+        if request.protocol_version != PROTOCOL_VERSION {
+            return Err(err_response(IpcError::IncompatibleProtocol {
+                server_version: PROTOCOL_VERSION,
+                client_version: request.protocol_version,
+            }));
+        }
+        let target = match &request.payload {
+            RequestPayload::SubscribeEvents { target } => target.clone(),
+            _ => {
+                return Err(err_response(IpcError::Internal(
+                    "expected SubscribeEvents payload".to_string(),
+                )));
+            }
+        };
+        if let Err(err) = self.authorizer.authorize(peer, PolkitAction::Read) {
+            return Err(err_response(err.into()));
+        }
+        let state = self
+            .hardware
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .with_backends(|hid, non_hid, registry| {
+                Ok(open_device_event_stream_with(
+                    &target, hid, non_hid, registry,
+                )?)
+            })
+            .map_err(err_response)
     }
 }
 

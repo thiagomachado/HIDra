@@ -10,7 +10,7 @@ use crate::model::{
     DeviceProtocol, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
 };
 use crate::session::{ButtonInfo, ConfigChange, SessionError};
-use crate::vendor::{VendorDriver, VendorOnboardSave, VendorSessionSnapshot};
+use crate::vendor::{DeviceEventStream, VendorDriver, VendorOnboardSave, VendorSessionSnapshot};
 
 /// USB Vendor ID for Logitech devices.
 pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
@@ -247,5 +247,20 @@ impl VendorDriver for LogitechDriver {
             slot: saved.slot,
             notes: saved.notes,
         })
+    }
+
+    fn open_event_stream(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Result<Box<dyn DeviceEventStream>, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let transport = backend.open(&device.path)?;
+        Ok(Box::new(onboard::HidppEventStream::open(
+            transport,
+            device_index,
+            &device.id,
+        )?))
     }
 }

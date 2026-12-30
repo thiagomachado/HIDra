@@ -1,8 +1,9 @@
-use crate::backend::HidTransport;
-use crate::capabilities::DpiStageConfig;
+use crate::backend::{HidTransport, TransportError};
+use crate::capabilities::{DeviceEvent, DpiStageConfig};
 use crate::session::SessionError;
+use crate::vendor::DeviceEventStream;
 use crate::vendor::logitech::hidpp::{
-    FEATURE_IROOT, HidppCallError, format_hidpp2_error, send_and_receive_checked,
+    FEATURE_IROOT, HidppCallError, REPORT_LONG, format_hidpp2_error, send_and_receive_checked,
 };
 use crate::vendor::logitech::inspect::{
     EXT_REPORT_RATES_HZ, FEATURE_ID_ADJUSTABLE_DPI, FEATURE_ID_EXT_REPORT_RATE,
@@ -744,6 +745,77 @@ pub(crate) fn save_hidpp_onboard_profile(
     }
 
     Ok(OnboardSaveResult { slot, notes })
+}
+
+/// Parses an unsolicited HID++ 2.0 `0x8100` (`OnboardProfiles`) DPI stage change event.
+///
+/// Matches long reports (`0x11`) matching `expected_device_index`, `onboard_feature_index`,
+/// event ID `1` (upper nibble), and software ID `0` (lower nibble): `0x10`.
+pub(crate) fn parse_hidpp_dpi_event(
+    report: &[u8],
+    expected_device_index: u8,
+    onboard_feature_index: u8,
+) -> Option<DeviceEvent> {
+    if report.len() < 5
+        || report[0] != REPORT_LONG
+        || report[1] != expected_device_index
+        || report[2] != onboard_feature_index
+        || report[3] != 0x10
+    {
+        return None;
+    }
+    Some(DeviceEvent::DpiStageChanged {
+        slot_index: report[4],
+    })
+}
+
+/// Read-only event stream listening for HID++ 2.0 `0x8100` DPI stage notifications.
+pub(crate) struct HidppEventStream {
+    transport: Box<dyn HidTransport>,
+    device_index: u8,
+    onboard_feature_index: u8,
+}
+
+impl HidppEventStream {
+    pub(crate) fn open(
+        mut transport: Box<dyn HidTransport>,
+        device_index: u8,
+        device_id: &str,
+    ) -> Result<Self, SessionError> {
+        let Some(onboard_feature_index) = resolve_feature_index(
+            transport.as_mut(),
+            device_index,
+            FEATURE_ID_ONBOARD_PROFILES,
+        )?
+        else {
+            return Err(SessionError::UnsupportedDevice {
+                id: device_id.to_string(),
+            });
+        };
+        Ok(Self {
+            transport,
+            device_index,
+            onboard_feature_index,
+        })
+    }
+}
+
+impl DeviceEventStream for HidppEventStream {
+    fn next_event(&mut self, timeout_ms: i32) -> Result<Option<DeviceEvent>, SessionError> {
+        let mut buf = [0u8; 64];
+        match self.transport.read_timeout(&mut buf, timeout_ms) {
+            Ok(len) => {
+                let slice = &buf[..len.min(buf.len())];
+                Ok(parse_hidpp_dpi_event(
+                    slice,
+                    self.device_index,
+                    self.onboard_feature_index,
+                ))
+            }
+            Err(TransportError::Timeout) => Ok(None),
+            Err(err) => Err(SessionError::Transport(err)),
+        }
+    }
 }
 
 #[cfg(test)]
