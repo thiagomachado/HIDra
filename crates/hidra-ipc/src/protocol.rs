@@ -2,8 +2,8 @@ use std::io::{Read, Write};
 
 use hidra_core::backend::DiscoveryError;
 use hidra_core::{
-    ButtonListReport, ConfigChange, DeviceConfigFile, DeviceInspection, DeviceSnapshot,
-    DiscoveryResult, DpiStageConfig, InspectError, SessionError,
+    ButtonListReport, ConfigChange, DeviceConfigFile, DeviceEvent, DeviceInspection,
+    DeviceSnapshot, DiscoveryResult, DpiStageConfig, InspectError, SessionError,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,16 @@ pub enum RequestPayload {
         #[serde(default)]
         dpi_stages: Option<DpiStageConfig>,
     },
+    SubscribeEvents {
+        target: String,
+    },
+}
+
+/// Server-pushed event envelope streamed after [`ResponsePayload::Subscribed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcEvent {
+    pub protocol_version: u32,
+    pub event: DeviceEvent,
 }
 
 /// Top-level response envelope returned from `hidrad` to a client.
@@ -85,6 +95,9 @@ pub enum ResponsePayload {
     ApplyChanges(ApplyChangesOutcome),
     RestoreSnapshot(RestoreSnapshotOutcome),
     OnboardSaved(OnboardSavedOutcome),
+    Subscribed {
+        device_id: String,
+    },
 }
 
 /// Summary returned after committing configuration changes through [`crate::HidraService`].

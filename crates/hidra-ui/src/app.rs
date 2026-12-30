@@ -2,7 +2,9 @@ use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied}
 use crate::mouse_detail_model::can_disable_dpi_slot;
 use crate::theme::ThemeMode;
 use hidra_core::backup::{BackupStore, FsBackupStore};
-use hidra_core::capabilities::{DeviceCapability, DeviceInspection, DpiStageConfig, ProfileMode};
+use hidra_core::capabilities::{
+    DeviceCapability, DeviceEvent, DeviceInspection, DpiStageConfig, ProfileMode,
+};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
 use hidra_core::session::{ConfigChange, ONBOARD_RUNTIME_NOTE};
@@ -132,6 +134,10 @@ pub enum Message {
         device_id: String,
         request_id: u64,
         result: Result<OnboardSavedOutcome, String>,
+    },
+    DeviceEventReceived {
+        device_id: String,
+        event: DeviceEvent,
     },
     DismissFeedback,
 }
@@ -921,6 +927,48 @@ impl AppState {
                 }
                 (true, None)
             }
+            Message::DeviceEventReceived { device_id, event } => {
+                let ActiveScreen::MouseDetail {
+                    device_id: active_id,
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if *active_id != device_id {
+                    return (false, None);
+                }
+                match event {
+                    DeviceEvent::DpiStageChanged { slot_index } => {
+                        let idx = usize::from(slot_index);
+                        let slot_dpi = {
+                            let stages = edit.dpi_stages_draft.as_ref().or_else(|| {
+                                data.telemetry.dpi.as_ref().and_then(|d| d.stages.as_ref())
+                            });
+                            let Some(stages) = stages else {
+                                return (false, None);
+                            };
+                            if idx >= stages.slots.len() {
+                                return (false, None);
+                            }
+                            stages.slots.get(idx).copied().flatten()
+                        };
+                        let mut changed = edit.selected_dpi_slot != idx;
+                        edit.selected_dpi_slot = idx;
+                        if edit.dpi_draft.is_none()
+                            && let Some(new_dpi) = slot_dpi
+                            && let Some(dpi) = data.telemetry.dpi.as_mut()
+                            && dpi.current != new_dpi
+                        {
+                            dpi.current = new_dpi;
+                            changed = true;
+                        }
+                        (changed, None)
+                    }
+                }
+            }
             Message::DismissFeedback => {
                 let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen else {
                     return (false, None);
@@ -1015,10 +1063,73 @@ impl AppState {
         }
     }
 
-    /// Subscribes to window resize events for responsive grid column updates.
+    /// Subscribes to window resize events and live device events when viewing a multi-slot mouse.
     pub fn subscription(&self) -> iced::Subscription<Message> {
-        iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width))
+        let resize =
+            iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width));
+        #[cfg(target_os = "linux")]
+        if let ActiveScreen::MouseDetail {
+            device_id,
+            inspection: InspectionState::Loaded(data),
+            ..
+        } = &self.screen
+            && data
+                .telemetry
+                .dpi
+                .as_ref()
+                .and_then(|d| d.stages.as_ref())
+                .is_some()
+        {
+            let events = iced::Subscription::run_with(device_id.clone(), device_events_stream);
+            return iced::Subscription::batch([resize, events]);
+        }
+        resize
     }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::ptr_arg)] // Required by `iced::Subscription::run_with::<String, _>`.
+fn device_events_stream(device_id: &String) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let device_id = device_id.clone();
+    iced::stream::channel(
+        16,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let direct = std::env::var("HIDRA_DIRECT").ok().is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            if direct {
+                return;
+            }
+            let socket_path = std::env::var("HIDRA_SOCKET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| hidra_ipc::DEFAULT_SOCKET_PATH.to_string());
+            let target = device_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let client =
+                    hidra_ipc::UnixSocketClient::new(std::path::PathBuf::from(socket_path));
+                let Ok(mut stream) = client.subscribe_events(&target) else {
+                    return;
+                };
+                while let Ok(event) = stream.read_event() {
+                    if output
+                        .try_send(Message::DeviceEventReceived {
+                            device_id: target.clone(),
+                            event,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .await;
+        },
+    )
 }
 
 fn discover_via_service(
@@ -2704,6 +2815,45 @@ mod tests {
             assert_eq!(edit.selected_dpi_slot, 2);
         } else {
             panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_device_event_received_updates_selected_slot_and_current_dpi_without_dirtying() {
+        let mut state = loaded_multi_slot_detail_state();
+
+        // Matching device event updates selected slot and current DPI without dirtying draft.
+        assert!(state.apply_message(Message::DeviceEventReceived {
+            device_id: "mouse:1".to_owned(),
+            event: DeviceEvent::DpiStageChanged { slot_index: 2 },
+        }));
+        match &state.screen {
+            ActiveScreen::MouseDetail {
+                inspection: InspectionState::Loaded(data),
+                edit,
+                ..
+            } => {
+                assert_eq!(edit.selected_dpi_slot, 2);
+                assert_eq!(data.telemetry.dpi.as_ref().map(|d| d.current), Some(1600));
+                assert!(!edit.dpi_stages_dirty);
+                assert!(!edit.has_unsaved_onboard_changes);
+            }
+            _ => panic!("expected MouseDetail loaded state"),
+        }
+
+        // Ignore mismatched device ID.
+        assert!(!state.apply_message(Message::DeviceEventReceived {
+            device_id: "mouse:other".to_owned(),
+            event: DeviceEvent::DpiStageChanged { slot_index: 0 },
+        }));
+
+        // Ignore out-of-range slot index.
+        assert!(!state.apply_message(Message::DeviceEventReceived {
+            device_id: "mouse:1".to_owned(),
+            event: DeviceEvent::DpiStageChanged { slot_index: 99 },
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.selected_dpi_slot, 2);
         }
     }
 

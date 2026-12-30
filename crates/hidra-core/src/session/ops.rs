@@ -303,3 +303,18 @@ pub fn save_device_onboard_profile_with(
         notes: saved.notes,
     })
 }
+
+/// Opens an independent read-only event stream for unsolicited notifications from `target`.
+pub fn open_device_event_stream_with(
+    target: &str,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+    registry: &VendorRegistry,
+) -> Result<crate::vendor::EventSubscription, SessionError> {
+    let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
+    let stream = registry.open_event_stream(&entry.device, &entry.group, hid_backend)?;
+    Ok(crate::vendor::EventSubscription {
+        device_id: entry.device.id,
+        stream,
+    })
+}

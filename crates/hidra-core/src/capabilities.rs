@@ -95,6 +95,13 @@ pub struct DpiStageConfig {
     pub has_shift_control: bool,
 }
 
+/// Unsolicited event emitted by a connected device in real time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceEvent {
+    /// Active onboard DPI stage index (0-based) changed on the device.
+    DpiStageChanged { slot_index: u8 },
+}
+
 /// Active and default sensor DPI telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DpiTelemetry {

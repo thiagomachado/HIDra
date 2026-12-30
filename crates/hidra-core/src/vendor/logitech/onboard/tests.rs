@@ -1290,3 +1290,73 @@ fn test_read_onboard_dpi_stages_host_mode_zero_slot_returns_none_for_multi_profi
         .expect("read_onboard_dpi_stages should not error when active slot is 0 in Host mode");
     assert!(stages.is_none());
 }
+
+#[test]
+fn test_parse_hidpp_dpi_event_matches_real_g705_frame_and_rejects_noise() {
+    use crate::capabilities::DeviceEvent;
+
+    // Exact frame captured on G705: 11 01 0b 10 04 00 ...
+    let mut frame = [0u8; 20];
+    frame[0] = 0x11;
+    frame[1] = 0x01;
+    frame[2] = 0x0B;
+    frame[3] = 0x10;
+    frame[4] = 0x04;
+    assert_eq!(
+        parse_hidpp_dpi_event(&frame, 0x01, 0x0B),
+        Some(DeviceEvent::DpiStageChanged { slot_index: 4 })
+    );
+
+    // Reject wrong report ID (short report 0x10)
+    let mut bad = frame;
+    bad[0] = 0x10;
+    assert_eq!(parse_hidpp_dpi_event(&bad, 0x01, 0x0B), None);
+
+    // Reject wrong device index
+    assert_eq!(parse_hidpp_dpi_event(&frame, 0x02, 0x0B), None);
+
+    // Reject wrong feature index
+    assert_eq!(parse_hidpp_dpi_event(&frame, 0x01, 0x0C), None);
+
+    // Reject non-event software ID (0x11) or different event ID (0x00)
+    let mut bad_sw = frame;
+    bad_sw[3] = 0x11;
+    assert_eq!(parse_hidpp_dpi_event(&bad_sw, 0x01, 0x0B), None);
+    let mut bad_ev = frame;
+    bad_ev[3] = 0x00;
+    assert_eq!(parse_hidpp_dpi_event(&bad_ev, 0x01, 0x0B), None);
+
+    // Reject truncated frame
+    assert_eq!(parse_hidpp_dpi_event(&frame[..4], 0x01, 0x0B), None);
+}
+
+#[test]
+fn test_hidpp_event_stream_ignores_timeouts_and_unrelated_reports() {
+    use crate::capabilities::DeviceEvent;
+    use crate::vendor::DeviceEventStream;
+
+    let mut dpi_event = [0u8; 20];
+    dpi_event[0] = 0x11;
+    dpi_event[1] = DEV_IDX;
+    dpi_event[2] = ONBOARD_IDX;
+    dpi_event[3] = 0x10;
+    dpi_event[4] = 0x02;
+
+    let noise = [0x01u8, 0x02, 0x03, 0x04];
+    let responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Err(TransportError::Timeout),
+        Ok(noise.to_vec()),
+        Ok(dpi_event.to_vec()),
+    ];
+    let transport = Box::new(MockTransport::new(responses));
+    let mut stream = HidppEventStream::open(transport, DEV_IDX, "mouse:1")
+        .expect("event stream should resolve 0x8100 index");
+
+    assert_eq!(stream.next_event(50).unwrap(), None);
+    assert_eq!(stream.next_event(50).unwrap(), None);
+    assert_eq!(
+        stream.next_event(50).unwrap(),
+        Some(DeviceEvent::DpiStageChanged { slot_index: 2 })
+    );
+}
