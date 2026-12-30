@@ -400,3 +400,102 @@ fn test_save_onboard_rejects_unsupported_extended_polling_rate_without_writing()
         "must not emit any 0x8100 write frames for unsupported 2000 Hz rate"
     );
 }
+
+#[test]
+fn test_save_onboard_profile_format_0x05_with_255_byte_sector_tail_aligned_read() {
+    let sector_size = 255usize;
+    let mut original_sector = build_sample_sector(sector_size, 2, 2);
+    // Put a recognizable marker near the end of the sector (simulating UTF-16LE profile name).
+    let marker = b"P\0R\0O\0F\0";
+    original_sector[0x00A0..0x00A0 + marker.len()].copy_from_slice(marker);
+    let orig_crc = crc16_ccitt(&original_sector[..sector_size - 2]);
+    original_sector[sector_size - 2..].copy_from_slice(&orig_crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            PROFILE_FORMAT_ID_V5,
+            0x01,
+            1,
+            sector_size as u16,
+        )),
+        Ok(reply(ONBOARD_IDX, 0x02, &[1])),
+        Ok(reply(ONBOARD_IDX, 0x04, &1u16.to_be_bytes())),
+        Ok(feature_lookup_reply(DPI_IDX)),
+        // current DPI = 3200 (0x0C80)
+        Ok(reply(DPI_IDX, 0x02, &[0x00, 0x0C, 0x80, 0x03, 0x20])),
+        Ok(feature_lookup_reply(EXT_RATE_IDX)),
+        // index 3 -> 1000 Hz
+        Ok(reply(EXT_RATE_IDX, 0x01, &[3])),
+    ];
+    // 15 aligned 16-byte reads: offsets 0x00, 0x10, ..., 0xE0 (240 bytes)
+    for chunk_idx in 0..15 {
+        let start = chunk_idx * 16;
+        responses.push(Ok(reply(
+            ONBOARD_IDX,
+            0x05,
+            &original_sector[start..start + 16],
+        )));
+    }
+    // Final tail-aligned read at offset 255 - 16 = 239 (0x00EF)
+    responses.push(Ok(reply(
+        ONBOARD_IDX,
+        0x05,
+        &original_sector[sector_size - 16..sector_size],
+    )));
+    // Write sequence: fn 0x06, 16 chunks of fn 0x07, fn 0x08
+    responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+    for _ in 0..16 {
+        responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    }
+    responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+
+    let mut transport = MockTransport::new(responses);
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX).expect("save format 0x05");
+    assert_eq!(result.slot, 1);
+    assert!(result.notes.is_empty());
+
+    // Confirm the final fn 0x05 read used tail offset 0x00EF (239), never 0x00F0 (240).
+    let read_offsets: Vec<u16> = transport
+        .written
+        .iter()
+        .filter(|f| f[2] == ONBOARD_IDX && (f[3] >> 4) == 0x05)
+        .map(|f| u16::from_be_bytes([f[6], f[7]]))
+        .collect();
+    assert_eq!(read_offsets.len(), 16);
+    assert_eq!(*read_offsets.last().unwrap(), 0x00EF);
+
+    // Verify memoryAddrWrite length is 255 bytes.
+    let addr_write = transport
+        .written
+        .iter()
+        .find(|f| f[2] == ONBOARD_IDX && (f[3] >> 4) == 0x06)
+        .expect("memoryAddrWrite frame");
+    assert_eq!(u16::from_be_bytes([addr_write[8], addr_write[9]]), 255);
+
+    // Reconstruct the written 255-byte sector and verify patched fields + CRC + preserved bytes.
+    let mut written_sector = Vec::new();
+    for frame in transport
+        .written
+        .iter()
+        .filter(|f| f[2] == ONBOARD_IDX && (f[3] >> 4) == 0x07)
+    {
+        written_sector.extend_from_slice(&frame[4..20]);
+    }
+    written_sector.truncate(sector_size);
+
+    let mut expected = original_sector.clone();
+    expected[PROFILE_OFFSET_REPORT_RATE] = 1; // 1000 Hz -> 1 ms
+    let active_dpi_offset = PROFILE_OFFSET_DPI_SLOTS + 2 * 2;
+    expected[active_dpi_offset..active_dpi_offset + 2].copy_from_slice(&3200u16.to_le_bytes());
+    let expected_crc = crc16_ccitt(&expected[..sector_size - 2]);
+    expected[sector_size - 2..].copy_from_slice(&expected_crc.to_be_bytes());
+
+    assert_eq!(written_sector, expected);
+    assert_eq!(
+        &written_sector[0x00A0..0x00A0 + marker.len()],
+        marker,
+        "untouched profile name bytes must be preserved"
+    );
+}
