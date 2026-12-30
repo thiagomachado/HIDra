@@ -9,12 +9,25 @@ use crate::capabilities::{InspectError, LightingEffect, ProfileMode, RgbColor};
 /// Typed configuration mutation queued on a `ConfigSession`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigChange {
-    SetDpi { dpi: u16 },
-    SetPollingRate { hz: u16 },
-    SwitchProfileSlot { slot: u8 },
-    SetProfileMode { mode: ProfileMode },
-    RemapButton { source_cid: u16, target_cid: u16 },
-    ResetButton { source_cid: u16 },
+    SetDpi {
+        dpi: u16,
+    },
+    SetPollingRate {
+        hz: u16,
+    },
+    SwitchProfileSlot {
+        slot: u8,
+    },
+    SetProfileMode {
+        mode: ProfileMode,
+    },
+    RemapButton {
+        source_cid: u16,
+        target_cid: u16,
+    },
+    ResetButton {
+        source_cid: u16,
+    },
     SetLighting {
         zone_index: Option<u8>,
         enabled: bool,

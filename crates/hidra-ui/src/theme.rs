@@ -891,7 +891,8 @@ mod tests {
         let theme = mode.iced_theme();
         let jade = hex(0x10B981);
 
-        let swatch_selected = swatch_button_style(palette, jade, true)(&theme, button::Status::Active);
+        let swatch_selected =
+            swatch_button_style(palette, jade, true)(&theme, button::Status::Active);
         assert_eq!(swatch_selected.background, Some(jade.into()));
         assert_eq!(swatch_selected.border.color, palette.text_primary);
         assert_eq!(swatch_selected.border.width, 2.0);

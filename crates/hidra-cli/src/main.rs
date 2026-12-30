@@ -790,9 +790,8 @@ fn run_with_service(
             command: LightingCommands::Get { target, json },
         } => {
             let (device_id, lighting) = require_lighting_capability(service, &target)?;
-            let lighting = lighting.ok_or_else(|| {
-                format!("Device '{device_id}' did not report lighting telemetry")
-            })?;
+            let lighting = lighting
+                .ok_or_else(|| format!("Device '{device_id}' did not report lighting telemetry"))?;
             if json {
                 format::format_lighting_report_json(&device_id, &lighting)
                     .map_err(|err| format!("Failed to serialize lighting report as JSON: {err}"))
@@ -847,12 +846,7 @@ fn run_with_service(
             )
         }
         Commands::Lighting {
-            command:
-                LightingCommands::Off {
-                    target,
-                    zone,
-                    json,
-                },
+            command: LightingCommands::Off { target, zone, json },
         } => {
             let (device_id, _lighting) = require_lighting_capability(service, &target)?;
             run_commit_command(

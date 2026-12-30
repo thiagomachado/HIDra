@@ -837,7 +837,9 @@ fn apply_changes_handles_set_lighting_and_sleep_on_idle_separately() {
         .written
         .iter()
         .filter(|pkt| {
-            pkt[2] != FEATURE_IROOT && ((pkt[2] == 0x09 && (pkt[3] >> 4) >= 0x06) || (pkt[2] == 0x0A && (pkt[3] >> 4) == 0x03))
+            pkt[2] != FEATURE_IROOT
+                && ((pkt[2] == 0x09 && (pkt[3] >> 4) >= 0x06)
+                    || (pkt[2] == 0x0A && (pkt[3] >> 4) == 0x03))
         })
         .map(|pkt| (pkt[2], pkt[3] >> 4))
         .collect();

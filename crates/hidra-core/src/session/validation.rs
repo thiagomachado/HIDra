@@ -250,7 +250,9 @@ pub(super) fn validate_change(
             if let Some(idx) = zone_index {
                 let Some(info) = lighting else {
                     return Err(SessionError::ValidationFailed {
-                        reason: format!("lighting zone {idx} is unavailable: no lighting telemetry"),
+                        reason: format!(
+                            "lighting zone {idx} is unavailable: no lighting telemetry"
+                        ),
                     });
                 };
                 let Some(zone) = info.zones.iter().find(|z| z.index == *idx) else {

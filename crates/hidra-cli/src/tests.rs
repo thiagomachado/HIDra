@@ -2087,13 +2087,25 @@ fn test_format_inspection_renders_and_omits_lighting_summary() {
     let with_lighting = MockLightingService::with_lighting();
     let inspection = with_lighting.inspect(&with_lighting.device_id).unwrap();
     let text = format::format_inspection(&inspection);
-    assert!(text.contains("Lighting:"), "expected Lighting: section, got:\n{text}");
+    assert!(
+        text.contains("Lighting:"),
+        "expected Lighting: section, got:\n{text}"
+    );
     assert!(text.contains("#10B981"), "expected hex color, got:\n{text}");
-    assert!(text.contains("Static"), "expected effect name, got:\n{text}");
+    assert!(
+        text.contains("Static"),
+        "expected effect name, got:\n{text}"
+    );
     assert!(text.contains("80%"), "expected brightness, got:\n{text}");
     assert!(text.contains("50%"), "expected speed, got:\n{text}");
-    assert!(text.to_ascii_lowercase().contains("sleep"), "expected sleep-on-idle, got:\n{text}");
-    assert!(text.to_ascii_lowercase().contains("onboard"), "expected onboard support, got:\n{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("sleep"),
+        "expected sleep-on-idle, got:\n{text}"
+    );
+    assert!(
+        text.to_ascii_lowercase().contains("onboard"),
+        "expected onboard support, got:\n{text}"
+    );
 
     let json = format::format_inspection_json(&inspection).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();

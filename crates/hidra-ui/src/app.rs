@@ -1235,10 +1235,9 @@ impl AppState {
                             next_inspection.telemetry.lighting.as_mut(),
                         ) {
                             for refreshed_state in &mut refreshed.states {
-                                let is_write_only_default =
-                                    refreshed_state.primary_color.is_none()
-                                        && refreshed_state.brightness.is_none()
-                                        && refreshed_state.speed.is_none();
+                                let is_write_only_default = refreshed_state.primary_color.is_none()
+                                    && refreshed_state.brightness.is_none()
+                                    && refreshed_state.speed.is_none();
                                 if is_write_only_default
                                     && let Some(opt_state) = optimistic
                                         .states
@@ -4181,10 +4180,8 @@ mod tests {
         use hidra_core::capabilities::{LightingEffect, RgbColor};
 
         // Only Off and Static are supported; PelagicCurrent prefers Wave.
-        let mut state = loaded_lighting_detail_state(vec![
-            LightingEffect::Off,
-            LightingEffect::Static,
-        ]);
+        let mut state =
+            loaded_lighting_detail_state(vec![LightingEffect::Off, LightingEffect::Static]);
 
         let (applied, pending) =
             state.apply_message_inner(Message::ApplyLightingPreset(LightingPreset::PelagicCurrent));
@@ -4215,10 +4212,8 @@ mod tests {
         use crate::mouse_detail_model::DetailTab;
         use hidra_core::capabilities::LightingEffect;
 
-        let mut state = loaded_lighting_detail_state(vec![
-            LightingEffect::Off,
-            LightingEffect::Static,
-        ]);
+        let mut state =
+            loaded_lighting_detail_state(vec![LightingEffect::Off, LightingEffect::Static]);
         assert!(state.apply_message(Message::SelectDetailTab(DetailTab::Lighting)));
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
             assert_eq!(edit.active_tab, DetailTab::Lighting);
