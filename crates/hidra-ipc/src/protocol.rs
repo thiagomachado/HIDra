@@ -25,6 +25,7 @@ pub struct IpcRequest {
 }
 
 /// Operation payload inside an [`IpcRequest`].
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestPayload {
     Ping,
