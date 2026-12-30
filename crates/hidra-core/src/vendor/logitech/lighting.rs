@@ -238,6 +238,7 @@ pub(crate) fn inspect_lighting(
     let mut states: Vec<LightingZoneState> = Vec::new();
     let mut global_8071_effects: Vec<LightingEffect> = Vec::new();
     let mut sleep_on_idle_supported = false;
+    let _ = &mut sleep_on_idle_supported;
     let mut sleep_on_idle_enabled = None;
 
     if let Some(feat_idx) = idx_8071 {
@@ -287,7 +288,9 @@ pub(crate) fn inspect_lighting(
             states.push(state);
         }
 
-        // Probe real power-save timeout (verified on G705: fn=0x07 [] -> 00 00 00 ff ff 01 2c, 300s).
+        // Probe power-save timeout (verified on G705: fn=0x07 [] -> 00 00 00 ff ff 01 2c, 300s).
+        // Write frame for 0x8071 ver=3 power-save is not verified yet, so keep
+        // `sleep_on_idle_supported = false` until the write payload is confirmed on hardware.
         if let Some(ps_reply) = probe_optional(
             transport,
             device_index,
@@ -297,21 +300,8 @@ pub(crate) fn inspect_lighting(
         )? {
             let timeout_secs = u16::from_be_bytes([ps_reply[9], ps_reply[10]]);
             if timeout_secs > 0 {
-                sleep_on_idle_supported = true;
                 sleep_on_idle_enabled = Some(ps_reply[4] != 0);
             }
-        }
-        if !sleep_on_idle_supported
-            && let Some(sleep_reply) = probe_optional(
-                transport,
-                device_index,
-                feat_idx,
-                FN_8071_SLEEP_ON_IDLE,
-                &[0x00],
-            )?
-        {
-            sleep_on_idle_supported = true;
-            sleep_on_idle_enabled = Some(sleep_reply[4] != 0);
         }
     }
 
@@ -353,28 +343,25 @@ pub(crate) fn inspect_lighting(
             }
         }
 
+        // Hardware animated effect writes on 0x8071 ver=3 (Breathing 0x000a / Spectrum 0x0015)
+        // are not yet verified on G705 (fn=0x01/0x02 return ERR 0x05; fn=0x03 returns ERR 0x02).
+        // Expose only verified writable effects (Off + Static via 0x8081) on 0x8081 zones so
+        // the UI never shows broken buttons.
         for zone_id in present_8081_zones {
             if let Some(existing) = zones.iter_mut().find(|z| z.index == zone_id) {
                 existing.supports_per_zone_color = true;
-                push_unique_effect(&mut existing.supported_effects, LightingEffect::Off);
-                push_unique_effect(&mut existing.supported_effects, LightingEffect::Static);
-                for &effect in &global_8071_effects {
-                    push_unique_effect(&mut existing.supported_effects, effect);
-                }
+                existing.supported_effects = vec![LightingEffect::Off, LightingEffect::Static];
             } else if zones.len() < MAX_ZONES {
-                let mut supported_effects = vec![LightingEffect::Off, LightingEffect::Static];
-                for &effect in &global_8071_effects {
-                    push_unique_effect(&mut supported_effects, effect);
-                }
                 zones.push(LightingZoneInfo {
                     index: zone_id,
                     name: format!("Zone {}", zone_id + 1),
-                    supported_effects,
+                    supported_effects: vec![LightingEffect::Off, LightingEffect::Static],
                     supports_per_zone_color: true,
                 });
                 states.push(default_zone_state(zone_id));
             }
         }
+        let _ = global_8071_effects;
     }
 
     let enabled = if states.is_empty() {
@@ -768,16 +755,16 @@ mod tests {
             .expect("expected lighting telemetry");
 
         assert!(!telemetry.onboard_supported);
-        assert!(telemetry.sleep_on_idle_supported);
+        assert!(!telemetry.sleep_on_idle_supported);
         assert_eq!(telemetry.sleep_on_idle_enabled, Some(false));
         assert_eq!(telemetry.zones.len(), 3);
         assert_eq!(telemetry.states.len(), 3);
         assert!(telemetry.zones.iter().all(|z| z.supports_per_zone_color));
         for z in &telemetry.zones {
-            assert!(z.supported_effects.contains(&LightingEffect::Off));
-            assert!(z.supported_effects.contains(&LightingEffect::Static));
-            assert!(z.supported_effects.contains(&LightingEffect::Breathing));
-            assert!(z.supported_effects.contains(&LightingEffect::Spectrum));
+            assert_eq!(
+                z.supported_effects,
+                vec![LightingEffect::Off, LightingEffect::Static]
+            );
         }
     }
 
