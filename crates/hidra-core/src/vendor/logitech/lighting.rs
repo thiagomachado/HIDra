@@ -315,24 +315,38 @@ pub(crate) fn inspect_lighting(
 
     if let Some(feat_idx) = idx_8081 {
         let mut present_8081_zones: Vec<u8> = Vec::new();
-        for &(zone_id, _offset) in &DEFAULT_8081_ZONES {
-            if let Some(reply) = probe_optional(
-                transport,
-                device_index,
-                feat_idx,
-                FN_8081_GET_ZONE_INFO,
-                &[0x00, zone_id, 0x00],
-            )? {
-                // On G705 (0x8081 ver=2), fn 0x00 returns `00 00 0f 00 ...` with
-                // `reply[4] == 0` for every zone query; use the probed `zone_id`
-                // when the reply succeeds with a non-zero capability byte (`reply[6]`).
-                let reported_id = if reply[4] == 0 && reply[6] != 0 {
-                    zone_id
-                } else {
-                    reply[4]
-                };
-                if (reported_id as usize) < MAX_ZONES && !present_8081_zones.contains(&reported_id) {
-                    present_8081_zones.push(reported_id);
+        // On 0x8081 ver=2 (e.g. G705), `fn 0x00` with empty params returns
+        // `00 00 0f 00 ...`, where byte `reply[6]` is non-zero.
+        if let Some(reply) = probe_optional(
+            transport,
+            device_index,
+            feat_idx,
+            FN_8081_GET_ZONE_INFO,
+            &[],
+        )? && reply[6] != 0
+        {
+            for &(zone_id, _offset) in &DEFAULT_8081_ZONES {
+                present_8081_zones.push(zone_id);
+            }
+        } else {
+            for &(zone_id, _offset) in &DEFAULT_8081_ZONES {
+                if let Some(reply) = probe_optional(
+                    transport,
+                    device_index,
+                    feat_idx,
+                    FN_8081_GET_ZONE_INFO,
+                    &[0x00, zone_id, 0x00],
+                )? {
+                    let reported_id = if reply[4] == 0 && reply[6] != 0 {
+                        zone_id
+                    } else {
+                        reply[4]
+                    };
+                    if (reported_id as usize) < MAX_ZONES
+                        && !present_8081_zones.contains(&reported_id)
+                    {
+                        present_8081_zones.push(reported_id);
+                    }
                 }
             }
         }
