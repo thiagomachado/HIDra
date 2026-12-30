@@ -66,6 +66,7 @@ pub struct DetailEditState {
     pub dpi_stages_draft: Option<DpiStageConfig>,
     pub dpi_stages_dirty: bool,
     pub selected_dpi_slot: usize,
+    pub skip_unsaved_on_next_apply: bool,
     pub feedback: Option<ActionFeedback>,
     pub previous_inspection: Option<Box<DeviceInspection>>,
 }
@@ -361,13 +362,11 @@ impl AppState {
                 *inspection = match result {
                     Ok(data) => {
                         if !edit.dpi_stages_dirty {
+                            let current_dpi = data.telemetry.dpi.as_ref().map(|d| d.current);
                             let stages = data.telemetry.dpi.as_ref().and_then(|d| d.stages.clone());
                             edit.selected_dpi_slot = stages
                                 .as_ref()
-                                .map(|s| {
-                                    let idx = usize::from(s.default_index);
-                                    if idx < s.slots.len() { idx } else { 0 }
-                                })
+                                .map(|s| resolve_selected_dpi_slot(s, current_dpi))
                                 .unwrap_or(0);
                             edit.dpi_stages_draft = stages;
                         }
@@ -451,25 +450,37 @@ impl AppState {
                 (pending.is_some(), pending)
             }
             Message::SelectDpiSlot(idx) => {
-                let ActiveScreen::MouseDetail {
-                    inspection: InspectionState::Loaded(_),
-                    edit,
-                    ..
-                } = &mut self.screen
-                else {
-                    return (false, None);
+                let target_runtime_dpi = match &mut self.screen {
+                    ActiveScreen::MouseDetail {
+                        inspection: InspectionState::Loaded(data),
+                        edit,
+                        ..
+                    } if !edit.is_applying && !edit.is_saving_onboard => {
+                        let Some(stages) = &edit.dpi_stages_draft else {
+                            return (false, None);
+                        };
+                        let Some(slot_value) = stages.slots.get(idx).copied() else {
+                            return (false, None);
+                        };
+                        edit.selected_dpi_slot = idx;
+                        edit.dpi_draft = None;
+                        let current_dpi = data.telemetry.dpi.as_ref().map(|d| d.current);
+                        slot_value.filter(|&dpi| current_dpi != Some(dpi))
+                    }
+                    _ => return (false, None),
                 };
-                if edit.is_applying || edit.is_saving_onboard {
-                    return (false, None);
+                if let Some(dpi) = target_runtime_dpi {
+                    if let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen {
+                        edit.skip_unsaved_on_next_apply = true;
+                    }
+                    let pending = self.begin_apply_change(ConfigChange::SetDpi { dpi });
+                    if pending.is_none()
+                        && let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen
+                    {
+                        edit.skip_unsaved_on_next_apply = false;
+                    }
+                    return (true, pending);
                 }
-                let Some(stages) = &edit.dpi_stages_draft else {
-                    return (false, None);
-                };
-                if idx >= stages.slots.len() {
-                    return (false, None);
-                }
-                edit.selected_dpi_slot = idx;
-                edit.dpi_draft = None;
                 (true, None)
             }
             Message::ToggleDpiSlotEnabled(idx) => {
@@ -678,6 +689,7 @@ impl AppState {
                 }
                 edit.is_applying = false;
                 edit.dpi_draft = None;
+                let skip_unsaved = std::mem::take(&mut edit.skip_unsaved_on_next_apply);
                 let previous = edit.previous_inspection.take();
                 match result {
                     Ok(apply_result) => {
@@ -696,7 +708,9 @@ impl AppState {
                             apply_result.notes
                         };
                         *inspection = InspectionState::Loaded(apply_result.inspection);
-                        edit.has_unsaved_onboard_changes = true;
+                        if !skip_unsaved {
+                            edit.has_unsaved_onboard_changes = true;
+                        }
                         edit.feedback = if notes.is_empty() {
                             None
                         } else {
@@ -1130,6 +1144,31 @@ async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChan
         request_id,
         result,
     }
+}
+
+fn resolve_selected_dpi_slot(stages: &DpiStageConfig, current_dpi: Option<u16>) -> usize {
+    let default_idx = usize::from(stages.default_index);
+    let fallback = if default_idx < stages.slots.len() {
+        default_idx
+    } else {
+        0
+    };
+    let Some(target) = current_dpi else {
+        return fallback;
+    };
+    if stages.slots.get(fallback).copied().flatten() == Some(target) {
+        return fallback;
+    }
+    if let Some(switched_idx) = stages.switched_index.map(usize::from)
+        && stages.slots.get(switched_idx).copied().flatten() == Some(target)
+    {
+        return switched_idx;
+    }
+    stages
+        .slots
+        .iter()
+        .position(|&slot| slot == Some(target))
+        .unwrap_or(fallback)
 }
 
 fn default_enabled_slot_dpi(data: &DeviceInspection, stages: &DpiStageConfig) -> u16 {
@@ -2582,16 +2621,44 @@ mod tests {
     fn test_select_and_edit_dpi_slot_updates_draft_and_marks_unsaved() {
         let mut state = loaded_multi_slot_detail_state();
 
-        // Select slot 2 (0-based index 1).
-        assert!(state.apply_message(Message::SelectDpiSlot(1)));
+        // Select slot 3 (0-based index 2, 1600 DPI != current 800) -> applies runtime DPI without marking unsaved.
+        let (selected, switch_pending) = state.apply_message_inner(Message::SelectDpiSlot(2));
+        assert!(selected);
+        assert_eq!(
+            switch_pending,
+            Some(PendingTask::ApplyChange {
+                device_id: "mouse:1".to_owned(),
+                request_id: 2,
+                change: ConfigChange::SetDpi { dpi: 1600 },
+            })
+        );
+        let mut refreshed = match &state.screen {
+            ActiveScreen::MouseDetail {
+                inspection: InspectionState::Loaded(data),
+                ..
+            } => data.clone(),
+            _ => panic!("expected MouseDetail loaded state"),
+        };
+        if let Some(dpi) = refreshed.telemetry.dpi.as_mut() {
+            dpi.current = 1600;
+        }
+        assert!(state.apply_message(Message::ApplyChangeFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Ok(ApplyResult {
+                inspection: refreshed,
+                notes: vec![],
+            }),
+        }));
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
-            assert_eq!(edit.selected_dpi_slot, 1);
+            assert_eq!(edit.selected_dpi_slot, 2);
             assert!(!edit.has_unsaved_onboard_changes);
+            assert!(!edit.dpi_stages_dirty);
         } else {
             panic!("expected MouseDetail screen");
         }
 
-        // Drag slider to 1200 and release -> updates draft slot[1], marks unsaved, sends live SetDpi.
+        // Drag slider to 1200 and release -> updates draft slot[2], marks unsaved, sends live SetDpi.
         assert!(state.apply_message(Message::DpiSliderChanged(1200)));
         let (released, pending) = state.apply_message_inner(Message::DpiSliderReleased);
         assert!(released);
@@ -2599,16 +2666,42 @@ mod tests {
             pending,
             Some(PendingTask::ApplyChange {
                 device_id: "mouse:1".to_owned(),
-                request_id: 2,
+                request_id: 3,
                 change: ConfigChange::SetDpi { dpi: 1200 },
             })
         );
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
             assert!(edit.has_unsaved_onboard_changes);
             assert_eq!(
-                edit.dpi_stages_draft.as_ref().and_then(|s| s.slots[1]),
+                edit.dpi_stages_draft.as_ref().and_then(|s| s.slots[2]),
                 Some(1200)
             );
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_inspection_finished_syncs_selected_dpi_slot_to_current_dpi() {
+        let mut state = loaded_multi_slot_detail_state();
+        let mut inspection = match &state.screen {
+            ActiveScreen::MouseDetail {
+                inspection: InspectionState::Loaded(data),
+                ..
+            } => data.clone(),
+            _ => panic!("expected MouseDetail loaded state"),
+        };
+        // Simulate hardware DPI Shift button switched to slot index 2 (1600 DPI).
+        if let Some(dpi) = inspection.telemetry.dpi.as_mut() {
+            dpi.current = 1600;
+        }
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(inspection),
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.selected_dpi_slot, 2);
         } else {
             panic!("expected MouseDetail screen");
         }
