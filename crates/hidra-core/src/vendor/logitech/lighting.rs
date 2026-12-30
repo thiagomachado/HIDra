@@ -268,10 +268,9 @@ pub(crate) fn inspect_lighting(
                             feat_idx,
                             FN_8071_GET_INFO,
                             &[c, effect_idx as u8, 0x00],
-                        )? {
-                            if let Some(effect) = map_effect_from_id(effect_reply[4]) {
-                                push_unique_effect(&mut supported_effects, effect);
-                            }
+                        )? && let Some(effect) = map_effect_from_id(effect_reply[4])
+                        {
+                            push_unique_effect(&mut supported_effects, effect);
                         }
                     }
                 }
@@ -444,16 +443,16 @@ pub(crate) fn apply_lighting(
     };
 
     for zone_index in zones {
-        if effective_effect == LightingEffect::Static {
-            if let Some(feat_8081) = idx_8081 {
-                let color = change.primary_color.unwrap_or(RgbColor {
-                    r: 0xFF,
-                    g: 0xFF,
-                    b: 0xFF,
-                });
-                apply_static_via_8081(transport, device_index, feat_8081, zone_index, color)?;
-                continue;
-            }
+        if effective_effect == LightingEffect::Static
+            && let Some(feat_8081) = idx_8081
+        {
+            let color = change.primary_color.unwrap_or(RgbColor {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            });
+            apply_static_via_8081(transport, device_index, feat_8081, zone_index, color)?;
+            continue;
         }
 
         if let Some(feat_8071) = idx_8071 {
@@ -532,10 +531,10 @@ pub(crate) fn restore_lighting(
         apply_lighting(transport, device_index, features, snapshot, &req)?;
     }
 
-    if snapshot.sleep_on_idle_supported {
-        if let Some(enabled) = snapshot.sleep_on_idle_enabled {
-            apply_sleep_on_idle(transport, device_index, features, enabled)?;
-        }
+    if snapshot.sleep_on_idle_supported
+        && let Some(enabled) = snapshot.sleep_on_idle_enabled
+    {
+        apply_sleep_on_idle(transport, device_index, features, enabled)?;
     }
 
     Ok(())
@@ -574,12 +573,14 @@ mod tests {
         frame
     }
 
+    type MockHandler =
+        Box<dyn FnMut(u8, u8, u8, u8, &[u8; 16]) -> Result<[u8; LONG_REPORT_LEN], TransportError>>;
+
     struct QueuedMockTransport {
         pending_reply: Option<[u8; LONG_REPORT_LEN]>,
         pending_err: Option<TransportError>,
         sent: Vec<RecordedCall>,
-        handler:
-            Box<dyn FnMut(u8, u8, u8, u8, &[u8; 16]) -> Result<[u8; LONG_REPORT_LEN], TransportError>>,
+        handler: MockHandler,
     }
 
     impl QueuedMockTransport {

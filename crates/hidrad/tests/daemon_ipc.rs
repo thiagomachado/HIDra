@@ -259,6 +259,7 @@ impl VendorDriver for MockMouseDriver {
                 active_profile_slot: Some(0),
                 profile_mode: Some(ProfileMode::Onboard),
                 buttons: vec![],
+                lighting: None,
             },
             vendor_blob: None,
         };
