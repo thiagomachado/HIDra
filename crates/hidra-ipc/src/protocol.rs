@@ -298,3 +298,233 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, Fra
     let msg = serde_json::from_slice(&buf)?;
     Ok(msg)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use hidra_core::capabilities::{
+        DeviceCapability, DeviceTelemetry, InspectedDevice, LightingEffect, LightingTelemetry,
+        LightingZoneInfo, LightingZoneState, RgbColor,
+    };
+    use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+
+    use super::*;
+
+    fn sample_hid_device() -> HidDevice {
+        HidDevice {
+            id: "046d:c08b@1-2:1".to_string(),
+            manufacturer: "Logitech".to_string(),
+            model: "G502 HERO".to_string(),
+            vendor_id: 0x046d,
+            product_id: 0xc08b,
+            protocol: DeviceProtocol::UsbHid,
+            device_type: Some(DeviceType::Mouse),
+            slot: None,
+            path: "/dev/hidraw0".to_string(),
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn test_lighting_config_changes_round_trip() {
+        let changes = vec![
+            ConfigChange::SetLighting {
+                zone_index: None,
+                enabled: true,
+                effect: LightingEffect::Static,
+                primary_color: Some(RgbColor {
+                    r: 0x10,
+                    g: 0xB9,
+                    b: 0x81,
+                }),
+                secondary_color: None,
+                brightness: Some(80),
+                speed: None,
+            },
+            ConfigChange::SetLighting {
+                zone_index: Some(1),
+                enabled: true,
+                effect: LightingEffect::Breathing,
+                primary_color: Some(RgbColor {
+                    r: 0xFF,
+                    g: 0x00,
+                    b: 0x80,
+                }),
+                secondary_color: Some(RgbColor {
+                    r: 0x00,
+                    g: 0x40,
+                    b: 0xFF,
+                }),
+                brightness: Some(60),
+                speed: Some(50),
+            },
+            ConfigChange::SetLightingSleepOnIdle { enabled: true },
+        ];
+
+        let req = IpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            payload: RequestPayload::ApplyChanges {
+                target: "046d:c08b@1-2:1".to_string(),
+                changes: changes.clone(),
+            },
+        };
+        let mut req_wire = Vec::new();
+        write_frame(&mut req_wire, &req).expect("write_frame ApplyChanges should succeed");
+        let decoded_req: IpcRequest = read_frame(&mut Cursor::new(&req_wire))
+            .expect("read_frame ApplyChanges should succeed");
+        assert_eq!(decoded_req, req);
+
+        let resp = IpcResponse {
+            protocol_version: PROTOCOL_VERSION,
+            result: Ok(ResponsePayload::ApplyChanges(ApplyChangesOutcome {
+                device_id: "046d:c08b@1-2:1".to_string(),
+                applied_changes: changes,
+                notes: vec!["lighting updated".to_string()],
+            })),
+        };
+        let mut resp_wire = Vec::new();
+        write_frame(&mut resp_wire, &resp).expect("write_frame ApplyChangesOutcome should succeed");
+        let decoded_resp: IpcResponse = read_frame(&mut Cursor::new(&resp_wire))
+            .expect("read_frame ApplyChangesOutcome should succeed");
+        assert_eq!(decoded_resp, resp);
+    }
+
+    #[test]
+    fn test_device_inspection_with_lighting_telemetry_round_trip() {
+        let lighting = LightingTelemetry {
+            enabled: true,
+            zones: vec![
+                LightingZoneInfo {
+                    index: 0,
+                    name: "primary".to_string(),
+                    supported_effects: vec![
+                        LightingEffect::Off,
+                        LightingEffect::Static,
+                        LightingEffect::Breathing,
+                    ],
+                    supports_per_zone_color: true,
+                },
+                LightingZoneInfo {
+                    index: 1,
+                    name: "logo".to_string(),
+                    supported_effects: vec![LightingEffect::Off, LightingEffect::Static],
+                    supports_per_zone_color: true,
+                },
+            ],
+            states: vec![
+                LightingZoneState {
+                    index: 0,
+                    enabled: true,
+                    effect: LightingEffect::Breathing,
+                    primary_color: Some(RgbColor {
+                        r: 0x38,
+                        g: 0xBD,
+                        b: 0xF8,
+                    }),
+                    secondary_color: None,
+                    brightness: Some(90),
+                    speed: Some(45),
+                },
+                LightingZoneState {
+                    index: 1,
+                    enabled: true,
+                    effect: LightingEffect::Static,
+                    primary_color: Some(RgbColor {
+                        r: 0xFF,
+                        g: 0xFF,
+                        b: 0xFF,
+                    }),
+                    secondary_color: None,
+                    brightness: Some(100),
+                    speed: None,
+                },
+            ],
+            sleep_on_idle_supported: true,
+            sleep_on_idle_enabled: Some(false),
+            onboard_supported: true,
+        };
+
+        let inspection = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_device()),
+            capabilities: vec![DeviceCapability::Lighting],
+            telemetry: DeviceTelemetry {
+                polling_rate_hz: Some(1000),
+                lighting: Some(lighting.clone()),
+                ..DeviceTelemetry::default()
+            },
+            warnings: Vec::new(),
+        };
+
+        let resp = IpcResponse {
+            protocol_version: PROTOCOL_VERSION,
+            result: Ok(ResponsePayload::Inspect(inspection)),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &resp).expect("write_frame Inspect with lighting should succeed");
+        let decoded: IpcResponse = read_frame(&mut Cursor::new(&wire))
+            .expect("read_frame Inspect with lighting should succeed");
+        assert_eq!(decoded, resp);
+
+        if let Ok(ResponsePayload::Inspect(decoded_inspection)) = decoded.result {
+            assert_eq!(decoded_inspection.telemetry.lighting, Some(lighting));
+        } else {
+            panic!("expected ResponsePayload::Inspect");
+        }
+    }
+
+    #[test]
+    fn test_legacy_device_inspection_json_without_lighting_deserializes_to_none() {
+        let legacy_json = r#"{
+            "device": {
+                "Hid": {
+                    "id": "046d:c08b@1-2:1",
+                    "manufacturer": "Logitech",
+                    "model": "G502 HERO",
+                    "vendor_id": 1133,
+                    "product_id": 49291,
+                    "protocol": "UsbHid",
+                    "device_type": "Mouse",
+                    "slot": null,
+                    "path": "/dev/hidraw0",
+                    "warning": null
+                }
+            },
+            "capabilities": [],
+            "telemetry": {
+                "battery": null,
+                "firmware": null,
+                "dpi": null,
+                "polling_rate_hz": 1000,
+                "profile": null
+            },
+            "warnings": []
+        }"#;
+
+        let decoded: DeviceInspection = serde_json::from_str(legacy_json)
+            .expect("legacy DeviceInspection JSON without lighting should deserialize");
+        assert_eq!(decoded.telemetry.polling_rate_hz, Some(1000));
+        assert_eq!(decoded.telemetry.lighting, None);
+
+        let legacy_resp_json = format!(
+            r#"{{"protocol_version":{},"result":{{"Ok":{{"Inspect":{legacy_json}}}}}}}"#,
+            PROTOCOL_VERSION
+        );
+        let payload = legacy_resp_json.into_bytes();
+        let len = u32::try_from(payload.len()).unwrap();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&len.to_be_bytes());
+        wire.extend_from_slice(&payload);
+
+        let decoded_resp: IpcResponse = read_frame(&mut Cursor::new(&wire))
+            .expect("legacy Inspect response frame without lighting should deserialize");
+        assert_eq!(decoded_resp.protocol_version, PROTOCOL_VERSION);
+        match decoded_resp.result {
+            Ok(ResponsePayload::Inspect(insp)) => {
+                assert_eq!(insp.telemetry.lighting, None);
+                assert_eq!(insp.telemetry.polling_rate_hz, Some(1000));
+            }
+            other => panic!("expected Ok(ResponsePayload::Inspect), got {other:?}"),
+        }
+    }
+}
