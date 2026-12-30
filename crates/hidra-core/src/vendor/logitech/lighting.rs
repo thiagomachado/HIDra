@@ -323,7 +323,14 @@ pub(crate) fn inspect_lighting(
                 FN_8081_GET_ZONE_INFO,
                 &[0x00, zone_id, 0x00],
             )? {
-                let reported_id = reply[4];
+                // On G705 (0x8081 ver=2), fn 0x00 returns `00 00 0f 00 ...` with
+                // `reply[4] == 0` for every zone query; use the probed `zone_id`
+                // when the reply succeeds with a non-zero capability byte (`reply[6]`).
+                let reported_id = if reply[4] == 0 && reply[6] != 0 {
+                    zone_id
+                } else {
+                    reply[4]
+                };
                 if (reported_id as usize) < MAX_ZONES && !present_8081_zones.contains(&reported_id) {
                     present_8081_zones.push(reported_id);
                 }
