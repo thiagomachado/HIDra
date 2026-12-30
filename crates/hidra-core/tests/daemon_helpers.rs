@@ -108,6 +108,7 @@ impl VendorDriver for MockLogitechMouseDriver {
                 active_profile_slot: Some(0),
                 profile_mode: Some(ProfileMode::Onboard),
                 buttons: vec![],
+                lighting: None,
             },
             vendor_blob: None,
         };
@@ -246,6 +247,7 @@ fn test_discovery_and_inspection_json_round_trip() {
                 name: Some("Default".to_string()),
                 mode: Some(ProfileMode::Onboard),
             }),
+            lighting: None,
         },
         warnings: vec![ProbeWarning::ProbeTimeout],
     };

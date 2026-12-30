@@ -3,7 +3,10 @@ use rstest::rstest;
 use super::*;
 use crate::backend::TransportError;
 use crate::backup::{ButtonMappingState, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
-use crate::capabilities::{DeviceCapability, DpiTelemetry, ProfileMode, ProfileSummary};
+use crate::capabilities::{
+    DeviceCapability, DpiTelemetry, LightingEffect, LightingTelemetry, LightingZoneInfo,
+    LightingZoneState, ProfileMode, ProfileSummary, RgbColor,
+};
 use crate::model::{DeviceProtocol, DeviceType};
 use crate::test_support::{MockTransport, hidpp_reply, hidpp2_error};
 use crate::vendor::logitech::hidpp::FEATURE_IROOT;
@@ -388,6 +391,8 @@ fn capture_snapshot_succeeds_with_full_state_and_fails_hard_on_errors() {
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x8060
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x8100
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x1B04
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x8071
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x8081
         Ok(hidpp2_error(dev, 0x02, 0x01, 0x04)),
     ]);
     let err = capture_hidpp_snapshot(&mut proto_transport, &device, dev)
@@ -733,4 +738,194 @@ fn restore_snapshot_prevalidates_before_sending_any_write_frame() {
             "pure validation failures must not emit any HID++ frames"
         );
     }
+}
+
+#[test]
+fn capture_snapshot_populates_lighting_when_present() {
+    let dev = 0x01;
+    let device = sample_device();
+    let feat_set_idx = 0x01;
+
+    let mut transport = MockTransport::new(vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[feat_set_idx])),
+        Ok(reply(dev, feat_set_idx, 0x00, &[2])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x81])), // idx 1 -> 0x8081
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x71])), // idx 2 -> 0x8071
+        // 0x8071 fn 0x00 cluster count 0, fn 0x05 sleep-on-idle enabled (1)
+        Ok(reply(dev, 0x02, 0x00, &[0x00; 16])),
+        Ok(reply(dev, 0x02, 0x05, &[0x01, 0x00])),
+        // 0x8081 fn 0x00 zone info for zones 0, 1, 2
+        Ok(reply(dev, 0x01, 0x00, &[0x00, 0x00, 0x0F])),
+        Ok(reply(dev, 0x01, 0x00, &[0x01, 0x00, 0x0F])),
+        Ok(reply(dev, 0x01, 0x00, &[0x02, 0x00, 0x0F])),
+    ]);
+
+    let captured = capture_hidpp_snapshot(&mut transport, &device, dev)
+        .expect("expected snapshot capture with lighting to succeed");
+
+    assert!(
+        captured
+            .details
+            .capabilities
+            .contains(&DeviceCapability::Lighting)
+    );
+    let lighting = captured
+        .snapshot
+        .structured
+        .lighting
+        .expect("expected structured.lighting to be populated");
+    assert_eq!(captured.details.telemetry.lighting, Some(lighting.clone()));
+    assert!(lighting.sleep_on_idle_supported);
+    assert_eq!(lighting.sleep_on_idle_enabled, Some(true));
+    assert_eq!(lighting.zones.len(), 3);
+}
+
+#[test]
+fn apply_changes_handles_set_lighting_and_sleep_on_idle_separately() {
+    let dev = 0x01;
+
+    // 1. SetLightingSleepOnIdle ONLY -> resolves 0x8071 (and optionally 0x8081) and sends ONLY fn 0x05
+    let mut sleep_transport = MockTransport::new(vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x0A])), // 0x8071
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x09])), // 0x8081
+        Ok(reply(dev, 0x0A, 0x05, &[])),              // sleep_on_idle(true)
+    ]);
+    let notes = apply_hidpp_changes(
+        &mut sleep_transport,
+        dev,
+        &[ConfigChange::SetLightingSleepOnIdle { enabled: true }],
+    )
+    .expect("expected sleep-on-idle change to succeed");
+    assert!(notes.is_empty());
+
+    let non_root: Vec<(u8, u8, u8)> = sleep_transport
+        .written
+        .iter()
+        .filter(|pkt| pkt[2] != FEATURE_IROOT)
+        .map(|pkt| (pkt[2], pkt[3] >> 4, pkt[4]))
+        .collect();
+    assert_eq!(
+        non_root,
+        vec![(0x0A, 0x05, 1)],
+        "SetLightingSleepOnIdle must not rewrite per-zone colors"
+    );
+
+    // 2. SetLighting Static on zone 1 -> inspects lighting, then sends 0x8081 fn 0x06 + fn 0x07
+    let mut lighting_transport = MockTransport::new(vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x0A])), // 0x8071
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x09])), // 0x8081
+        // inspect_lighting: 0x8071 fn 0x00, fn 0x05, 0x8081 fn 0x00 x3
+        Ok(reply(dev, 0x0A, 0x00, &[0x00; 16])),
+        Ok(reply(dev, 0x0A, 0x05, &[0x00, 0x00])),
+        Ok(reply(dev, 0x09, 0x00, &[0x00, 0x00, 0x0F])),
+        Ok(reply(dev, 0x09, 0x00, &[0x01, 0x00, 0x0F])),
+        Ok(reply(dev, 0x09, 0x00, &[0x02, 0x00, 0x0F])),
+        // apply_lighting: 0x8081 fn 0x06 + fn 0x07
+        Ok(reply(dev, 0x09, 0x06, &[])),
+        Ok(reply(dev, 0x09, 0x07, &[])),
+    ]);
+    let notes = apply_hidpp_changes(
+        &mut lighting_transport,
+        dev,
+        &[ConfigChange::SetLighting {
+            zone_index: Some(1),
+            enabled: true,
+            effect: LightingEffect::Static,
+            primary_color: Some(RgbColor {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+            }),
+            secondary_color: None,
+            brightness: Some(100),
+            speed: None,
+        }],
+    )
+    .expect("expected static SetLighting change to succeed");
+    assert!(notes.is_empty());
+
+    let writes: Vec<(u8, u8)> = lighting_transport
+        .written
+        .iter()
+        .filter(|pkt| {
+            pkt[2] != FEATURE_IROOT && ((pkt[2] == 0x09 && (pkt[3] >> 4) >= 0x06) || (pkt[2] == 0x0A && (pkt[3] >> 4) == 0x03))
+        })
+        .map(|pkt| (pkt[2], pkt[3] >> 4))
+        .collect();
+    assert_eq!(writes, vec![(0x09, 0x06), (0x09, 0x07)]);
+}
+
+#[test]
+fn restore_snapshot_restores_lighting_when_some_and_skips_when_none() {
+    let dev = 0x01;
+    let lighting = LightingTelemetry {
+        enabled: true,
+        zones: vec![LightingZoneInfo {
+            index: 0,
+            name: "Zone 1".to_string(),
+            supported_effects: vec![LightingEffect::Off, LightingEffect::Static],
+            supports_per_zone_color: true,
+        }],
+        states: vec![LightingZoneState {
+            index: 0,
+            enabled: true,
+            effect: LightingEffect::Static,
+            primary_color: Some(RgbColor {
+                r: 0xAA,
+                g: 0xBB,
+                b: 0xCC,
+            }),
+            secondary_color: None,
+            brightness: Some(100),
+            speed: None,
+        }],
+        sleep_on_idle_supported: true,
+        sleep_on_idle_enabled: Some(true),
+        onboard_supported: false,
+    };
+
+    let snapshot_with_lighting = DeviceSnapshot {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        device_id: "046d:c547@3-2.3:1".into(),
+        vendor_id: 0x046d,
+        product_id: 0xc547,
+        manufacturer: "Logitech".into(),
+        model: "G705".into(),
+        captured_at: "2026-12-30T20:00:00.000Z".into(),
+        structured: StructuredSnapshot {
+            lighting: Some(lighting),
+            ..StructuredSnapshot::default()
+        },
+        vendor_blob: None,
+    };
+
+    let mut transport = MockTransport::new(vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x0A])), // 0x8071
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x09])), // 0x8081
+        Ok(reply(dev, 0x09, 0x06, &[])),              // set range RGB
+        Ok(reply(dev, 0x09, 0x07, &[])),              // commit
+        Ok(reply(dev, 0x0A, 0x05, &[])),              // sleep on idle
+    ]);
+    let notes = restore_hidpp_snapshot(&mut transport, dev, &snapshot_with_lighting)
+        .expect("expected lighting restore to succeed");
+    assert!(notes.is_empty());
+
+    let writes: Vec<(u8, u8)> = transport
+        .written
+        .iter()
+        .filter(|pkt| pkt[2] != FEATURE_IROOT)
+        .map(|pkt| (pkt[2], pkt[3] >> 4))
+        .collect();
+    assert_eq!(writes, vec![(0x09, 0x06), (0x09, 0x07), (0x0A, 0x05)]);
+
+    // When structured.lighting is None, zero frames are emitted
+    let snapshot_without_lighting = DeviceSnapshot {
+        structured: StructuredSnapshot::default(),
+        ..snapshot_with_lighting
+    };
+    let mut empty_transport = MockTransport::new(vec![]);
+    let notes = restore_hidpp_snapshot(&mut empty_transport, dev, &snapshot_without_lighting)
+        .expect("expected empty restore to succeed");
+    assert!(notes.is_empty());
+    assert!(empty_transport.written.is_empty());
 }

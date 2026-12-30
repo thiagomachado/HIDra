@@ -293,6 +293,7 @@ fn serializes_device_inspection_with_expected_json_shape() {
                 name: None,
                 mode: Some(ProfileMode::Onboard),
             }),
+            lighting: None,
         },
         warnings: vec![],
     };
