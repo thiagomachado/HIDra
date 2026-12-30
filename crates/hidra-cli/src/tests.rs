@@ -1873,6 +1873,7 @@ fn test_profile_save_rejects_index_only_update_on_non_active_slot() {
 #[test]
 fn test_profile_save_rejects_invalid_dpi_slots_list() {
     assert!(parse_dpi_slots("0,800").is_err());
+    assert!(parse_dpi_slots("65535,800").is_err());
     assert!(parse_dpi_slots("400,abc").is_err());
     assert!(parse_dpi_slots("off,-").is_err());
     assert!(parse_dpi_slots("").is_err());

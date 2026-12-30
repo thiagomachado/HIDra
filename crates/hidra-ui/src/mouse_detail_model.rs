@@ -120,19 +120,7 @@ impl DpiStagesView {
 
     /// Returns `true` when the slot at `idx` can be disabled without violating safety invariants.
     pub fn can_disable_slot(&self, idx: usize) -> bool {
-        let Some(slot) = self.slots.get(idx) else {
-            return false;
-        };
-        if slot.dpi.is_none() {
-            return false;
-        }
-        if idx == usize::from(self.default_index) {
-            return false;
-        }
-        if self.switched_index.map(usize::from) == Some(idx) {
-            return false;
-        }
-        self.slots.iter().filter(|s| s.dpi.is_some()).count() > 1
+        self.slots.get(idx).is_some_and(|s| s.can_disable)
     }
 
     /// Returns `true` when the UI should expose the "Set as Shift ◆" action.

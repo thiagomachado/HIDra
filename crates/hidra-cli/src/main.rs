@@ -308,8 +308,10 @@ fn parse_dpi_slots(spec: &str) -> Result<Vec<Option<u16>>, String> {
             let value = token.parse::<u16>().map_err(|_| {
                 format!("Invalid DPI slot value '{token}'; expected a positive integer, 'off', or '-'")
             })?;
-            if value == 0 {
-                return Err("DPI slot value must be greater than 0".to_string());
+            if value == 0 || value == u16::MAX {
+                return Err(format!(
+                    "DPI slot value {value} is reserved and cannot be used"
+                ));
             }
             slots.push(Some(value));
         }

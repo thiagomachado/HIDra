@@ -781,7 +781,7 @@ fn multi_slot_dpi_section<'a>(
             inner = inner.push(status_badges);
 
             if let Some(range) = &dpi.range {
-                if dpi.editable && range.max > range.min && !is_busy {
+                if dpi.supports_slider() && !is_busy {
                     let step = range.step.filter(|&s| s > 0).unwrap_or(1);
                     let aligned_max = range.min + ((range.max - range.min) / step) * step;
                     let clamped = display_dpi.clamp(range.min, aligned_max);
@@ -815,6 +815,29 @@ fn multi_slot_dpi_section<'a>(
                     };
                     inner = inner.push(dpi_progress_bar(range.min, range.max, ratio, palette));
                 }
+            }
+
+            if !dpi.presets.is_empty() {
+                let mut grid = column![].spacing(8).width(Length::Fill);
+                for chunk in dpi.presets.chunks(4) {
+                    let mut tile_row = row![].spacing(8).width(Length::Fill);
+                    for preset in chunk {
+                        let is_active = preset.dpi == display_dpi;
+                        let on_press = (dpi.editable && !is_busy && !is_active)
+                            .then_some(Message::SetDpi(preset.dpi));
+                        tile_row = tile_row.push(option_tile(
+                            format!("{} DPI", preset.dpi),
+                            is_active,
+                            on_press,
+                            palette,
+                        ));
+                    }
+                    for _ in 0..4usize.saturating_sub(chunk.len()) {
+                        tile_row = tile_row.push(Space::new().width(Length::FillPortion(1)));
+                    }
+                    grid = grid.push(tile_row);
+                }
+                inner = inner.push(grid);
             }
         } else {
             status_badges = status_badges.push(Space::new().width(Length::Fill));
@@ -1777,5 +1800,56 @@ mod tests {
             ..DetailEditState::default()
         };
         let _el = view(&state, "mouse:1", &loaded, &edit_off);
+    }
+
+    #[test]
+    fn test_preset_only_multi_slot_mouse_disables_slider_and_renders_presets() {
+        use hidra_core::capabilities::DpiStageConfig;
+
+        let mut state = AppState::initial_state();
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_cards(),
+            has_permission_denied: false,
+        };
+        let mut insp = full_inspection();
+        insp.capabilities = vec![
+            DeviceCapability::Dpi {
+                min: Some(400),
+                max: Some(3200),
+                step: None,
+                presets: vec![400, 800, 1600, 3200],
+            },
+            DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            },
+        ];
+        let stage_cfg = DpiStageConfig {
+            slots: vec![Some(400), Some(800), None, None, None],
+            default_index: 0,
+            switched_index: None,
+            has_cycle_control: true,
+            has_shift_control: false,
+        };
+        insp.telemetry.dpi = Some(DpiTelemetry {
+            current: 800,
+            default: Some(400),
+            stages: Some(stage_cfg.clone()),
+        });
+
+        let model = MouseDetailModel::from_inspection(&insp);
+        assert!(
+            !model.dpi.supports_slider(),
+            "preset-only multi-slot mouse must not expose continuous slider"
+        );
+        assert_eq!(model.dpi.presets.len(), 4);
+
+        let loaded = InspectionState::Loaded(Box::new(insp));
+        let edit = DetailEditState {
+            dpi_stages_draft: Some(stage_cfg),
+            selected_dpi_slot: 1,
+            ..DetailEditState::default()
+        };
+        let _el = view(&state, "mouse:1", &loaded, &edit);
     }
 }
