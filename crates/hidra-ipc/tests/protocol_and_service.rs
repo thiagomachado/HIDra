@@ -132,6 +132,7 @@ fn test_frame_round_trip() {
         protocol_version: PROTOCOL_VERSION,
         payload: RequestPayload::SaveToOnboard {
             target: "046d:c547@1-2:1".to_string(),
+            slot: Some(1),
         },
     };
     let mut save_onboard_wire = Vec::new();
@@ -453,7 +454,7 @@ fn test_local_hidra_service_ref_save_to_onboard_unsupported_and_missing() {
     let borrowed = LocalHidraServiceRef::new(&hid, &non_hid);
 
     let err = borrowed
-        .save_to_onboard("1234:5678@usb-9")
+        .save_to_onboard("1234:5678@usb-9", None)
         .expect_err("generic mouse should not support onboard save");
     assert_eq!(
         err,
@@ -463,7 +464,7 @@ fn test_local_hidra_service_ref_save_to_onboard_unsupported_and_missing() {
     );
 
     let missing_err = borrowed
-        .save_to_onboard("missing-id")
+        .save_to_onboard("missing-id", None)
         .expect_err("missing device should return NotFound");
     assert_eq!(
         missing_err,

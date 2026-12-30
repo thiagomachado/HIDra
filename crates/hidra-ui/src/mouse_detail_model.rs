@@ -73,6 +73,7 @@ pub struct PollingSectionView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileView {
     pub active_slot: Option<u8>,
+    pub slot_count: Option<u8>,
     pub slot_label: Option<String>,
     pub name: Option<String>,
     pub mode_label: Option<String>,
@@ -461,6 +462,7 @@ fn build_profile(
 
     Some(ProfileView {
         active_slot: summary.active_slot,
+        slot_count,
         slot_label,
         name,
         mode_label,

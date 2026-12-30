@@ -162,6 +162,7 @@ fn parses_inspect_flags(
         Commands::Profile {
             command: ProfileCommands::Save {
                 target,
+                slot: None,
                 yes: false,
                 json: false,
             }
@@ -175,6 +176,7 @@ fn parses_inspect_flags(
         Commands::Profile {
             command: ProfileCommands::Save {
                 target,
+                slot: None,
                 yes: true,
                 json: true,
             }
@@ -188,6 +190,7 @@ fn parses_inspect_flags(
         Commands::Profile {
             command: ProfileCommands::Save {
                 target,
+                slot: None,
                 yes: true,
                 json: false,
             }
@@ -1425,11 +1428,15 @@ impl HidraService for MockSaveService {
         unimplemented!()
     }
 
-    fn save_to_onboard(&self, target: &str) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+    ) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
         self.save_calls.lock().unwrap().push(target.to_string());
         Ok(hidra_ipc::OnboardSavedOutcome {
             device_id: "046d:c094@usb-mouse-1".to_string(),
-            slot: self.active_slot.unwrap_or(1),
+            slot: slot.or(self.active_slot).unwrap_or(1),
             notes: self.notes.clone(),
         })
     }
@@ -1510,8 +1517,11 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
     let mut out_yes = Vec::new();
     let res_yes = run_profile_save(
         dev_id,
-        false,
-        false,
+        ProfileSaveOptions {
+            slot: None,
+            yes: false,
+            json: false,
+        },
         &service_yes,
         true,
         &mut Cursor::new(b"y\n"),
@@ -1535,8 +1545,11 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
     let mut out_yes_word = Vec::new();
     run_profile_save(
         dev_id,
-        false,
-        false,
+        ProfileSaveOptions {
+            slot: None,
+            yes: false,
+            json: false,
+        },
         &service_yes_word,
         true,
         &mut Cursor::new(b"YES\n"),
@@ -1556,8 +1569,11 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
     let mut out_no = Vec::new();
     let res_no = run_profile_save(
         dev_id,
-        false,
-        false,
+        ProfileSaveOptions {
+            slot: None,
+            yes: false,
+            json: false,
+        },
         &service_no,
         true,
         &mut Cursor::new(b"n\n"),
@@ -1572,8 +1588,11 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
     let mut out_empty = Vec::new();
     let res_empty = run_profile_save(
         dev_id,
-        false,
-        false,
+        ProfileSaveOptions {
+            slot: None,
+            yes: false,
+            json: false,
+        },
         &service_empty,
         true,
         &mut Cursor::new(b"\n"),
@@ -1594,8 +1613,11 @@ fn test_profile_save_non_interactive_without_yes_fails_without_writing() {
 
     let err = run_profile_save(
         dev_id,
-        false,
-        false,
+        ProfileSaveOptions {
+            slot: None,
+            yes: false,
+            json: false,
+        },
         &service,
         false,
         &mut Cursor::new(b"y\n"),

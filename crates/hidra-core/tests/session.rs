@@ -560,6 +560,7 @@ mod session_orchestration {
             &self,
             device: &HidDevice,
             _group: &PhysicalDeviceGroup,
+            _slot: Option<u8>,
             _backend: &dyn HidBackend,
         ) -> Result<VendorOnboardSave, SessionError> {
             if !self.supports_onboard_save {
@@ -1582,7 +1583,8 @@ mod session_orchestration {
         let store = RecordingBackupStore::new(events.clone());
 
         let report =
-            save_device_onboard_profile_with(DEVICE_ID, &hid, &non_hid, &registry, &store).unwrap();
+            save_device_onboard_profile_with(DEVICE_ID, None, &hid, &non_hid, &registry, &store)
+                .unwrap();
 
         assert_eq!(
             report,
@@ -1614,8 +1616,9 @@ mod session_orchestration {
             },
         );
 
-        let err = save_device_onboard_profile_with(DEVICE_ID, &hid, &non_hid, &registry, &store)
-            .unwrap_err();
+        let err =
+            save_device_onboard_profile_with(DEVICE_ID, None, &hid, &non_hid, &registry, &store)
+                .unwrap_err();
         assert!(matches!(err, SessionError::Backup(BackupError::Io { .. })));
         assert_eq!(*events.lock().unwrap(), vec!["capture", "backup.save"]);
     }
@@ -1642,6 +1645,7 @@ mod session_orchestration {
         assert!(matches!(
             save_device_onboard_profile_with(
                 "045e:028e@1-2",
+                None,
                 &empty_hid,
                 &non_hid,
                 &registry,
@@ -1660,6 +1664,7 @@ mod session_orchestration {
         assert_eq!(
             save_device_onboard_profile_with(
                 DEVICE_ID,
+                None,
                 &hid,
                 &no_non_hid,
                 &unsupported_registry,

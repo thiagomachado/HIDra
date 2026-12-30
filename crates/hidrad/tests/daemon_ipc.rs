@@ -300,6 +300,7 @@ impl VendorDriver for MockMouseDriver {
         &self,
         _device: &HidDevice,
         _group: &PhysicalDeviceGroup,
+        _slot: Option<u8>,
         _backend: &dyn HidBackend,
     ) -> Result<VendorOnboardSave, SessionError> {
         Ok(VendorOnboardSave {
@@ -502,7 +503,7 @@ fn test_polkit_denial_returns_unauthorized() {
     );
 
     let save_err = client
-        .save_to_onboard(TEST_DEVICE_ID)
+        .save_to_onboard(TEST_DEVICE_ID, None)
         .expect_err("SaveToOnboard should be denied when Polkit denies Configure");
     assert!(
         matches!(
@@ -534,7 +535,7 @@ fn test_save_to_onboard_authorized_through_unix_socket() {
 
     let client = UnixSocketClient::new(socket_path);
     let outcome = client
-        .save_to_onboard(TEST_DEVICE_ID)
+        .save_to_onboard(TEST_DEVICE_ID, None)
         .expect("authorized SaveToOnboard should succeed");
     assert_eq!(outcome.device_id, TEST_DEVICE_ID);
     assert_eq!(outcome.slot, 0);

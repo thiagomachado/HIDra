@@ -58,7 +58,9 @@ pub struct DetailEditState {
     pub is_applying: bool,
     pub is_saving_onboard: bool,
     pub confirming_onboard_save: bool,
+    pub selected_onboard_slot: Option<u8>,
     pub has_unsaved_onboard_changes: bool,
+    pub onboard_status: Option<String>,
     pub dpi_draft: Option<u16>,
     pub feedback: Option<ActionFeedback>,
     pub previous_inspection: Option<Box<DeviceInspection>>,
@@ -74,6 +76,7 @@ enum PendingTask {
     SaveToOnboard {
         device_id: String,
         request_id: u64,
+        slot: Option<u8>,
     },
 }
 
@@ -112,6 +115,7 @@ pub enum Message {
         result: Result<ApplyResult, ApplyError>,
     },
     RequestSaveToOnboard,
+    SelectOnboardSlot(u8),
     CancelSaveToOnboard,
     ConfirmSaveToOnboard,
     SaveToOnboardFinished {
@@ -237,6 +241,7 @@ impl AppState {
         apply_optimistic_change(data, &change);
         edit.is_applying = true;
         edit.confirming_onboard_save = false;
+        edit.onboard_status = None;
         edit.dpi_draft = None;
         edit.feedback = None;
         Some(PendingTask::ApplyChange {
@@ -548,7 +553,42 @@ impl AppState {
                 {
                     return (false, None);
                 }
+                let default_slot = data
+                    .telemetry
+                    .profile
+                    .as_ref()
+                    .and_then(|p| p.active_slot)
+                    .filter(|&s| s > 0)
+                    .unwrap_or(1);
+                edit.selected_onboard_slot = Some(default_slot);
+                edit.onboard_status = None;
                 edit.confirming_onboard_save = true;
+                (true, None)
+            }
+            Message::SelectOnboardSlot(slot) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if !edit.confirming_onboard_save || slot == 0 {
+                    return (false, None);
+                }
+                let max_slots = data
+                    .capabilities
+                    .iter()
+                    .find_map(|cap| match cap {
+                        DeviceCapability::OnboardProfiles { slot_count } => *slot_count,
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                if slot > max_slots {
+                    return (false, None);
+                }
+                edit.selected_onboard_slot = Some(slot);
                 (true, None)
             }
             Message::CancelSaveToOnboard => {
@@ -559,6 +599,7 @@ impl AppState {
                     return (false, None);
                 }
                 edit.confirming_onboard_save = false;
+                edit.selected_onboard_slot = None;
                 (true, None)
             }
             Message::ConfirmSaveToOnboard => {
@@ -583,17 +624,30 @@ impl AppState {
                 {
                     return (false, None);
                 }
+                let target_slot = edit
+                    .selected_onboard_slot
+                    .filter(|&s| s > 0)
+                    .or_else(|| {
+                        data.telemetry
+                            .profile
+                            .as_ref()
+                            .and_then(|p| p.active_slot)
+                            .filter(|&s| s > 0)
+                    })
+                    .or(Some(1));
                 self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
                 let next_req_id = self.next_inspection_request_id;
                 *request_id = next_req_id;
                 edit.confirming_onboard_save = false;
                 edit.is_saving_onboard = true;
+                edit.onboard_status = None;
                 edit.feedback = None;
                 (
                     true,
                     Some(PendingTask::SaveToOnboard {
                         device_id: device_id.clone(),
                         request_id: next_req_id,
+                        slot: target_slot,
                     }),
                 )
             }
@@ -615,17 +669,15 @@ impl AppState {
                     return (false, None);
                 }
                 edit.is_saving_onboard = false;
+                edit.selected_onboard_slot = None;
                 match result {
                     Ok(outcome) => {
                         edit.has_unsaved_onboard_changes = false;
-                        let mut messages = vec![format!("Saved onboard Slot {}.", outcome.slot)];
-                        messages.extend(outcome.notes);
-                        edit.feedback = Some(ActionFeedback {
-                            kind: ActionFeedbackKind::Info,
-                            messages,
-                        });
+                        edit.onboard_status = Some(format!("Saved to Slot {}", outcome.slot));
+                        edit.feedback = None;
                     }
                     Err(err) => {
+                        edit.onboard_status = None;
                         edit.feedback = Some(ActionFeedback {
                             kind: ActionFeedbackKind::Error,
                             messages: vec![err],
@@ -672,8 +724,9 @@ impl AppState {
                 PendingTask::SaveToOnboard {
                     device_id,
                     request_id,
+                    slot,
                 } => iced::Task::perform(
-                    run_save_to_onboard(device_id, request_id),
+                    run_save_to_onboard(device_id, request_id, slot),
                     std::convert::identity,
                 ),
             };
@@ -844,17 +897,18 @@ async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChan
 fn save_to_onboard_via_service(
     service: &dyn HidraService,
     device_id: &str,
+    slot: Option<u8>,
 ) -> Result<OnboardSavedOutcome, String> {
     service
-        .save_to_onboard(device_id)
+        .save_to_onboard(device_id, slot)
         .map_err(|err| err.to_string())
 }
 
-async fn run_save_to_onboard(device_id: String, request_id: u64) -> Message {
+async fn run_save_to_onboard(device_id: String, request_id: u64, slot: Option<u8>) -> Message {
     let target = device_id.clone();
     let result = match tokio::task::spawn_blocking(move || {
         let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
-        save_to_onboard_via_service(service.as_ref(), &target)
+        save_to_onboard_via_service(service.as_ref(), &target, slot)
     })
     .await
     {
@@ -2045,14 +2099,8 @@ mod tests {
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
             assert!(!edit.has_unsaved_onboard_changes);
             assert!(!edit.is_saving_onboard);
-            let feedback = edit.feedback.as_ref().expect("feedback should be set");
-            assert_eq!(feedback.kind, ActionFeedbackKind::Info);
-            let joined = feedback.messages.join(" ");
-            assert!(joined.contains("Slot 1"), "unexpected feedback: {joined}");
-            assert!(
-                joined.contains("Backup created before write."),
-                "unexpected feedback: {joined}"
-            );
+            assert_eq!(edit.onboard_status.as_deref(), Some("Saved to Slot 1"));
+            assert!(edit.feedback.is_none());
         } else {
             panic!("expected MouseDetail screen");
         }

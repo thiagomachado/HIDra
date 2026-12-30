@@ -195,6 +195,24 @@ fn read_mode(
     Ok(reply[4])
 }
 
+fn resolve_target_slot(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    onboard_idx: u8,
+    slot_count: u8,
+    requested_slot: Option<u8>,
+) -> Result<u8, SessionError> {
+    if let Some(slot) = requested_slot {
+        if slot == 0 || slot > slot_count {
+            return Err(SessionError::Protocol(format!(
+                "requested onboard profile slot {slot} is out of range (1..={slot_count})"
+            )));
+        }
+        return Ok(slot);
+    }
+    read_active_slot(transport, device_index, onboard_idx, slot_count)
+}
+
 fn read_active_slot(
     transport: &mut dyn HidTransport,
     device_index: u8,
@@ -373,7 +391,7 @@ fn write_sector(
     })?;
 
     for (chunk_idx, chunk) in sector.chunks(ONBOARD_CHUNK_SIZE).enumerate() {
-        let mut padded = [0u8; ONBOARD_CHUNK_SIZE];
+        let mut padded = [0xFFu8; ONBOARD_CHUNK_SIZE];
         padded[..chunk.len()].copy_from_slice(chunk);
         send_and_receive_checked(transport, device_index, onboard_idx, 0x07, &padded).map_err(
             |err| {
@@ -395,12 +413,13 @@ fn write_sector(
     Ok(())
 }
 
-/// Reads the active HID++ `0x8100` onboard profile sector, patches runtime DPI and polling rate
-/// while preserving all other bytes, recomputes the trailing CRC-16/CCITT checksum, and writes
-/// the updated sector back to onboard memory.
+/// Reads the target (or active) HID++ `0x8100` onboard profile sector, patches runtime DPI and
+/// polling rate while preserving all other bytes, recomputes the trailing CRC-16/CCITT checksum,
+/// writes the updated sector back to onboard memory, and verifies the write by reading back.
 pub(crate) fn save_hidpp_onboard_profile(
     transport: &mut dyn HidTransport,
     device_index: u8,
+    requested_slot: Option<u8>,
 ) -> Result<OnboardSaveResult, SessionError> {
     let onboard_idx = resolve_feature_index(transport, device_index, FEATURE_ID_ONBOARD_PROFILES)?
         .ok_or_else(|| {
@@ -413,22 +432,31 @@ pub(crate) fn save_hidpp_onboard_profile(
     let layout = validate_descriptor(&desc)?;
 
     let mode = read_mode(transport, device_index, onboard_idx)?;
-    let slot = read_active_slot(transport, device_index, onboard_idx, desc.slot_count)?;
+    let slot = resolve_target_slot(
+        transport,
+        device_index,
+        onboard_idx,
+        desc.slot_count,
+        requested_slot,
+    )?;
 
     let dpi = read_runtime_dpi(transport, device_index)?;
     let polling_rate_hz = read_runtime_polling_rate_hz(transport, device_index)?;
 
     let sector_id = u16::from(slot);
-    let mut sector = read_sector(
-        transport,
-        device_index,
-        onboard_idx,
-        sector_id,
-        usize::from(desc.sector_size),
-    )?;
+    let sector_size = usize::from(desc.sector_size);
+    let mut sector = read_sector(transport, device_index, onboard_idx, sector_id, sector_size)?;
 
     patch_profile_sector(&mut sector, &layout, dpi, polling_rate_hz)?;
     write_sector(transport, device_index, onboard_idx, sector_id, &sector)?;
+
+    // Read back the sector to confirm flash actually persisted the updated bytes.
+    let readback = read_sector(transport, device_index, onboard_idx, sector_id, sector_size)?;
+    if readback != sector {
+        return Err(SessionError::Protocol(format!(
+            "onboard profile Slot {slot} write was not persisted by the device (read-back mismatch)"
+        )));
+    }
 
     let mut notes = Vec::new();
     if mode == MODE_HOST {

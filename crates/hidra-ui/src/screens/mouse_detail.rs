@@ -356,6 +356,8 @@ fn center_stage<'a>(
                 "Saving to onboard…"
             } else if edit.is_applying {
                 "Applying…"
+            } else if let Some(status) = &edit.onboard_status {
+                status.as_str()
             } else {
                 "Live controls"
             })
@@ -363,6 +365,8 @@ fn center_stage<'a>(
             .size(11)
             .color(if edit.is_saving_onboard || edit.is_applying {
                 palette.accent
+            } else if edit.onboard_status.is_some() {
+                palette.status_ok
             } else {
                 palette.text_muted
             }),
@@ -1075,14 +1079,14 @@ fn onboard_save_control<'a>(
     palette: Palette,
 ) -> Element<'a, Message> {
     if edit.confirming_onboard_save {
-        let prompt = match profile.active_slot {
-            Some(slot) => format!("Overwrite Slot {slot}?"),
-            None => "Overwrite active slot?".to_owned(),
-        };
-        let confirm_label = match profile.active_slot {
-            Some(slot) => format!("Overwrite Slot {slot}"),
-            None => "Overwrite Active Slot".to_owned(),
-        };
+        let selected_slot = edit
+            .selected_onboard_slot
+            .filter(|&s| s > 0)
+            .or_else(|| profile.active_slot.filter(|&s| s > 0))
+            .unwrap_or(1);
+        let slot_count = profile.slot_count.unwrap_or(1).max(selected_slot);
+        let prompt = format!("Overwrite Slot {selected_slot}?");
+        let confirm_label = format!("Overwrite Slot {selected_slot}");
 
         let mut confirm_col = column![
             text(prompt)
@@ -1092,6 +1096,39 @@ fn onboard_save_control<'a>(
         ]
         .spacing(8)
         .width(Length::Fill);
+
+        if slot_count > 1 {
+            let mut slot_row = row![].spacing(6).align_y(Alignment::Center);
+            for slot in 1..=slot_count {
+                let is_selected = slot == selected_slot;
+                slot_row = slot_row.push(
+                    button(
+                        text(format!("Slot {slot}"))
+                            .font(font_mono(if is_selected {
+                                Weight::Semibold
+                            } else {
+                                Weight::Normal
+                            }))
+                            .size(11)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding(Padding::from([5, 8]))
+                    .style(segmented_tab_style(palette, is_selected))
+                    .on_press_maybe((!is_busy).then_some(Message::SelectOnboardSlot(slot))),
+                );
+            }
+            confirm_col = confirm_col.push(
+                column![
+                    text("Target slot")
+                        .font(font_ui(Weight::Normal))
+                        .size(11)
+                        .color(palette.text_muted),
+                    slot_row,
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            );
+        }
 
         if profile.current_mode == Some(ProfileMode::Host) {
             confirm_col = confirm_col.push(

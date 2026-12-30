@@ -111,10 +111,12 @@ pub trait VendorDriver: Send + Sync {
     }
 
     /// Saves the active runtime configuration of `device` into its onboard memory.
+    /// When `slot` is `None`, the device's currently active onboard profile slot is used.
     fn save_onboard_profile(
         &self,
         device: &HidDevice,
         _group: &PhysicalDeviceGroup,
+        _slot: Option<u8>,
         _backend: &dyn HidBackend,
     ) -> Result<VendorOnboardSave, SessionError> {
         Err(SessionError::UnsupportedDevice {
@@ -274,11 +276,12 @@ impl VendorRegistry {
         &self,
         device: &HidDevice,
         group: &PhysicalDeviceGroup,
+        slot: Option<u8>,
         backend: &dyn HidBackend,
     ) -> Result<VendorOnboardSave, SessionError> {
         for driver in &self.drivers {
             if driver.supports(group) {
-                match driver.save_onboard_profile(device, group, backend) {
+                match driver.save_onboard_profile(device, group, slot, backend) {
                     Err(SessionError::UnsupportedDevice { .. }) => continue,
                     other => return other,
                 }
