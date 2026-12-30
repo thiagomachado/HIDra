@@ -203,8 +203,8 @@ impl MouseDetailModel {
             .as_ref()
             .and_then(|summary| summary.active_slot)
             .map(|active| match slot_count {
-                Some(total) => format!("Slot {active}/{total}"),
-                None => format!("Slot {active}"),
+                Some(total) => format!("Profile {active}/{total}"),
+                None => format!("Profile {active}"),
             });
 
         let (firmware_footer, firmware_rows) = inspection
@@ -447,8 +447,8 @@ fn build_profile(
     has_onboard_profiles: bool,
 ) -> Option<ProfileView> {
     let slot_label = summary.active_slot.map(|active| match slot_count {
-        Some(total) => format!("Slot {active} / {total}"),
-        None => format!("Slot {active}"),
+        Some(total) => format!("Profile {active} / {total}"),
+        None => format!("Profile {active}"),
     });
     let name = summary.name.as_deref().and_then(non_empty_trimmed);
     let mode_label = summary.mode.map(format_profile_mode);
@@ -773,14 +773,14 @@ mod tests {
         );
 
         let profile = model.profile.expect("profile should be populated");
-        assert_eq!(profile.slot_label.as_deref(), Some("Slot 1 / 4"));
+        assert_eq!(profile.slot_label.as_deref(), Some("Profile 1 / 4"));
         assert_eq!(profile.name.as_deref(), Some("Default"));
         assert_eq!(profile.mode_label.as_deref(), Some("Onboard"));
         assert_eq!(profile.current_mode, Some(ProfileMode::Onboard));
         assert!(profile.supports_profile_mode);
         assert!(profile.supports_onboard_save);
         assert_eq!(profile.active_slot, Some(1));
-        assert_eq!(model.onboard_slot_footer.as_deref(), Some("Slot 1/4"));
+        assert_eq!(model.onboard_slot_footer.as_deref(), Some("Profile 1/4"));
 
         assert_eq!(model.firmware_footer.as_deref(), Some("24.1.15"));
         assert_eq!(model.firmware_rows.len(), 3);
