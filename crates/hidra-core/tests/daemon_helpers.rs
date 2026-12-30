@@ -88,6 +88,7 @@ impl VendorDriver for MockLogitechMouseDriver {
                 dpi: Some(DpiTelemetry {
                     current: 800,
                     default: Some(800),
+                    stages: None,
                 }),
                 ..DeviceTelemetry::default()
             },
@@ -237,6 +238,7 @@ fn test_discovery_and_inspection_json_round_trip() {
             dpi: Some(DpiTelemetry {
                 current: 1600,
                 default: Some(800),
+                stages: None,
             }),
             polling_rate_hz: Some(1000),
             profile: Some(ProfileSummary {

@@ -85,11 +85,23 @@ pub struct FirmwareInfo {
     pub components: Vec<FirmwareComponent>,
 }
 
+/// Multi-slot onboard DPI stage configuration and control capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpiStageConfig {
+    pub slots: Vec<Option<u16>>,
+    pub default_index: u8,
+    pub switched_index: Option<u8>,
+    pub has_cycle_control: bool,
+    pub has_shift_control: bool,
+}
+
 /// Active and default sensor DPI telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DpiTelemetry {
     pub current: u16,
     pub default: Option<u16>,
+    #[serde(default)]
+    pub stages: Option<DpiStageConfig>,
 }
 
 /// Active profile storage mode.
@@ -154,4 +166,57 @@ pub enum InspectError {
     },
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dpi_telemetry_deserializes_legacy_json_without_stages() {
+        let json = r#"{"current":1600,"default":800}"#;
+        let telemetry: DpiTelemetry = serde_json::from_str(json).expect("deserialize legacy json");
+        assert_eq!(telemetry.current, 1600);
+        assert_eq!(telemetry.default, Some(800));
+        assert_eq!(telemetry.stages, None);
+    }
+
+    #[test]
+    fn test_dpi_stage_config_round_trip_with_some_and_none_switched_index() {
+        let config_some = DpiStageConfig {
+            slots: vec![Some(400), Some(800), None, Some(1600), Some(3200)],
+            default_index: 1,
+            switched_index: Some(0),
+            has_cycle_control: true,
+            has_shift_control: true,
+        };
+        let telemetry_some = DpiTelemetry {
+            current: 400,
+            default: Some(800),
+            stages: Some(config_some.clone()),
+        };
+        let json_some = serde_json::to_string(&telemetry_some).expect("serialize some");
+        let decoded_some: DpiTelemetry =
+            serde_json::from_str(&json_some).expect("deserialize some");
+        assert_eq!(decoded_some, telemetry_some);
+        assert_eq!(decoded_some.stages, Some(config_some));
+
+        let config_none = DpiStageConfig {
+            slots: vec![Some(400), Some(800), None, Some(1600), Some(3200)],
+            default_index: 1,
+            switched_index: None,
+            has_cycle_control: false,
+            has_shift_control: false,
+        };
+        let telemetry_none = DpiTelemetry {
+            current: 800,
+            default: Some(800),
+            stages: Some(config_none.clone()),
+        };
+        let json_none = serde_json::to_string(&telemetry_none).expect("serialize none");
+        let decoded_none: DpiTelemetry =
+            serde_json::from_str(&json_none).expect("deserialize none");
+        assert_eq!(decoded_none, telemetry_none);
+        assert_eq!(decoded_none.stages, Some(config_none));
+    }
 }

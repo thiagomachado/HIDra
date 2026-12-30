@@ -375,6 +375,7 @@ pub(crate) fn capture_hidpp_snapshot(
             telemetry.dpi = Some(DpiTelemetry {
                 current,
                 default: (raw_default != 0).then_some(raw_default),
+                stages: None,
             });
             structured.dpi = Some(current);
         }

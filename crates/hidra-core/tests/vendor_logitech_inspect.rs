@@ -123,6 +123,7 @@ fn inspects_full_mouse_via_feature_set_with_unified_battery_range_dpi_ext_rate_a
         Some(DpiTelemetry {
             current: 1600,
             default: Some(800),
+            stages: None,
         })
     );
     assert_eq!(details.telemetry.polling_rate_hz, Some(1000));
@@ -199,6 +200,7 @@ fn falls_back_to_iroot_when_feature_set_missing_and_parses_legacy_battery_preset
         Some(DpiTelemetry {
             current: 800,
             default: None,
+            stages: None,
         })
     );
     assert_eq!(details.telemetry.polling_rate_hz, Some(500));

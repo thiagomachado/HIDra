@@ -335,6 +335,7 @@ fn capture_snapshot_succeeds_with_full_state_and_fails_hard_on_errors() {
         Some(DpiTelemetry {
             current: 1600,
             default: Some(800),
+            stages: None,
         })
     );
     assert_eq!(captured.details.telemetry.polling_rate_hz, Some(1000));

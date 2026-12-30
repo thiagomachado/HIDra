@@ -285,6 +285,7 @@ fn serializes_device_inspection_with_expected_json_shape() {
             dpi: Some(DpiTelemetry {
                 current: 1600,
                 default: Some(800),
+                stages: None,
             }),
             polling_rate_hz: Some(1000),
             profile: Some(ProfileSummary {

@@ -184,6 +184,7 @@ impl MockMouseDriver {
                 dpi: Some(DpiTelemetry {
                     current: current_dpi,
                     default: Some(800),
+                    stages: None,
                 }),
                 ..DeviceTelemetry::default()
             },

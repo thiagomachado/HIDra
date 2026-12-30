@@ -1519,6 +1519,7 @@ mod tests {
         inspection.telemetry.dpi = Some(hidra_core::capabilities::DpiTelemetry {
             current: 1600,
             default: Some(800),
+            stages: None,
         });
         inspection.telemetry.polling_rate_hz = Some(1000);
         inspection
@@ -1649,6 +1650,7 @@ mod tests {
         updated.telemetry.dpi = Some(hidra_core::capabilities::DpiTelemetry {
             current: 800,
             default: Some(800),
+            stages: None,
         });
         assert!(state.apply_message(Message::ApplyChangeFinished {
             device_id: "mouse:1".to_owned(),
