@@ -1,6 +1,6 @@
 use crate::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
 use crate::backup::{BackupStore, DeviceSnapshot, FsBackupStore, MemoryBackupStore, RestoreSource};
-use crate::capabilities::InspectError;
+use crate::capabilities::{DpiStageConfig, InspectError};
 use crate::discovery::discover_devices_with_groups;
 use crate::inspect::{ResolvedTarget, resolve_target};
 use crate::vendor::VendorRegistry;
@@ -276,9 +276,11 @@ pub fn restore_device_snapshot_with(
 /// Captures and persists a backup snapshot of `target` before saving its active runtime profile
 /// to onboard memory using the supplied backends, registry, and backup store.
 /// When `slot` is `None`, the device's currently active onboard profile slot is used.
+/// When `dpi_stages` is `Some`, the DPI stage configuration is written alongside the profile.
 pub fn save_device_onboard_profile_with(
     target: &str,
     slot: Option<u8>,
+    dpi_stages: Option<&DpiStageConfig>,
     hid_backend: &dyn HidBackend,
     non_hid_backend: &dyn NonHidBackend,
     registry: &VendorRegistry,
@@ -287,7 +289,8 @@ pub fn save_device_onboard_profile_with(
     let entry = resolve_writable_hid_entry(target, hid_backend, non_hid_backend, registry)?;
     let captured = registry.capture_snapshot(&entry.device, &entry.group, hid_backend)?;
     let backup_path = backup_store.save(&captured.snapshot)?;
-    let saved = registry.save_onboard_profile(&entry.device, &entry.group, slot, hid_backend)?;
+    let saved =
+        registry.save_onboard_profile(&entry.device, &entry.group, slot, dpi_stages, hid_backend)?;
     Ok(OnboardSaveReport {
         device_id: entry.device.id,
         slot: saved.slot,

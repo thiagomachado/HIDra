@@ -15,7 +15,7 @@ use hidra_core::backend::{
 };
 use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
 use hidra_core::capabilities::{
-    DeviceCapability, DeviceTelemetry, DpiTelemetry, InspectionDetails, ProfileMode,
+    DeviceCapability, DeviceTelemetry, DpiStageConfig, DpiTelemetry, InspectionDetails, ProfileMode,
 };
 use hidra_core::model::{
     DeviceProtocol, DeviceType, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, UsbNonHidInfo,
@@ -302,6 +302,7 @@ impl VendorDriver for MockMouseDriver {
         _device: &HidDevice,
         _group: &PhysicalDeviceGroup,
         _slot: Option<u8>,
+        _dpi_stages: Option<&DpiStageConfig>,
         _backend: &dyn HidBackend,
     ) -> Result<VendorOnboardSave, SessionError> {
         Ok(VendorOnboardSave {
@@ -504,7 +505,7 @@ fn test_polkit_denial_returns_unauthorized() {
     );
 
     let save_err = client
-        .save_to_onboard(TEST_DEVICE_ID, None)
+        .save_to_onboard(TEST_DEVICE_ID, None, None)
         .expect_err("SaveToOnboard should be denied when Polkit denies Configure");
     assert!(
         matches!(
@@ -512,6 +513,24 @@ fn test_polkit_denial_returns_unauthorized() {
             IpcError::Unauthorized { ref action, .. } if action == "io.github.hidra.configure"
         ),
         "expected Unauthorized for io.github.hidra.configure on SaveToOnboard, got: {save_err:?}"
+    );
+
+    let stages = DpiStageConfig {
+        slots: vec![Some(800), Some(1600), None, None, None],
+        default_index: 0,
+        switched_index: None,
+        has_cycle_control: true,
+        has_shift_control: false,
+    };
+    let save_stages_err = client
+        .save_to_onboard(TEST_DEVICE_ID, None, Some(&stages))
+        .expect_err("SaveToOnboard with dpi_stages should be denied when Polkit denies Configure");
+    assert!(
+        matches!(
+            save_stages_err,
+            IpcError::Unauthorized { ref action, .. } if action == "io.github.hidra.configure"
+        ),
+        "expected Unauthorized for io.github.hidra.configure on SaveToOnboard with dpi_stages, got: {save_stages_err:?}"
     );
 
     daemon
@@ -536,7 +555,7 @@ fn test_save_to_onboard_authorized_through_unix_socket() {
 
     let client = UnixSocketClient::new(socket_path);
     let outcome = client
-        .save_to_onboard(TEST_DEVICE_ID, None)
+        .save_to_onboard(TEST_DEVICE_ID, None, None)
         .expect("authorized SaveToOnboard should succeed");
     assert_eq!(outcome.device_id, TEST_DEVICE_ID);
     assert_eq!(outcome.slot, 0);

@@ -6,8 +6,8 @@ use hidra_core::backend::{
 };
 use hidra_core::model::{HidInterfaceInfo, UsbNonHidInfo};
 use hidra_core::{
-    ConfigChange, DeviceConfigFile, DeviceSnapshot, DiscoveryResult, InspectError, SessionError,
-    StructuredSnapshot,
+    ConfigChange, DeviceConfigFile, DeviceSnapshot, DiscoveryResult, DpiStageConfig, InspectError,
+    SessionError, StructuredSnapshot,
 };
 use hidra_ipc::{
     ApplyChangesOutcome, FrameError, HidraService, IpcError, IpcRequest, IpcResponse,
@@ -133,6 +133,7 @@ fn test_frame_round_trip() {
         payload: RequestPayload::SaveToOnboard {
             target: "046d:c547@1-2:1".to_string(),
             slot: Some(1),
+            dpi_stages: None,
         },
     };
     let mut save_onboard_wire = Vec::new();
@@ -454,7 +455,7 @@ fn test_local_hidra_service_ref_save_to_onboard_unsupported_and_missing() {
     let borrowed = LocalHidraServiceRef::new(&hid, &non_hid);
 
     let err = borrowed
-        .save_to_onboard("1234:5678@usb-9", None)
+        .save_to_onboard("1234:5678@usb-9", None, None)
         .expect_err("generic mouse should not support onboard save");
     assert_eq!(
         err,
@@ -464,7 +465,7 @@ fn test_local_hidra_service_ref_save_to_onboard_unsupported_and_missing() {
     );
 
     let missing_err = borrowed
-        .save_to_onboard("missing-id", None)
+        .save_to_onboard("missing-id", None, None)
         .expect_err("missing device should return NotFound");
     assert_eq!(
         missing_err,
@@ -472,4 +473,50 @@ fn test_local_hidra_service_ref_save_to_onboard_unsupported_and_missing() {
             target: "missing-id".to_string(),
         }
     );
+}
+
+#[test]
+fn test_save_to_onboard_deserializes_legacy_payload_without_dpi_stages() {
+    let json = r#"{
+        "protocol_version": 1,
+        "payload": {
+            "SaveToOnboard": {
+                "target": "046d:c547@1-2:1",
+                "slot": 1
+            }
+        }
+    }"#;
+    let req: IpcRequest = serde_json::from_str(json).expect("legacy SaveToOnboard should parse");
+    assert_eq!(
+        req.payload,
+        RequestPayload::SaveToOnboard {
+            target: "046d:c547@1-2:1".to_string(),
+            slot: Some(1),
+            dpi_stages: None,
+        }
+    );
+}
+
+#[test]
+fn test_save_to_onboard_round_trips_dpi_stages() {
+    let stages = DpiStageConfig {
+        slots: vec![Some(800), Some(1600), None, Some(3200), None],
+        default_index: 1,
+        switched_index: Some(0),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+    let req = IpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        payload: RequestPayload::SaveToOnboard {
+            target: "046d:c547@1-2:1".to_string(),
+            slot: Some(2),
+            dpi_stages: Some(stages),
+        },
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &req).expect("write_frame save_onboard with dpi_stages");
+    let decoded: IpcRequest =
+        read_frame(&mut Cursor::new(&wire)).expect("read_frame save_onboard with dpi_stages");
+    assert_eq!(decoded, req);
 }
