@@ -1,11 +1,12 @@
 use crate::backend::HidTransport;
+use crate::capabilities::DpiStageConfig;
 use crate::session::SessionError;
 use crate::vendor::logitech::hidpp::{
     FEATURE_IROOT, HidppCallError, format_hidpp2_error, send_and_receive_checked,
 };
 use crate::vendor::logitech::inspect::{
     EXT_REPORT_RATES_HZ, FEATURE_ID_ADJUSTABLE_DPI, FEATURE_ID_EXT_REPORT_RATE,
-    FEATURE_ID_ONBOARD_PROFILES, FEATURE_ID_REPORT_RATE,
+    FEATURE_ID_ONBOARD_PROFILES, FEATURE_ID_REPORT_RATE, parse_dpi_list,
 };
 
 /// Supported `0x8100` (`OnboardProfiles`) memory model identifier.
@@ -25,7 +26,6 @@ pub(crate) const PROFILE_OFFSET_REPORT_RATE: usize = 0x00;
 pub(crate) const PROFILE_OFFSET_DEFAULT_DPI_IDX: usize = 0x01;
 
 /// Byte offset of the switched DPI slot index in supported profile formats.
-#[allow(dead_code)]
 pub(crate) const PROFILE_OFFSET_SWITCHED_DPI_IDX: usize = 0x02;
 
 /// Starting byte offset of the 5 little-endian `u16` DPI stage slots.
@@ -34,14 +34,24 @@ pub(crate) const PROFILE_OFFSET_DPI_SLOTS: usize = 0x03;
 /// Number of DPI stage slots stored in supported profile formats.
 pub(crate) const PROFILE_DPI_SLOT_COUNT: usize = 5;
 
+/// Hardware DPI constraints reported by HID++ feature `0x2201` (`AdjustableDPI`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DpiConstraints {
+    pub min: Option<u16>,
+    pub max: Option<u16>,
+    pub step: Option<u16>,
+    pub presets: Vec<u16>,
+}
+
 /// Declarative binary layout for a Logitech HID++ `0x8100` profile format,
 /// keyed by `(memory_model_id, profile_format_id)` instead of device model or PID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProfileLayout {
+pub(crate) struct ProfileLayout {
     memory_model_id: u8,
     profile_format_id: u8,
     report_rate_offset: usize,
     default_dpi_idx_offset: usize,
+    switched_dpi_idx_offset: usize,
     dpi_slots_offset: usize,
     dpi_slot_count: usize,
 }
@@ -58,6 +68,7 @@ const SUPPORTED_LAYOUTS: [ProfileLayout; 2] = [
         profile_format_id: SUPPORTED_PROFILE_FORMAT_ID,
         report_rate_offset: PROFILE_OFFSET_REPORT_RATE,
         default_dpi_idx_offset: PROFILE_OFFSET_DEFAULT_DPI_IDX,
+        switched_dpi_idx_offset: PROFILE_OFFSET_SWITCHED_DPI_IDX,
         dpi_slots_offset: PROFILE_OFFSET_DPI_SLOTS,
         dpi_slot_count: PROFILE_DPI_SLOT_COUNT,
     },
@@ -66,6 +77,7 @@ const SUPPORTED_LAYOUTS: [ProfileLayout; 2] = [
         profile_format_id: PROFILE_FORMAT_ID_V5,
         report_rate_offset: PROFILE_OFFSET_REPORT_RATE,
         default_dpi_idx_offset: PROFILE_OFFSET_DEFAULT_DPI_IDX,
+        switched_dpi_idx_offset: PROFILE_OFFSET_SWITCHED_DPI_IDX,
         dpi_slots_offset: PROFILE_OFFSET_DPI_SLOTS,
         dpi_slot_count: PROFILE_DPI_SLOT_COUNT,
     },
@@ -196,10 +208,8 @@ fn read_mode(
 }
 
 fn resolve_target_slot(
-    transport: &mut dyn HidTransport,
-    device_index: u8,
-    onboard_idx: u8,
     slot_count: u8,
+    active_slot: u8,
     requested_slot: Option<u8>,
 ) -> Result<u8, SessionError> {
     if let Some(slot) = requested_slot {
@@ -210,7 +220,7 @@ fn resolve_target_slot(
         }
         return Ok(slot);
     }
-    read_active_slot(transport, device_index, onboard_idx, slot_count)
+    Ok(active_slot)
 }
 
 fn read_active_slot(
@@ -335,10 +345,211 @@ fn read_sector(
     Ok(sector)
 }
 
+fn read_dpi_constraints(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+) -> Result<Option<DpiConstraints>, SessionError> {
+    let Some(dpi_idx) = resolve_feature_index(transport, device_index, FEATURE_ID_ADJUSTABLE_DPI)?
+    else {
+        return Ok(None);
+    };
+    let reply = send_and_receive_checked(transport, device_index, dpi_idx, 0x01, &[0x00])
+        .map_err(|err| map_call_error(err, "reading DPI constraints"))?;
+    let (min, max, step, presets) = parse_dpi_list(&reply);
+    Ok(Some(DpiConstraints {
+        min,
+        max,
+        step,
+        presets,
+    }))
+}
+
+pub(crate) fn validate_dpi_stages(
+    stages: &DpiStageConfig,
+    layout: &ProfileLayout,
+    constraints: Option<&DpiConstraints>,
+) -> Result<(), SessionError> {
+    if stages.slots.len() != layout.dpi_slot_count {
+        return Err(SessionError::Protocol(format!(
+            "expected {} DPI stage slots, got {}",
+            layout.dpi_slot_count,
+            stages.slots.len()
+        )));
+    }
+
+    if !stages.slots.iter().any(Option::is_some) {
+        return Err(SessionError::Protocol(
+            "at least one DPI stage slot must be enabled".to_string(),
+        ));
+    }
+
+    let default_idx = usize::from(stages.default_index);
+    if default_idx >= layout.dpi_slot_count {
+        return Err(SessionError::Protocol(format!(
+            "default DPI slot index {default_idx} is out of range (0..{})",
+            layout.dpi_slot_count
+        )));
+    }
+    if stages.slots[default_idx].is_none() {
+        return Err(SessionError::Protocol(format!(
+            "default DPI slot index {default_idx} points to a disabled slot"
+        )));
+    }
+
+    if let Some(switched_raw) = stages.switched_index {
+        let switched_idx = usize::from(switched_raw);
+        if switched_idx >= layout.dpi_slot_count {
+            return Err(SessionError::Protocol(format!(
+                "switched DPI slot index {switched_idx} is out of range (0..{})",
+                layout.dpi_slot_count
+            )));
+        }
+        if stages.slots[switched_idx].is_none() {
+            return Err(SessionError::Protocol(format!(
+                "switched DPI slot index {switched_idx} points to a disabled slot"
+            )));
+        }
+    }
+
+    for (slot_idx, slot) in stages.slots.iter().enumerate() {
+        let Some(dpi) = *slot else {
+            continue;
+        };
+        if dpi == 0 || dpi == u16::MAX {
+            return Err(SessionError::Protocol(format!(
+                "DPI value {dpi} in slot {slot_idx} is reserved for disabled slots"
+            )));
+        }
+        if let Some(c) = constraints {
+            if !c.presets.is_empty() {
+                if !c.presets.contains(&dpi) {
+                    return Err(SessionError::Protocol(format!(
+                        "DPI value {dpi} in slot {slot_idx} is not in supported presets {:?}",
+                        c.presets
+                    )));
+                }
+            } else {
+                if let Some(min) = c.min
+                    && dpi < min
+                {
+                    return Err(SessionError::Protocol(format!(
+                        "DPI value {dpi} in slot {slot_idx} is below minimum {min}"
+                    )));
+                }
+                if let Some(max) = c.max
+                    && dpi > max
+                {
+                    return Err(SessionError::Protocol(format!(
+                        "DPI value {dpi} in slot {slot_idx} exceeds maximum {max}"
+                    )));
+                }
+                if let (Some(min), Some(step)) = (c.min, c.step)
+                    && step > 0
+                    && !(dpi - min).is_multiple_of(step)
+                {
+                    return Err(SessionError::Protocol(format!(
+                        "DPI value {dpi} in slot {slot_idx} is not aligned to step {step} from minimum {min}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads multi-slot DPI configuration from the active HID++ `0x8100` onboard profile sector.
+///
+/// Returns `Ok(None)` when the device does not expose `0x8100` or uses an unsupported
+/// `(memory_model_id, profile_format_id)` layout.
+#[allow(dead_code)]
+pub(crate) fn read_onboard_dpi_stages(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+) -> Result<Option<DpiStageConfig>, SessionError> {
+    let Some(onboard_idx) =
+        resolve_feature_index(transport, device_index, FEATURE_ID_ONBOARD_PROFILES)?
+    else {
+        return Ok(None);
+    };
+
+    let desc = read_descriptor(transport, device_index, onboard_idx)?;
+    let Some(layout) = lookup_profile_layout(desc.memory_model_id, desc.profile_format_id) else {
+        return Ok(None);
+    };
+    if desc.slot_count == 0 {
+        return Err(SessionError::Protocol(
+            "onboard profile descriptor reported zero profile slots".to_string(),
+        ));
+    }
+    let min_len = layout.min_sector_len();
+    if usize::from(desc.sector_size) < min_len {
+        return Err(SessionError::Protocol(format!(
+            "onboard profile sector size {} is too small (minimum {})",
+            desc.sector_size, min_len
+        )));
+    }
+
+    let active_slot = read_active_slot(transport, device_index, onboard_idx, desc.slot_count)?;
+    let sector = read_sector(
+        transport,
+        device_index,
+        onboard_idx,
+        u16::from(active_slot),
+        usize::from(desc.sector_size),
+    )?;
+
+    let payload_len = sector.len() - 2;
+    let expected_crc = crc16_ccitt(&sector[..payload_len]);
+    let actual_crc = u16::from_be_bytes([sector[payload_len], sector[payload_len + 1]]);
+    if actual_crc != expected_crc {
+        return Err(SessionError::Protocol(format!(
+            "onboard profile sector CRC mismatch (expected 0x{expected_crc:04X}, got 0x{actual_crc:04X})"
+        )));
+    }
+
+    let mut slots = Vec::with_capacity(layout.dpi_slot_count);
+    for i in 0..layout.dpi_slot_count {
+        let offset = layout.dpi_slots_offset + i * 2;
+        let raw = u16::from_le_bytes([sector[offset], sector[offset + 1]]);
+        slots.push(if raw == 0x0000 || raw == 0xFFFF {
+            None
+        } else {
+            Some(raw)
+        });
+    }
+
+    let default_index = sector[layout.default_dpi_idx_offset];
+    if usize::from(default_index) >= layout.dpi_slot_count {
+        return Err(SessionError::Protocol(format!(
+            "default DPI slot index {default_index} is out of range (0..{})",
+            layout.dpi_slot_count
+        )));
+    }
+
+    let raw_switched = sector[layout.switched_dpi_idx_offset];
+    let switched_index = if usize::from(raw_switched) < layout.dpi_slot_count
+        && slots[usize::from(raw_switched)].is_some()
+    {
+        Some(raw_switched)
+    } else {
+        None
+    };
+
+    Ok(Some(DpiStageConfig {
+        slots,
+        default_index,
+        switched_index,
+        has_cycle_control: false,
+        has_shift_control: false,
+    }))
+}
+
 fn patch_profile_sector(
     sector: &mut [u8],
     layout: &ProfileLayout,
     dpi: Option<u16>,
+    dpi_stages: Option<&DpiStageConfig>,
     polling_rate_hz: Option<u16>,
 ) -> Result<(), SessionError> {
     let min_len = layout.min_sector_len();
@@ -364,7 +575,17 @@ fn patch_profile_sector(
             encode_report_rate_period_ms(hz, layout.profile_format_id)?;
     }
 
-    if let Some(dpi_value) = dpi {
+    if let Some(stages) = dpi_stages {
+        sector[layout.default_dpi_idx_offset] = stages.default_index;
+        if let Some(switched_idx) = stages.switched_index {
+            sector[layout.switched_dpi_idx_offset] = switched_idx;
+        }
+        for (i, slot) in stages.slots.iter().enumerate() {
+            let slot_offset = layout.dpi_slots_offset + i * 2;
+            let raw = slot.unwrap_or(0x0000);
+            sector[slot_offset..slot_offset + 2].copy_from_slice(&raw.to_le_bytes());
+        }
+    } else if let Some(dpi_value) = dpi {
         let default_dpi_idx = usize::from(sector[layout.default_dpi_idx_offset]);
         if default_dpi_idx >= layout.dpi_slot_count {
             return Err(SessionError::Protocol(format!(
@@ -428,13 +649,15 @@ fn write_sector(
     Ok(())
 }
 
-/// Reads the target (or active) HID++ `0x8100` onboard profile sector, patches runtime DPI and
-/// polling rate while preserving all other bytes, recomputes the trailing CRC-16/CCITT checksum,
-/// writes the updated sector back to onboard memory, and verifies the write by reading back.
+/// Reads the target (or active) HID++ `0x8100` onboard profile sector, patches runtime DPI (or
+/// an explicit multi-slot `DpiStageConfig`) and polling rate while preserving all other bytes,
+/// recomputes the trailing CRC-16/CCITT checksum, writes the updated sector back to onboard
+/// memory, and verifies the write by reading back.
 pub(crate) fn save_hidpp_onboard_profile(
     transport: &mut dyn HidTransport,
     device_index: u8,
     requested_slot: Option<u8>,
+    dpi_stages: Option<&DpiStageConfig>,
 ) -> Result<OnboardSaveResult, SessionError> {
     let onboard_idx = resolve_feature_index(transport, device_index, FEATURE_ID_ONBOARD_PROFILES)?
         .ok_or_else(|| {
@@ -447,22 +670,27 @@ pub(crate) fn save_hidpp_onboard_profile(
     let layout = validate_descriptor(&desc)?;
 
     let mode = read_mode(transport, device_index, onboard_idx)?;
-    let slot = resolve_target_slot(
-        transport,
-        device_index,
-        onboard_idx,
-        desc.slot_count,
-        requested_slot,
-    )?;
 
-    let dpi = read_runtime_dpi(transport, device_index)?;
+    if let Some(stages) = dpi_stages {
+        let constraints = read_dpi_constraints(transport, device_index)?;
+        validate_dpi_stages(stages, &layout, constraints.as_ref())?;
+    }
+
+    let active_slot = read_active_slot(transport, device_index, onboard_idx, desc.slot_count)?;
+    let slot = resolve_target_slot(desc.slot_count, active_slot, requested_slot)?;
+
+    let dpi = if dpi_stages.is_some() {
+        None
+    } else {
+        read_runtime_dpi(transport, device_index)?
+    };
     let polling_rate_hz = read_runtime_polling_rate_hz(transport, device_index)?;
 
     let sector_id = u16::from(slot);
     let sector_size = usize::from(desc.sector_size);
     let mut sector = read_sector(transport, device_index, onboard_idx, sector_id, sector_size)?;
 
-    patch_profile_sector(&mut sector, &layout, dpi, polling_rate_hz)?;
+    patch_profile_sector(&mut sector, &layout, dpi, dpi_stages, polling_rate_hz)?;
     write_sector(transport, device_index, onboard_idx, sector_id, &sector)?;
 
     // Read back the sector to confirm flash actually persisted the updated bytes.
@@ -473,9 +701,20 @@ pub(crate) fn save_hidpp_onboard_profile(
         )));
     }
 
-    // Activate the saved DPI value immediately so the sensor doesn't stay on a different stage.
-    if let Some(dpi_value) = dpi {
-        write_runtime_dpi(transport, device_index, dpi_value)?;
+    // Activate the saved DPI value immediately only when saving to the currently active slot.
+    if slot == active_slot {
+        let target_runtime_dpi = if let Some(stages) = dpi_stages {
+            stages
+                .slots
+                .get(usize::from(stages.default_index))
+                .copied()
+                .flatten()
+        } else {
+            dpi
+        };
+        if let Some(dpi_value) = target_runtime_dpi {
+            write_runtime_dpi(transport, device_index, dpi_value)?;
+        }
     }
 
     let mut notes = Vec::new();
