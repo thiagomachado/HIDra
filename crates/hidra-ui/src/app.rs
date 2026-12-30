@@ -1,7 +1,8 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
+use crate::mouse_detail_model::can_disable_dpi_slot;
 use crate::theme::ThemeMode;
 use hidra_core::backup::{BackupStore, FsBackupStore};
-use hidra_core::capabilities::{DeviceCapability, DeviceInspection, ProfileMode};
+use hidra_core::capabilities::{DeviceCapability, DeviceInspection, DpiStageConfig, ProfileMode};
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
 use hidra_core::session::{ConfigChange, ONBOARD_RUNTIME_NOTE};
@@ -62,6 +63,8 @@ pub struct DetailEditState {
     pub has_unsaved_onboard_changes: bool,
     pub onboard_status: Option<String>,
     pub dpi_draft: Option<u16>,
+    pub dpi_stages_draft: Option<DpiStageConfig>,
+    pub selected_dpi_slot: usize,
     pub feedback: Option<ActionFeedback>,
     pub previous_inspection: Option<Box<DeviceInspection>>,
 }
@@ -77,6 +80,7 @@ enum PendingTask {
         device_id: String,
         request_id: u64,
         slot: Option<u8>,
+        dpi_stages: Option<DpiStageConfig>,
     },
 }
 
@@ -106,6 +110,10 @@ pub enum Message {
     },
     DpiSliderChanged(u16),
     DpiSliderReleased,
+    SelectDpiSlot(usize),
+    ToggleDpiSlotEnabled(usize),
+    SetDefaultDpiSlot(usize),
+    SetSwitchedDpiSlot(usize),
     SetDpi(u16),
     SetPollingRate(u16),
     SetProfileMode(ProfileMode),
@@ -350,8 +358,23 @@ impl AppState {
                     return (false, None);
                 }
                 *inspection = match result {
-                    Ok(data) => InspectionState::Loaded(data),
-                    Err(err) => InspectionState::Error(err),
+                    Ok(data) => {
+                        let stages = data.telemetry.dpi.as_ref().and_then(|d| d.stages.clone());
+                        edit.selected_dpi_slot = stages
+                            .as_ref()
+                            .map(|s| {
+                                let idx = usize::from(s.default_index);
+                                if idx < s.slots.len() { idx } else { 0 }
+                            })
+                            .unwrap_or(0);
+                        edit.dpi_stages_draft = stages;
+                        InspectionState::Loaded(data)
+                    }
+                    Err(err) => {
+                        edit.dpi_stages_draft = None;
+                        edit.selected_dpi_slot = 0;
+                        InspectionState::Error(err)
+                    }
                 };
                 edit.dpi_draft = None;
                 (true, None)
@@ -372,25 +395,172 @@ impl AppState {
                 (true, None)
             }
             Message::DpiSliderReleased => {
-                let (draft, current_dpi) = match &mut self.screen {
+                let (draft, current_dpi, stage_update) = match &mut self.screen {
                     ActiveScreen::MouseDetail {
                         inspection: InspectionState::Loaded(data),
                         edit,
                         ..
-                    } if !edit.is_applying && !edit.is_saving_onboard => (
-                        edit.dpi_draft.take(),
-                        data.telemetry.dpi.as_ref().map(|d| d.current),
-                    ),
+                    } if !edit.is_applying && !edit.is_saving_onboard => {
+                        let draft = edit.dpi_draft.take();
+                        let current_dpi = data.telemetry.dpi.as_ref().map(|d| d.current);
+                        let stage_update = if let (Some(dpi), Some(stages)) =
+                            (draft, edit.dpi_stages_draft.as_mut())
+                        {
+                            let idx = edit.selected_dpi_slot;
+                            match stages.slots.get_mut(idx) {
+                                Some(slot @ Some(_)) => {
+                                    let changed = *slot != Some(dpi);
+                                    if changed {
+                                        *slot = Some(dpi);
+                                        edit.has_unsaved_onboard_changes = true;
+                                        edit.onboard_status = None;
+                                    }
+                                    Some((true, changed))
+                                }
+                                _ => Some((false, false)),
+                            }
+                        } else {
+                            None
+                        };
+                        (draft, current_dpi, stage_update)
+                    }
                     _ => return (false, None),
                 };
                 let Some(dpi) = draft else {
                     return (false, None);
                 };
+                if let Some((is_active, slot_changed)) = stage_update {
+                    if !is_active {
+                        return (false, None);
+                    }
+                    if !slot_changed && current_dpi == Some(dpi) {
+                        return (true, None);
+                    }
+                    let pending = self.begin_apply_change(ConfigChange::SetDpi { dpi });
+                    return (pending.is_some(), pending);
+                }
                 if current_dpi == Some(dpi) {
                     return (true, None);
                 }
                 let pending = self.begin_apply_change(ConfigChange::SetDpi { dpi });
                 (pending.is_some(), pending)
+            }
+            Message::SelectDpiSlot(idx) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(_),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying || edit.is_saving_onboard {
+                    return (false, None);
+                }
+                let Some(stages) = &edit.dpi_stages_draft else {
+                    return (false, None);
+                };
+                if idx >= stages.slots.len() {
+                    return (false, None);
+                }
+                edit.selected_dpi_slot = idx;
+                edit.dpi_draft = None;
+                (true, None)
+            }
+            Message::ToggleDpiSlotEnabled(idx) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying || edit.is_saving_onboard {
+                    return (false, None);
+                }
+                let Some(stages) = edit.dpi_stages_draft.as_mut() else {
+                    return (false, None);
+                };
+                let Some(current_slot) = stages.slots.get(idx).copied() else {
+                    return (false, None);
+                };
+                if current_slot.is_some() {
+                    if !can_disable_dpi_slot(
+                        &stages.slots,
+                        stages.default_index,
+                        stages.switched_index,
+                        idx,
+                    ) {
+                        return (false, None);
+                    }
+                    stages.slots[idx] = None;
+                } else {
+                    let initial_dpi = default_enabled_slot_dpi(data, stages);
+                    stages.slots[idx] = Some(initial_dpi);
+                }
+                edit.has_unsaved_onboard_changes = true;
+                edit.onboard_status = None;
+                edit.dpi_draft = None;
+                (true, None)
+            }
+            Message::SetDefaultDpiSlot(idx) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(_),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying || edit.is_saving_onboard {
+                    return (false, None);
+                }
+                let Some(stages) = edit.dpi_stages_draft.as_mut() else {
+                    return (false, None);
+                };
+                if !matches!(stages.slots.get(idx), Some(Some(_))) {
+                    return (false, None);
+                }
+                let Ok(slot_u8) = u8::try_from(idx) else {
+                    return (false, None);
+                };
+                if stages.default_index == slot_u8 {
+                    return (false, None);
+                }
+                stages.default_index = slot_u8;
+                edit.has_unsaved_onboard_changes = true;
+                edit.onboard_status = None;
+                (true, None)
+            }
+            Message::SetSwitchedDpiSlot(idx) => {
+                let ActiveScreen::MouseDetail {
+                    inspection: InspectionState::Loaded(_),
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if edit.is_applying || edit.is_saving_onboard {
+                    return (false, None);
+                }
+                let Some(stages) = edit.dpi_stages_draft.as_mut() else {
+                    return (false, None);
+                };
+                if !matches!(stages.slots.get(idx), Some(Some(_))) {
+                    return (false, None);
+                }
+                let Ok(slot_u8) = u8::try_from(idx) else {
+                    return (false, None);
+                };
+                if stages.switched_index == Some(slot_u8) {
+                    return (false, None);
+                }
+                stages.switched_index = Some(slot_u8);
+                edit.has_unsaved_onboard_changes = true;
+                edit.onboard_status = None;
+                (true, None)
             }
             Message::SetDpi(dpi) => {
                 let current_dpi = match &self.screen {
@@ -635,6 +805,7 @@ impl AppState {
                             .filter(|&s| s > 0)
                     })
                     .or(Some(1));
+                let dpi_stages = edit.dpi_stages_draft.clone();
                 self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
                 let next_req_id = self.next_inspection_request_id;
                 *request_id = next_req_id;
@@ -648,6 +819,7 @@ impl AppState {
                         device_id: device_id.clone(),
                         request_id: next_req_id,
                         slot: target_slot,
+                        dpi_stages,
                     }),
                 )
             }
@@ -707,6 +879,10 @@ impl AppState {
             message,
             Message::SelectDevice(_) | Message::RefreshRequested
         );
+        let saved_ok_refresh = matches!(
+            &message,
+            Message::SaveToOnboardFinished { result: Ok(_), .. }
+        );
         let (applied, pending_task) = self.apply_message_inner(message);
         if !applied {
             return iced::Task::none();
@@ -725,11 +901,24 @@ impl AppState {
                     device_id,
                     request_id,
                     slot,
+                    dpi_stages,
                 } => iced::Task::perform(
-                    run_save_to_onboard(device_id, request_id, slot),
+                    run_save_to_onboard(device_id, request_id, slot, dpi_stages),
                     std::convert::identity,
                 ),
             };
+        }
+        if saved_ok_refresh
+            && let ActiveScreen::MouseDetail {
+                device_id,
+                request_id,
+                ..
+            } = &self.screen
+        {
+            return iced::Task::perform(
+                run_inspection(device_id.clone(), *request_id),
+                std::convert::identity,
+            );
         }
         if is_home_refresh {
             return iced::Task::perform(run_discovery(), Message::DiscoveryFinished);
@@ -894,21 +1083,46 @@ async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChan
     }
 }
 
+fn default_enabled_slot_dpi(data: &DeviceInspection, stages: &DpiStageConfig) -> u16 {
+    let base = data
+        .telemetry
+        .dpi
+        .as_ref()
+        .and_then(|d| d.default.or(Some(d.current)))
+        .or_else(|| stages.slots.iter().flatten().copied().next())
+        .unwrap_or(800);
+    if let Some((min, max)) = data.capabilities.iter().find_map(|cap| match cap {
+        DeviceCapability::Dpi { min, max, .. } => Some((*min, *max)),
+        _ => None,
+    }) {
+        let lo = min.unwrap_or(base);
+        let hi = max.unwrap_or(base).max(lo);
+        return base.clamp(lo, hi);
+    }
+    base
+}
+
 fn save_to_onboard_via_service(
     service: &dyn HidraService,
     device_id: &str,
     slot: Option<u8>,
+    dpi_stages: Option<&DpiStageConfig>,
 ) -> Result<OnboardSavedOutcome, String> {
     service
-        .save_to_onboard(device_id, slot, None)
+        .save_to_onboard(device_id, slot, dpi_stages)
         .map_err(|err| err.to_string())
 }
 
-async fn run_save_to_onboard(device_id: String, request_id: u64, slot: Option<u8>) -> Message {
+async fn run_save_to_onboard(
+    device_id: String,
+    request_id: u64,
+    slot: Option<u8>,
+    dpi_stages: Option<DpiStageConfig>,
+) -> Message {
     let target = device_id.clone();
     let result = match tokio::task::spawn_blocking(move || {
         let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
-        save_to_onboard_via_service(service.as_ref(), &target, slot)
+        save_to_onboard_via_service(service.as_ref(), &target, slot, dpi_stages.as_ref())
     })
     .await
     {
@@ -2256,5 +2470,174 @@ mod tests {
             edit.feedback.as_ref().map(|f| f.messages.as_slice()),
             Some(&["Other note.".to_owned()][..])
         );
+    }
+
+    fn loaded_multi_slot_detail_state() -> AppState {
+        let mut state = loaded_state_with_mice();
+        assert!(state.apply_message(Message::SelectDevice("mouse:1".into())));
+        let mut inspection = sample_inspection("mouse:1");
+        inspection.capabilities.push(DeviceCapability::Dpi {
+            min: Some(100),
+            max: Some(25600),
+            step: Some(50),
+            presets: vec![],
+        });
+        inspection
+            .capabilities
+            .push(DeviceCapability::OnboardProfiles {
+                slot_count: Some(2),
+            });
+        inspection.telemetry.dpi = Some(hidra_core::capabilities::DpiTelemetry {
+            current: 800,
+            default: Some(400),
+            stages: Some(hidra_core::capabilities::DpiStageConfig {
+                slots: vec![Some(400), Some(800), Some(1600), Some(3200), None],
+                default_index: 0,
+                switched_index: Some(2),
+                has_cycle_control: true,
+                has_shift_control: true,
+            }),
+        });
+        inspection.telemetry.profile = Some(hidra_core::capabilities::ProfileSummary {
+            active_slot: Some(1),
+            name: Some("Default".to_owned()),
+            mode: Some(ProfileMode::Onboard),
+        });
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 1,
+            result: Ok(Box::new(inspection)),
+        }));
+        state
+    }
+
+    #[test]
+    fn test_select_and_edit_dpi_slot_updates_draft_and_marks_unsaved() {
+        let mut state = loaded_multi_slot_detail_state();
+
+        // Select slot 2 (0-based index 1).
+        assert!(state.apply_message(Message::SelectDpiSlot(1)));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.selected_dpi_slot, 1);
+            assert!(!edit.has_unsaved_onboard_changes);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Drag slider to 1200 and release -> updates draft slot[1], marks unsaved, sends live SetDpi.
+        assert!(state.apply_message(Message::DpiSliderChanged(1200)));
+        let (released, pending) = state.apply_message_inner(Message::DpiSliderReleased);
+        assert!(released);
+        assert_eq!(
+            pending,
+            Some(PendingTask::ApplyChange {
+                device_id: "mouse:1".to_owned(),
+                request_id: 2,
+                change: ConfigChange::SetDpi { dpi: 1200 },
+            })
+        );
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(edit.has_unsaved_onboard_changes);
+            assert_eq!(
+                edit.dpi_stages_draft.as_ref().and_then(|s| s.slots[1]),
+                Some(1200)
+            );
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_toggle_dpi_slot_enabled_guards_last_active_default_and_shift() {
+        let mut state = loaded_multi_slot_detail_state();
+
+        // Cannot disable default slot (0) or shift slot (2).
+        assert!(!state.apply_message(Message::ToggleDpiSlotEnabled(0)));
+        assert!(!state.apply_message(Message::ToggleDpiSlotEnabled(2)));
+
+        // Can disable slot 1 and slot 3.
+        assert!(state.apply_message(Message::ToggleDpiSlotEnabled(1)));
+        assert!(state.apply_message(Message::ToggleDpiSlotEnabled(3)));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            let draft = edit.dpi_stages_draft.as_ref().expect("draft should exist");
+            assert_eq!(draft.slots[1], None);
+            assert_eq!(draft.slots[3], None);
+            assert!(edit.has_unsaved_onboard_changes);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Re-enable slot 5 (index 4).
+        assert!(state.apply_message(Message::ToggleDpiSlotEnabled(4)));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            let draft = edit.dpi_stages_draft.as_ref().expect("draft should exist");
+            assert!(draft.slots[4].is_some());
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+
+        // Last active slot guard when only one slot is active.
+        if let ActiveScreen::MouseDetail { edit, .. } = &mut state.screen {
+            edit.dpi_stages_draft = Some(hidra_core::capabilities::DpiStageConfig {
+                slots: vec![Some(800), None],
+                default_index: 0,
+                switched_index: None,
+                has_cycle_control: false,
+                has_shift_control: false,
+            });
+        }
+        assert!(!state.apply_message(Message::ToggleDpiSlotEnabled(0)));
+    }
+
+    #[test]
+    fn test_set_default_and_shift_slot_only_accept_active_slots() {
+        let mut state = loaded_multi_slot_detail_state();
+
+        // Disabled slot 5 (index 4) must be ignored.
+        assert!(!state.apply_message(Message::SetDefaultDpiSlot(4)));
+        assert!(!state.apply_message(Message::SetSwitchedDpiSlot(4)));
+
+        // Out-of-bounds slot ignored.
+        assert!(!state.apply_message(Message::SetDefaultDpiSlot(9)));
+        assert!(!state.apply_message(Message::SetSwitchedDpiSlot(9)));
+
+        // Active slots update draft and mark unsaved.
+        assert!(state.apply_message(Message::SetDefaultDpiSlot(1)));
+        assert!(state.apply_message(Message::SetSwitchedDpiSlot(3)));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            let draft = edit.dpi_stages_draft.as_ref().expect("draft should exist");
+            assert_eq!(draft.default_index, 1);
+            assert_eq!(draft.switched_index, Some(3));
+            assert!(edit.has_unsaved_onboard_changes);
+        } else {
+            panic!("expected MouseDetail screen");
+        }
+    }
+
+    #[test]
+    fn test_save_to_onboard_failure_preserves_dpi_stages_draft() {
+        let mut state = loaded_multi_slot_detail_state();
+        assert!(state.apply_message(Message::SetDefaultDpiSlot(1)));
+        assert!(state.apply_message(Message::RequestSaveToOnboard));
+        assert!(state.apply_message(Message::ConfirmSaveToOnboard));
+        assert!(state.apply_message(Message::SaveToOnboardFinished {
+            device_id: "mouse:1".to_owned(),
+            request_id: 2,
+            result: Err("write failed".to_owned()),
+        }));
+
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert!(edit.has_unsaved_onboard_changes);
+            assert_eq!(
+                edit.dpi_stages_draft.as_ref().map(|s| s.default_index),
+                Some(1)
+            );
+            assert_eq!(
+                edit.feedback.as_ref().map(|f| f.kind),
+                Some(ActionFeedbackKind::Error)
+            );
+        } else {
+            panic!("expected MouseDetail screen");
+        }
     }
 }

@@ -10,7 +10,8 @@ use crate::app::{
 use crate::assets::{HardwarePhoto, hardware_image};
 use crate::model::DeviceCardModel;
 use crate::mouse_detail_model::{
-    BatterySeverity, DpiSectionView, MouseDetailModel, PollingSectionView, ProfileView,
+    BatterySeverity, DpiSectionView, DpiStagesView, MouseDetailModel, PollingSectionView,
+    ProfileView,
 };
 use crate::screens::chrome::{header_bar, horizontal_rule, vertical_rule};
 use crate::theme::{
@@ -309,7 +310,7 @@ fn center_stage<'a>(
                 stage_col = stage_col.push(warnings_banner(&model.warnings, palette));
             }
 
-            stage_col = stage_col.push(dpi_section(&model.dpi, edit.dpi_draft, is_busy, palette));
+            stage_col = stage_col.push(dpi_section(&model.dpi, edit, is_busy, palette));
             stage_col = stage_col.push(polling_section(&model.polling, is_busy, palette));
 
             scrollable(
@@ -553,10 +554,17 @@ fn warnings_banner<'a>(warnings: &[String], palette: Palette) -> Element<'a, Mes
 
 fn dpi_section<'a>(
     dpi: &DpiSectionView,
-    dpi_draft: Option<u16>,
+    edit: &'a DetailEditState,
     is_busy: bool,
     palette: Palette,
 ) -> Element<'a, Message> {
+    if let Some(inspected_stages) = &dpi.stages {
+        let draft_view = edit.dpi_stages_draft.as_ref().map(DpiStagesView::from_config);
+        let stages = draft_view.as_ref().unwrap_or(inspected_stages);
+        return multi_slot_dpi_section(dpi, stages, edit, is_busy, palette);
+    }
+
+    let dpi_draft = edit.dpi_draft;
     let mut header = column![
         text("DPI")
             .font(font_display(Weight::Semibold))
@@ -690,6 +698,199 @@ fn dpi_section<'a>(
     }
 
     section.into()
+}
+
+fn multi_slot_dpi_section<'a>(
+    dpi: &DpiSectionView,
+    stages: &DpiStagesView,
+    edit: &'a DetailEditState,
+    is_busy: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let mut header = column![
+        text("DPI Stages")
+            .font(font_display(Weight::Semibold))
+            .size(15)
+            .color(palette.text_primary),
+    ]
+    .spacing(3);
+
+    if let Some(subtitle) = &dpi.subtitle {
+        header = header.push(
+            text(subtitle.clone())
+                .font(font_ui(Weight::Normal))
+                .size(12)
+                .color(palette.text_secondary),
+        );
+    }
+
+    let selected_idx = edit
+        .selected_dpi_slot
+        .min(stages.slots.len().saturating_sub(1));
+
+    let mut chips_row = row![].spacing(8).width(Length::Fill);
+    for chip in &stages.slots {
+        let is_selected = chip.index == selected_idx;
+        let on_press = (!is_busy).then_some(Message::SelectDpiSlot(chip.index));
+        chips_row = chips_row.push(option_tile(
+            chip.label.clone(),
+            is_selected,
+            on_press,
+            palette,
+        ));
+    }
+
+    let mut inner = column![chips_row].spacing(14).width(Length::Fill);
+
+    if let Some(selected) = stages.slots.get(selected_idx) {
+        let mut status_badges = row![
+            text(format!("Slot {}", selected.slot_number))
+                .font(font_ui(Weight::Medium))
+                .size(13)
+                .color(palette.text_primary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if selected.is_default {
+            status_badges = status_badges.push(
+                text("Default ★")
+                    .font(font_ui(Weight::Medium))
+                    .size(11)
+                    .color(palette.accent),
+            );
+        }
+        if selected.is_switched {
+            status_badges = status_badges.push(
+                text("Shift ◆")
+                    .font(font_ui(Weight::Medium))
+                    .size(11)
+                    .color(palette.accent),
+            );
+        }
+
+        if let Some(slot_dpi) = selected.dpi {
+            let display_dpi = edit.dpi_draft.unwrap_or(slot_dpi);
+            status_badges = status_badges.push(Space::new().width(Length::Fill));
+            status_badges = status_badges.push(
+                text(format!("{display_dpi} DPI"))
+                    .font(font_mono(Weight::Semibold))
+                    .size(20)
+                    .color(palette.text_primary),
+            );
+            inner = inner.push(status_badges);
+
+            if let Some(range) = &dpi.range {
+                if dpi.editable && range.max > range.min && !is_busy {
+                    let step = range.step.filter(|&s| s > 0).unwrap_or(1);
+                    let aligned_max = range.min + ((range.max - range.min) / step) * step;
+                    let clamped = display_dpi.clamp(range.min, aligned_max);
+                    let dpi_slider =
+                        slider(range.min..=aligned_max, clamped, Message::DpiSliderChanged)
+                            .step(step)
+                            .on_release(Message::DpiSliderReleased)
+                            .width(Length::Fill)
+                            .style(dpi_slider_style(palette));
+
+                    let bounds = row![
+                        text(format!("{} DPI", range.min))
+                            .font(font_mono(Weight::Normal))
+                            .size(11)
+                            .color(palette.text_muted),
+                        Space::new().width(Length::Fill),
+                        text(format!("{aligned_max} DPI"))
+                            .font(font_mono(Weight::Normal))
+                            .size(11)
+                            .color(palette.text_muted),
+                    ];
+
+                    inner = inner.push(column![dpi_slider, bounds].spacing(6).width(Length::Fill));
+                } else {
+                    let ratio = if range.max > range.min {
+                        ((f32::from(display_dpi) - f32::from(range.min))
+                            / (f32::from(range.max) - f32::from(range.min)))
+                        .clamp(0.0, 1.0)
+                    } else {
+                        range.fill_ratio
+                    };
+                    inner = inner.push(dpi_progress_bar(range.min, range.max, ratio, palette));
+                }
+            }
+        } else {
+            status_badges = status_badges.push(Space::new().width(Length::Fill));
+            status_badges = status_badges.push(
+                text("Off")
+                    .font(font_mono(Weight::Semibold))
+                    .size(16)
+                    .color(palette.text_muted),
+            );
+            inner = inner.push(status_badges);
+            inner = inner.push(
+                text("This DPI slot is disabled. Enable it to edit its DPI value.")
+                    .font(font_ui(Weight::Normal))
+                    .size(12)
+                    .color(palette.text_secondary),
+            );
+        }
+
+        let toggle_label = if selected.dpi.is_some() {
+            "Disable Slot"
+        } else {
+            "Enable Slot"
+        };
+        let can_toggle = !is_busy && (selected.dpi.is_none() || selected.can_disable);
+        let toggle_btn = button(
+            text(toggle_label)
+                .font(font_ui(Weight::Medium))
+                .size(12)
+                .wrapping(Wrapping::None),
+        )
+        .padding(Padding::from([7, 12]))
+        .style(secondary_button_style(palette))
+        .on_press_maybe(can_toggle.then_some(Message::ToggleDpiSlotEnabled(selected.index)));
+
+        let default_btn = button(
+            text("Set as Default ★")
+                .font(font_ui(Weight::Medium))
+                .size(12)
+                .wrapping(Wrapping::None),
+        )
+        .padding(Padding::from([7, 12]))
+        .style(secondary_button_style(palette))
+        .on_press_maybe(
+            (!is_busy && selected.dpi.is_some() && !selected.is_default)
+                .then_some(Message::SetDefaultDpiSlot(selected.index)),
+        );
+
+        let mut actions = row![toggle_btn, default_btn]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        if stages.show_shift_control() {
+            let shift_btn = button(
+                text("Set as Shift ◆")
+                    .font(font_ui(Weight::Medium))
+                    .size(12)
+                    .wrapping(Wrapping::None),
+            )
+            .padding(Padding::from([7, 12]))
+            .style(secondary_button_style(palette))
+            .on_press_maybe(
+                (!is_busy && selected.dpi.is_some() && !selected.is_switched)
+                    .then_some(Message::SetSwitchedDpiSlot(selected.index)),
+            );
+            actions = actions.push(shift_btn);
+        }
+
+        inner = inner.push(actions);
+    }
+
+    let card = container(inner)
+        .width(Length::Fill)
+        .padding(Padding::from([16, 18]))
+        .style(section_card_style(palette, true));
+
+    column![header, card].spacing(12).width(Length::Fill).into()
 }
 
 fn dpi_progress_bar<'a>(min: u16, max: u16, ratio: f32, palette: Palette) -> Element<'a, Message> {
@@ -1533,5 +1734,48 @@ mod tests {
         let model = MouseDetailModel::from_inspection(&long_insp);
         let left = stage_header_identity(&model, ThemeMode::Dark.palette());
         assert_eq!(left.as_widget().size().width, Length::Fill);
+    }
+
+    #[rstest]
+    #[case(ThemeMode::Dark)]
+    #[case(ThemeMode::Light)]
+    fn test_view_renders_multi_slot_dpi_editor_in_dark_and_light(#[case] theme: ThemeMode) {
+        use hidra_core::capabilities::DpiStageConfig;
+
+        let mut state = AppState::initial_state();
+        state.theme = theme;
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_cards(),
+            has_permission_denied: false,
+        };
+        let mut insp = full_inspection();
+        let stage_cfg = DpiStageConfig {
+            slots: vec![Some(400), Some(800), Some(1600), Some(3200), None],
+            default_index: 0,
+            switched_index: Some(2),
+            has_cycle_control: true,
+            has_shift_control: true,
+        };
+        insp.telemetry.dpi = Some(DpiTelemetry {
+            current: 800,
+            default: Some(400),
+            stages: Some(stage_cfg.clone()),
+        });
+        let loaded = InspectionState::Loaded(Box::new(insp));
+
+        let edit_active = DetailEditState {
+            dpi_stages_draft: Some(stage_cfg.clone()),
+            selected_dpi_slot: 1,
+            ..DetailEditState::default()
+        };
+        let _el = view(&state, "mouse:1", &loaded, &edit_active);
+
+        let edit_off = DetailEditState {
+            dpi_stages_draft: Some(stage_cfg),
+            selected_dpi_slot: 4,
+            ..DetailEditState::default()
+        };
+        let _el = view(&state, "mouse:1", &loaded, &edit_off);
     }
 }
