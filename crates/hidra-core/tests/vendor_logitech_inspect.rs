@@ -3,7 +3,7 @@ mod common;
 use hidra_core::backend::{HidTransport, TransportError};
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, DeviceCapability, DpiStageConfig, DpiTelemetry,
-    FirmwareComponent, FirmwareEntityType, ProfileMode, ProfileSummary,
+    FirmwareComponent, FirmwareEntityType, LightingEffect, ProfileMode, ProfileSummary,
 };
 use hidra_core::model::ProbeWarning;
 use hidra_core::vendor::logitech::inspect::inspect_hidpp_device;
@@ -149,7 +149,7 @@ fn falls_back_to_iroot_when_feature_set_missing_and_parses_legacy_battery_preset
         // IRoot(0x0001) -> 0 (missing)
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])),
         // Fallback IRoot queries for known feature IDs:
-        // [0x0003, 0x1004, 0x1000, 0x2201, 0x8061, 0x8060, 0x8100, 0x1B04, 0x8070, 0x8071]
+        // [0x0003, 0x1004, 0x1000, 0x2201, 0x8061, 0x8060, 0x8100, 0x1B04, 0x8070, 0x8071, 0x8081]
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x0003
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x1004
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x02])), // 0x1000 -> idx 2
@@ -160,6 +160,7 @@ fn falls_back_to_iroot_when_feature_set_missing_and_parses_legacy_battery_preset
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x1B04
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x8070
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x8071
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[0x00])), // 0x8081
         // 0x1000 BatteryStatus (idx 2): 50%, AlmostFull (2)
         Ok(reply(dev, 0x02, 0x00, &[50, 20, 2])),
         // 0x2201 AdjustableDPI (idx 3): presets [400, 800, 1600, 3200], current 800, default 0
@@ -378,8 +379,8 @@ fn parses_remaining_variants_deduplicates_lighting_and_caps_counts() {
             DeviceCapability::Lighting,
         ]
     );
-    // Only 16 firmware queries were issued despite count=20 (plus 1+1+6 feature table + 2 batt + 1 count + 2 rate + 3 profile = 32)
-    assert_eq!(transport.written.len(), 32);
+    // Only 16 firmware queries were issued despite count=20 (plus 1+1+6 feature table + 2 batt + 1 count + 2 rate + 3 profile + 2 lighting probes = 34)
+    assert_eq!(transport.written.len(), 34);
 
     let battery = details.telemetry.battery.unwrap();
     assert_eq!(battery.percentage, None);
@@ -643,4 +644,123 @@ fn test_inspect_records_warning_and_continues_on_stage_crc_error() {
             .contains(&DeviceCapability::ButtonMapping)
     );
     assert!(details.capabilities.contains(&DeviceCapability::Lighting));
+}
+
+#[test]
+fn inspect_populates_lighting_telemetry_and_single_capability_for_8071_and_8081() {
+    let dev = 0x01;
+    let feat_set_idx = 0x01;
+
+    let mut transport = MockTransport::new(vec![
+        // IRoot(0x0001) -> feature set idx 1
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[feat_set_idx])),
+        // IFeatureSet.getCount() -> 2 features: 0x8081 (idx 1), 0x8071 (idx 2)
+        Ok(reply(dev, feat_set_idx, 0x00, &[2])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x81])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x71])),
+        // 0x8071 (idx 2): fn 0x00 cluster count 0 (G705 style), fn 0x05 sleep-on-idle -> 0 (disabled)
+        Ok(reply(dev, 0x02, 0x00, &[0x00; 16])),
+        Ok(reply(dev, 0x02, 0x05, &[0x00, 0x00])),
+        // 0x8081 (idx 1): fn 0x00 zone info for zones 0, 1, 2
+        Ok(reply(dev, 0x01, 0x00, &[0x00, 0x00, 0x0F])),
+        Ok(reply(dev, 0x01, 0x00, &[0x01, 0x00, 0x0F])),
+        Ok(reply(dev, 0x01, 0x00, &[0x02, 0x00, 0x0F])),
+    ]);
+
+    let details = inspect_hidpp_device(&mut transport, dev);
+
+    assert_eq!(
+        details
+            .capabilities
+            .iter()
+            .filter(|c| **c == DeviceCapability::Lighting)
+            .count(),
+        1,
+        "DeviceCapability::Lighting must be pushed exactly once"
+    );
+
+    let lighting = details
+        .telemetry
+        .lighting
+        .expect("expected lighting telemetry to be populated");
+    assert!(!lighting.onboard_supported);
+    assert!(lighting.sleep_on_idle_supported);
+    assert_eq!(lighting.sleep_on_idle_enabled, Some(false));
+    assert_eq!(lighting.zones.len(), 3);
+    assert!(lighting.zones.iter().all(|z| z.supports_per_zone_color));
+    assert!(
+        lighting.zones[0]
+            .supported_effects
+            .contains(&LightingEffect::Static)
+    );
+    assert!(details.warnings.is_empty());
+}
+
+#[test]
+fn inspect_lighting_protocol_error_records_warning_and_preserves_telemetry() {
+    let dev = 0x01;
+    let feat_set_idx = 0x01;
+
+    let mut transport = MockTransport::new(vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[feat_set_idx])),
+        Ok(reply(dev, feat_set_idx, 0x00, &[3])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x10, 0x00])), // idx 1 -> 0x1000 battery
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x22, 0x01])), // idx 2 -> 0x2201 dpi
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x71])), // idx 3 -> 0x8071 lighting
+        // Battery: 75%, discharging
+        Ok(reply(dev, 0x01, 0x00, &[75, 0, 0])),
+        // DPI: range 400..=3200 step 400, current 800 default 800
+        Ok(reply(
+            dev,
+            0x02,
+            0x01,
+            &[0x00, 0x01, 0x90, 0xE1, 0x90, 0x0C, 0x80],
+        )),
+        Ok(reply(dev, 0x02, 0x02, &[0x00, 0x03, 0x20, 0x03, 0x20])),
+        // 0x8071 fn 0x00 returns transport I/O error
+        Err(TransportError::Io("lighting bus error".into())),
+    ]);
+
+    let details = inspect_hidpp_device(&mut transport, dev);
+
+    assert_eq!(
+        details.telemetry.battery.as_ref().and_then(|b| b.percentage),
+        Some(75)
+    );
+    assert_eq!(
+        details.telemetry.dpi.as_ref().map(|d| d.current),
+        Some(800)
+    );
+    assert!(details.telemetry.lighting.is_none());
+    assert!(
+        details
+            .warnings
+            .iter()
+            .any(|w| matches!(w, ProbeWarning::ProtocolError(msg) if msg.contains("lighting bus error"))),
+        "expected ProtocolError warning for lighting failure, got {:?}",
+        details.warnings
+    );
+}
+
+#[test]
+fn inspect_lighting_permission_denied_halts_immediately() {
+    let dev = 0x01;
+    let feat_set_idx = 0x01;
+
+    let mut transport = MockTransport::new(vec![
+        Ok(reply(dev, FEATURE_IROOT, 0x00, &[feat_set_idx])),
+        Ok(reply(dev, feat_set_idx, 0x00, &[2])),
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x71])), // idx 1 -> 0x8071
+        Ok(reply(dev, feat_set_idx, 0x01, &[0x80, 0x81])), // idx 2 -> 0x8081
+        Err(TransportError::PermissionDenied),
+        // Trailing packet must NOT be read after PermissionDenied
+        Ok(reply(dev, 0x02, 0x00, &[0x00, 0x00, 0x0F])),
+    ]);
+
+    let details = inspect_hidpp_device(&mut transport, dev);
+
+    assert_eq!(details.warnings, vec![ProbeWarning::PermissionDenied]);
+    assert!(details.telemetry.lighting.is_none());
+    let mut trailing = [0u8; 20];
+    assert!(transport.read_timeout(&mut trailing, 0).is_ok());
 }

@@ -377,6 +377,8 @@ fn write_hooks_open_device_path_once_forward_slot_and_propagate_open_errors() {
         Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
         Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
         Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
+        Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
+        Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
     ]);
     let captured = driver
         .capture_snapshot(&slotted_device, &group, &capture_backend)

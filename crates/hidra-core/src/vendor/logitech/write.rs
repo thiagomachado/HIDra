@@ -7,7 +7,8 @@ use crate::backup::{
     format_utc_iso_timestamp,
 };
 use crate::capabilities::{
-    DeviceCapability, DeviceTelemetry, DpiTelemetry, InspectionDetails, ProfileMode, ProfileSummary,
+    DeviceCapability, DeviceTelemetry, DpiTelemetry, InspectionDetails, LightingTelemetry,
+    ProfileMode, ProfileSummary,
 };
 use crate::model::HidDevice;
 use crate::session::{ButtonInfo, ConfigChange, SessionError};
@@ -20,14 +21,20 @@ use crate::vendor::logitech::inspect::{
     FEATURE_ID_FEATURE_SET, FEATURE_ID_ONBOARD_PROFILES, FEATURE_ID_REPORT_RATE,
     FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS, MAX_FEATURE_SET_COUNT, parse_dpi_list,
 };
+use crate::vendor::logitech::lighting::{
+    FEATURE_ID_PER_KEY_LIGHTING_V2, FEATURE_ID_RGB_EFFECTS, LightingApplyRequest, apply_lighting,
+    apply_sleep_on_idle, inspect_lighting, restore_lighting,
+};
 
 const MAX_BUTTON_COUNT: u8 = 64;
-const WRITE_FEATURE_IDS: [u16; 5] = [
+const WRITE_FEATURE_IDS: [u16; 7] = [
     FEATURE_ID_ADJUSTABLE_DPI,
     FEATURE_ID_EXT_REPORT_RATE,
     FEATURE_ID_REPORT_RATE,
     FEATURE_ID_ONBOARD_PROFILES,
     FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS,
+    FEATURE_ID_RGB_EFFECTS,
+    FEATURE_ID_PER_KEY_LIGHTING_V2,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +456,15 @@ pub(crate) fn capture_hidpp_snapshot(
             .collect();
     }
 
+    if (features.contains_key(&FEATURE_ID_RGB_EFFECTS)
+        || features.contains_key(&FEATURE_ID_PER_KEY_LIGHTING_V2))
+        && let Some(lighting) = inspect_lighting(transport, device_index, &features)?
+    {
+        capabilities.push(DeviceCapability::Lighting);
+        telemetry.lighting = Some(lighting.clone());
+        structured.lighting = Some(lighting);
+    }
+
     let captured_at = format_utc_iso_timestamp(SystemTime::now());
     Ok(VendorSessionSnapshot {
         details: InspectionDetails {
@@ -485,6 +501,8 @@ pub(crate) fn apply_hidpp_changes(
     let mut dpi_changes = Vec::new();
     let mut rate_changes = Vec::new();
     let mut button_changes = Vec::new();
+    let mut lighting_changes = Vec::new();
+    let mut sleep_on_idle_changes = Vec::new();
 
     for change in changes {
         match change {
@@ -504,11 +522,27 @@ pub(crate) fn apply_hidpp_changes(
             ConfigChange::RemapButton { .. } | ConfigChange::ResetButton { .. } => {
                 button_changes.push(change);
             }
-            ConfigChange::SetLighting { .. } | ConfigChange::SetLightingSleepOnIdle { .. } => {
-                return Err(SessionError::ValidationFailed {
-                    reason: "lighting configuration is not yet implemented for Logitech devices"
-                        .to_string(),
+            ConfigChange::SetLighting {
+                zone_index,
+                enabled,
+                effect,
+                primary_color,
+                secondary_color,
+                brightness,
+                speed,
+            } => {
+                lighting_changes.push(LightingApplyRequest {
+                    zone_index: *zone_index,
+                    enabled: *enabled,
+                    effect: *effect,
+                    primary_color: *primary_color,
+                    secondary_color: *secondary_color,
+                    brightness: *brightness,
+                    speed: *speed,
                 });
+            }
+            ConfigChange::SetLightingSleepOnIdle { enabled } => {
+                sleep_on_idle_changes.push(*enabled);
             }
         }
     }
@@ -568,6 +602,34 @@ pub(crate) fn apply_hidpp_changes(
         None
     };
 
+    let lighting_features = if !lighting_changes.is_empty() || !sleep_on_idle_changes.is_empty() {
+        let mut features = HashMap::new();
+        if let Some(idx) = resolve_feature_index(transport, device_index, FEATURE_ID_RGB_EFFECTS)? {
+            features.insert(FEATURE_ID_RGB_EFFECTS, idx);
+        }
+        if let Some(idx) =
+            resolve_feature_index(transport, device_index, FEATURE_ID_PER_KEY_LIGHTING_V2)?
+        {
+            features.insert(FEATURE_ID_PER_KEY_LIGHTING_V2, idx);
+        }
+        if !lighting_changes.is_empty()
+            && !features.contains_key(&FEATURE_ID_RGB_EFFECTS)
+            && !features.contains_key(&FEATURE_ID_PER_KEY_LIGHTING_V2)
+        {
+            return Err(SessionError::Protocol(format!(
+                "device does not expose HID++ feature 0x{FEATURE_ID_RGB_EFFECTS:04X} or 0x{FEATURE_ID_PER_KEY_LIGHTING_V2:04X}"
+            )));
+        }
+        if !sleep_on_idle_changes.is_empty() && !features.contains_key(&FEATURE_ID_RGB_EFFECTS) {
+            return Err(SessionError::Protocol(format!(
+                "device does not expose HID++ feature 0x{FEATURE_ID_RGB_EFFECTS:04X} for sleep-on-idle control"
+            )));
+        }
+        Some(features)
+    } else {
+        None
+    };
+
     if let Some(idx) = onboard_idx {
         for mode_byte in mode_bytes {
             write_profile_mode_byte(transport, device_index, idx, mode_byte)?;
@@ -615,6 +677,26 @@ pub(crate) fn apply_hidpp_changes(
                 }
                 _ => unreachable!("button_changes only contains button mutations"),
             }
+        }
+    }
+
+    if let Some(features) = lighting_features {
+        if !lighting_changes.is_empty() {
+            let current =
+                inspect_lighting(transport, device_index, &features)?.unwrap_or(LightingTelemetry {
+                    enabled: true,
+                    zones: Vec::new(),
+                    states: Vec::new(),
+                    sleep_on_idle_supported: false,
+                    sleep_on_idle_enabled: None,
+                    onboard_supported: false,
+                });
+            for req in &lighting_changes {
+                apply_lighting(transport, device_index, &features, &current, req)?;
+            }
+        }
+        for enabled in sleep_on_idle_changes {
+            apply_sleep_on_idle(transport, device_index, &features, enabled)?;
         }
     }
 
@@ -738,6 +820,28 @@ pub(crate) fn restore_hidpp_snapshot(
         None
     };
 
+    let lighting_plan = if let Some(lighting) = structured.lighting.as_ref() {
+        let mut features = HashMap::new();
+        if let Some(idx) = resolve_feature_index(transport, device_index, FEATURE_ID_RGB_EFFECTS)? {
+            features.insert(FEATURE_ID_RGB_EFFECTS, idx);
+        }
+        if let Some(idx) =
+            resolve_feature_index(transport, device_index, FEATURE_ID_PER_KEY_LIGHTING_V2)?
+        {
+            features.insert(FEATURE_ID_PER_KEY_LIGHTING_V2, idx);
+        }
+        if features.is_empty() {
+            notes.push(format!(
+                "Skipped restoring lighting: device does not expose HID++ feature 0x{FEATURE_ID_RGB_EFFECTS:04X} or 0x{FEATURE_ID_PER_KEY_LIGHTING_V2:04X}."
+            ));
+            None
+        } else {
+            Some((features, lighting))
+        }
+    } else {
+        None
+    };
+
     if let Some((idx, mode_byte)) = mode_plan {
         write_profile_mode_byte(transport, device_index, idx, mode_byte)?;
     }
@@ -763,6 +867,10 @@ pub(crate) fn restore_hidpp_snapshot(
                 .unwrap_or(state.cid);
             write_cid_reporting(transport, device_index, idx, state.cid, flags, remap_cid)?;
         }
+    }
+
+    if let Some((features, lighting)) = lighting_plan {
+        restore_lighting(transport, device_index, &features, lighting)?;
     }
 
     Ok(notes)

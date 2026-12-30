@@ -9,6 +9,9 @@ use crate::capabilities::{
 use crate::model::ProbeWarning;
 use crate::session::SessionError;
 use crate::vendor::logitech::hidpp::{FEATURE_IROOT, LONG_REPORT_LEN, send_and_receive_strict};
+use crate::vendor::logitech::lighting::{
+    FEATURE_ID_PER_KEY_LIGHTING_V2, FEATURE_ID_RGB_EFFECTS, inspect_lighting,
+};
 use crate::vendor::logitech::onboard::read_onboard_dpi_stages;
 use crate::vendor::logitech::warning_from_transport_error;
 
@@ -21,7 +24,6 @@ pub(crate) const FEATURE_ID_ADJUSTABLE_DPI: u16 = 0x2201;
 pub(crate) const FEATURE_ID_REPORT_RATE: u16 = 0x8060;
 pub(crate) const FEATURE_ID_EXT_REPORT_RATE: u16 = 0x8061;
 const FEATURE_ID_COLOR_LED_EFFECTS: u16 = 0x8070;
-const FEATURE_ID_RGB_EFFECTS: u16 = 0x8071;
 pub(crate) const FEATURE_ID_ONBOARD_PROFILES: u16 = 0x8100;
 
 pub(crate) const MAX_FEATURE_SET_COUNT: u8 = 128;
@@ -31,7 +33,7 @@ const CID_DPI_SWITCH: u16 = 0x00FD;
 const CID_DPI_UP: u16 = 0x00FE;
 const CID_DPI_DOWN: u16 = 0x00FF;
 pub(crate) const EXT_REPORT_RATES_HZ: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
-const FALLBACK_FEATURE_IDS: [u16; 10] = [
+const FALLBACK_FEATURE_IDS: [u16; 11] = [
     FEATURE_ID_DEVICE_FW_VERSION,
     FEATURE_ID_UNIFIED_BATTERY,
     FEATURE_ID_BATTERY_STATUS,
@@ -42,6 +44,7 @@ const FALLBACK_FEATURE_IDS: [u16; 10] = [
     FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS,
     FEATURE_ID_COLOR_LED_EFFECTS,
     FEATURE_ID_RGB_EFFECTS,
+    FEATURE_ID_PER_KEY_LIGHTING_V2,
 ];
 
 struct QuerySession<'a> {
@@ -567,8 +570,34 @@ pub fn inspect_hidpp_device(
             .capabilities
             .push(DeviceCapability::ButtonMapping);
     }
+
+    if features.contains_key(&FEATURE_ID_RGB_EFFECTS)
+        || features.contains_key(&FEATURE_ID_PER_KEY_LIGHTING_V2)
+    {
+        match inspect_lighting(session.transport, session.device_index, &features) {
+            Ok(lighting) => {
+                session.details.telemetry.lighting = lighting;
+            }
+            Err(SessionError::Transport(TransportError::PermissionDenied)) => {
+                push_warning(
+                    &mut session.details.warnings,
+                    ProbeWarning::PermissionDenied,
+                );
+                session.halted = true;
+                return session.details;
+            }
+            Err(err) => {
+                push_warning(
+                    &mut session.details.warnings,
+                    ProbeWarning::ProtocolError(err.to_string()),
+                );
+            }
+        }
+    }
+
     if features.contains_key(&FEATURE_ID_COLOR_LED_EFFECTS)
         || features.contains_key(&FEATURE_ID_RGB_EFFECTS)
+        || features.contains_key(&FEATURE_ID_PER_KEY_LIGHTING_V2)
     {
         session
             .details

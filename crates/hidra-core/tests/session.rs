@@ -510,6 +510,7 @@ mod session_orchestration {
                             reporting_flags: 0x20,
                             remapped_to: None,
                         }],
+                        lighting: None,
                     },
                     vendor_blob: None,
                 },

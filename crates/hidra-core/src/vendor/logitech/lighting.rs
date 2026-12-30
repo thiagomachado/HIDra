@@ -109,6 +109,9 @@ fn probe_optional(
         Err(HidppCallError::Transport(TransportError::PermissionDenied)) => {
             Err(SessionError::Transport(TransportError::PermissionDenied))
         }
+        Err(HidppCallError::Transport(TransportError::Io(msg))) => {
+            Err(SessionError::Transport(TransportError::Io(msg)))
+        }
         Err(_) => Ok(None),
     }
 }
@@ -414,11 +417,30 @@ pub(crate) fn apply_lighting(
         )));
     }
 
-    let zones = target_zones(current, change.zone_index);
     let effective_effect = if change.enabled {
         change.effect
     } else {
         LightingEffect::Off
+    };
+    let zones = match change.zone_index {
+        Some(idx) => vec![idx],
+        None if !current.zones.is_empty() => {
+            let matching: Vec<u8> = current
+                .zones
+                .iter()
+                .filter(|z| z.supported_effects.contains(&effective_effect))
+                .map(|z| z.index)
+                .collect();
+            if matching.is_empty() {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!(
+                        "lighting effect {effective_effect:?} is not supported by any zone"
+                    ),
+                });
+            }
+            matching
+        }
+        None => target_zones(current, None),
     };
 
     for zone_index in zones {
