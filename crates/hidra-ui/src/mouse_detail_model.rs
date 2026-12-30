@@ -1,6 +1,7 @@
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
-    FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode, ProfileSummary,
+    DpiStageConfig, FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode,
+    ProfileSummary,
 };
 use hidra_core::model::{DeviceProtocol, ProbeWarning};
 
@@ -35,6 +36,135 @@ pub struct DpiPresetItem {
     pub is_active: bool,
 }
 
+/// Returns `true` when the slot at `idx` can be disabled without leaving zero active slots
+/// or disabling the default or switched (shift) slot.
+pub fn can_disable_dpi_slot(
+    slots: &[Option<u16>],
+    default_index: u8,
+    switched_index: Option<u8>,
+    idx: usize,
+) -> bool {
+    let Some(slot) = slots.get(idx) else {
+        return false;
+    };
+    if slot.is_none() {
+        return false;
+    }
+    if idx == usize::from(default_index) {
+        return false;
+    }
+    if switched_index.map(usize::from) == Some(idx) {
+        return false;
+    }
+    slots.iter().filter(|s| s.is_some()).count() > 1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DpiStageChipView {
+    pub index: usize,
+    pub slot_number: usize,
+    pub dpi: Option<u16>,
+    pub is_default: bool,
+    pub is_switched: bool,
+    pub can_disable: bool,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DpiStagesView {
+    pub slots: Vec<DpiStageChipView>,
+    pub default_index: u8,
+    pub switched_index: Option<u8>,
+    pub has_cycle_control: bool,
+    pub has_shift_control: bool,
+}
+
+impl DpiStagesView {
+    /// Builds a [`DpiStagesView`] with 1-based labels from a [`DpiStageConfig`].
+    pub fn from_config(config: &DpiStageConfig) -> Self {
+        let slots = config
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(index, &dpi)| {
+                let slot_number = index + 1;
+                let is_default = index == usize::from(config.default_index);
+                let is_switched = config.switched_index.map(usize::from) == Some(index);
+                let can_disable = can_disable_dpi_slot(
+                    &config.slots,
+                    config.default_index,
+                    config.switched_index,
+                    index,
+                );
+                let label = format_stage_chip_label(slot_number, dpi, is_default, is_switched);
+                DpiStageChipView {
+                    index,
+                    slot_number,
+                    dpi,
+                    is_default,
+                    is_switched,
+                    can_disable,
+                    label,
+                }
+            })
+            .collect();
+
+        Self {
+            slots,
+            default_index: config.default_index,
+            switched_index: config.switched_index,
+            has_cycle_control: config.has_cycle_control,
+            has_shift_control: config.has_shift_control,
+        }
+    }
+
+    /// Returns `true` when the slot at `idx` can be disabled without violating safety invariants.
+    pub fn can_disable_slot(&self, idx: usize) -> bool {
+        let Some(slot) = self.slots.get(idx) else {
+            return false;
+        };
+        if slot.dpi.is_none() {
+            return false;
+        }
+        if idx == usize::from(self.default_index) {
+            return false;
+        }
+        if self.switched_index.map(usize::from) == Some(idx) {
+            return false;
+        }
+        self.slots.iter().filter(|s| s.dpi.is_some()).count() > 1
+    }
+
+    /// Returns `true` when the UI should expose the "Set as Shift ◆" action.
+    pub fn show_shift_control(&self) -> bool {
+        self.has_shift_control
+            || self
+                .switched_index
+                .is_some_and(|idx| idx != self.default_index)
+    }
+}
+
+fn format_stage_chip_label(
+    slot_number: usize,
+    dpi: Option<u16>,
+    is_default: bool,
+    is_switched: bool,
+) -> String {
+    match dpi {
+        Some(value) => {
+            let mut label = format!("{slot_number}: {value}");
+            if is_default {
+                label.push('★');
+            }
+            if is_switched {
+                label.push('◆');
+            }
+            label
+        }
+        None => format!("{slot_number}: Off"),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DpiSectionView {
     pub current: Option<u16>,
@@ -43,6 +173,7 @@ pub struct DpiSectionView {
     pub presets: Vec<DpiPresetItem>,
     pub subtitle: Option<String>,
     pub editable: bool,
+    pub stages: Option<DpiStagesView>,
 }
 
 impl DpiSectionView {
@@ -343,6 +474,9 @@ fn build_dpi_section(
 ) -> DpiSectionView {
     let current = telemetry.map(|d| d.current);
     let default = telemetry.and_then(|d| d.default);
+    let stages = telemetry
+        .and_then(|d| d.stages.as_ref())
+        .map(DpiStagesView::from_config);
 
     let dpi_cap = capabilities.iter().find_map(|cap| match cap {
         DeviceCapability::Dpi {
@@ -362,6 +496,7 @@ fn build_dpi_section(
             presets: vec![],
             subtitle: None,
             editable: false,
+            stages,
         };
     };
 
@@ -405,6 +540,7 @@ fn build_dpi_section(
         presets,
         subtitle,
         editable: true,
+        stages,
     }
 }
 
@@ -1029,5 +1165,100 @@ mod tests {
         let profile = model.profile.expect("profile should exist");
         assert_eq!(profile.current_mode, Some(ProfileMode::Onboard));
         assert!(!profile.supports_profile_mode);
+    }
+
+    #[test]
+    fn test_from_inspection_populates_dpi_stages_and_fallback_when_none() {
+        use hidra_core::capabilities::DpiStageConfig;
+
+        let stages_cfg = DpiStageConfig {
+            slots: vec![Some(400), Some(800), Some(1600), Some(3200), None],
+            default_index: 0,
+            switched_index: Some(2),
+            has_cycle_control: true,
+            has_shift_control: true,
+        };
+
+        let with_stages = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(Some(1), DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::Dpi {
+                min: Some(100),
+                max: Some(25600),
+                step: Some(50),
+                presets: vec![],
+            }],
+            telemetry: DeviceTelemetry {
+                dpi: Some(DpiTelemetry {
+                    current: 800,
+                    default: Some(400),
+                    stages: Some(stages_cfg),
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+
+        let model = MouseDetailModel::from_inspection(&with_stages);
+        let stages = model
+            .dpi
+            .stages
+            .as_ref()
+            .expect("stages view should be populated");
+        assert_eq!(stages.default_index, 0);
+        assert_eq!(stages.switched_index, Some(2));
+        assert!(stages.has_cycle_control);
+        assert!(stages.has_shift_control);
+        assert!(stages.show_shift_control());
+        assert_eq!(stages.slots.len(), 5);
+        assert_eq!(stages.slots[0].label, "1: 400★");
+        assert_eq!(stages.slots[1].label, "2: 800");
+        assert_eq!(stages.slots[2].label, "3: 1600◆");
+        assert_eq!(stages.slots[3].label, "4: 3200");
+        assert_eq!(stages.slots[4].label, "5: Off");
+
+        // Guard checks: cannot disable default (0), shift (2), or disabled (4).
+        assert!(!stages.can_disable_slot(0));
+        assert!(!stages.slots[0].can_disable);
+        assert!(stages.can_disable_slot(1));
+        assert!(stages.slots[1].can_disable);
+        assert!(!stages.can_disable_slot(2));
+        assert!(!stages.slots[2].can_disable);
+        assert!(stages.can_disable_slot(3));
+        assert!(stages.slots[3].can_disable);
+        assert!(!stages.can_disable_slot(4));
+        assert!(!stages.slots[4].can_disable);
+
+        // Single active slot cannot be disabled either.
+        let single_active = DpiStagesView::from_config(&DpiStageConfig {
+            slots: vec![Some(800), None],
+            default_index: 0,
+            switched_index: None,
+            has_cycle_control: false,
+            has_shift_control: false,
+        });
+        assert!(!single_active.can_disable_slot(0));
+        assert!(!single_active.show_shift_control());
+
+        // Fallback when stages is None.
+        let without_stages = DeviceInspection {
+            device: InspectedDevice::Hid(sample_hid_mouse(Some(1), DeviceProtocol::UsbHid)),
+            capabilities: vec![DeviceCapability::Dpi {
+                min: Some(100),
+                max: Some(25600),
+                step: Some(50),
+                presets: vec![],
+            }],
+            telemetry: DeviceTelemetry {
+                dpi: Some(DpiTelemetry {
+                    current: 800,
+                    default: Some(400),
+                    stages: None,
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        };
+        let fallback_model = MouseDetailModel::from_inspection(&without_stages);
+        assert!(fallback_model.dpi.stages.is_none());
     }
 }
