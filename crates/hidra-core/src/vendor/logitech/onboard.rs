@@ -498,13 +498,14 @@ pub(crate) fn read_onboard_dpi_stages(
     }
 
     let active_slot =
-        read_active_slot(transport, device_index, onboard_idx, desc.slot_count, false)?
-            .ok_or_else(|| {
-                SessionError::Protocol(format!(
-                    "active onboard profile slot 0 is out of range (1..={})",
-                    desc.slot_count
-                ))
-            })?;
+        match read_active_slot(transport, device_index, onboard_idx, desc.slot_count, true)? {
+            Some(slot) => slot,
+            // In Host mode, Logitech firmware may report active slot 0 (no active onboard profile).
+            // For single-profile mice (slot_count == 1), read the lone onboard slot; otherwise skip
+            // cleanly without emitting a warning.
+            None if desc.slot_count == 1 => 1,
+            None => return Ok(None),
+        };
     let sector = read_sector(
         transport,
         device_index,
