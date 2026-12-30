@@ -208,6 +208,15 @@ fn build_8071_effect_frame(zone_index: u8, req: &LightingApplyRequest) -> [u8; 1
     params
 }
 
+fn scale_color_by_brightness(color: RgbColor, brightness: Option<u8>) -> RgbColor {
+    let pct = u16::from(brightness.unwrap_or(100).min(100));
+    RgbColor {
+        r: ((u16::from(color.r) * pct + 50) / 100) as u8,
+        g: ((u16::from(color.g) * pct + 50) / 100) as u8,
+        b: ((u16::from(color.b) * pct + 50) / 100) as u8,
+    }
+}
+
 fn build_8081_set_range_frame(zone_index: u8, color: RgbColor) -> [u8; 16] {
     let mut params = [0u8; 16];
     params[0] = color.r;
@@ -217,10 +226,8 @@ fn build_8081_set_range_frame(zone_index: u8, color: RgbColor) -> [u8; 16] {
     params
 }
 
-fn build_8081_commit_frame(zone_index: u8) -> [u8; 16] {
-    let mut params = [0u8; 16];
-    params[0] = zone_index;
-    params
+fn build_8081_commit_frame() -> [u8; 16] {
+    [0u8; 16]
 }
 
 /// Inspects `0x8071` (`RGBEffects`) and `0x8081` (`PerKeyLighting2`) lighting capabilities
@@ -369,7 +376,7 @@ fn target_zones(current: &LightingTelemetry, requested: Option<u8>) -> Vec<u8> {
     }
 }
 
-fn apply_static_via_8081(
+fn send_8081_range_rgb(
     transport: &mut dyn HidTransport,
     device_index: u8,
     feat_8081: u8,
@@ -385,8 +392,15 @@ fn apply_static_via_8081(
         &set_params,
     )
     .map_err(|e| map_call_error_to_session(FEATURE_ID_PER_KEY_LIGHTING_V2, FN_8081_SET_RANGE_RGB, e))?;
+    Ok(())
+}
 
-    let commit_params = build_8081_commit_frame(zone_index);
+fn commit_8081(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feat_8081: u8,
+) -> Result<(), SessionError> {
+    let commit_params = build_8081_commit_frame();
     send_and_receive_checked(
         transport,
         device_index,
@@ -395,7 +409,6 @@ fn apply_static_via_8081(
         &commit_params,
     )
     .map_err(|e| map_call_error_to_session(FEATURE_ID_PER_KEY_LIGHTING_V2, FN_8081_COMMIT, e))?;
-
     Ok(())
 }
 
@@ -442,6 +455,7 @@ pub(crate) fn apply_lighting(
         None => target_zones(current, None),
     };
 
+    let mut pending_8081_commit = false;
     for zone_index in zones {
         if matches!(
             effective_effect,
@@ -451,13 +465,15 @@ pub(crate) fn apply_lighting(
             let color = if effective_effect == LightingEffect::Off {
                 RgbColor { r: 0, g: 0, b: 0 }
             } else {
-                change.primary_color.unwrap_or(RgbColor {
+                let raw = change.primary_color.unwrap_or(RgbColor {
                     r: 0xFF,
                     g: 0xFF,
                     b: 0xFF,
-                })
+                });
+                scale_color_by_brightness(raw, change.brightness)
             };
-            apply_static_via_8081(transport, device_index, feat_8081, zone_index, color)?;
+            send_8081_range_rgb(transport, device_index, feat_8081, zone_index, color)?;
+            pending_8081_commit = true;
             continue;
         }
 
@@ -475,14 +491,22 @@ pub(crate) fn apply_lighting(
             let color = if effective_effect == LightingEffect::Off {
                 RgbColor { r: 0, g: 0, b: 0 }
             } else {
-                change.primary_color.unwrap_or(RgbColor {
+                let raw = change.primary_color.unwrap_or(RgbColor {
                     r: 0xFF,
                     g: 0xFF,
                     b: 0xFF,
-                })
+                });
+                scale_color_by_brightness(raw, change.brightness)
             };
-            apply_static_via_8081(transport, device_index, feat_8081, zone_index, color)?;
+            send_8081_range_rgb(transport, device_index, feat_8081, zone_index, color)?;
+            pending_8081_commit = true;
         }
+    }
+
+    if pending_8081_commit
+        && let Some(feat_8081) = idx_8081
+    {
+        commit_8081(transport, device_index, feat_8081)?;
     }
 
     Ok(())
@@ -848,7 +872,7 @@ mod tests {
         assert_eq!(transport.sent[0].params[3], 1);
         assert_eq!(transport.sent[1].feature_index, 0x09);
         assert_eq!(transport.sent[1].function_id, FN_8081_COMMIT);
-        assert_eq!(transport.sent[1].params[0], 1);
+        assert_eq!(transport.sent[1].params[0], 0);
     }
 
     #[test]
