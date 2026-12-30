@@ -719,19 +719,19 @@ fn inspect_lighting_protocol_error_records_warning_and_preserves_telemetry() {
     let details = inspect_hidpp_device(&mut transport, dev);
 
     assert_eq!(
-        details.telemetry.battery.as_ref().and_then(|b| b.percentage),
+        details
+            .telemetry
+            .battery
+            .as_ref()
+            .and_then(|b| b.percentage),
         Some(75)
     );
-    assert_eq!(
-        details.telemetry.dpi.as_ref().map(|d| d.current),
-        Some(800)
-    );
+    assert_eq!(details.telemetry.dpi.as_ref().map(|d| d.current), Some(800));
     assert!(details.telemetry.lighting.is_none());
     assert!(
-        details
-            .warnings
-            .iter()
-            .any(|w| matches!(w, ProbeWarning::ProtocolError(msg) if msg.contains("lighting bus error"))),
+        details.warnings.iter().any(
+            |w| matches!(w, ProbeWarning::ProtocolError(msg) if msg.contains("lighting bus error"))
+        ),
         "expected ProtocolError warning for lighting failure, got {:?}",
         details.warnings
     );

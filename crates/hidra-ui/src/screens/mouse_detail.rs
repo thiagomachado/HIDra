@@ -12,9 +12,9 @@ use crate::app::{
 use crate::assets::{HardwarePhoto, hardware_image};
 use crate::model::DeviceCardModel;
 use crate::mouse_detail_model::{
-    BatterySeverity, DetailTab, DpiSectionView, DpiStagesView, LightingPreset,
-    LightingSectionView, LightingZoneView, MixedLightingFields, MouseDetailModel,
-    PollingSectionView, ProfileView, has_mixed_fields,
+    BatterySeverity, DetailTab, DpiSectionView, DpiStagesView, LightingPreset, LightingSectionView,
+    LightingZoneView, MixedLightingFields, MouseDetailModel, PollingSectionView, ProfileView,
+    has_mixed_fields,
 };
 use crate::screens::chrome::{header_bar, horizontal_rule, vertical_rule};
 use crate::theme::{
@@ -365,7 +365,8 @@ fn center_stage<'a>(
             }
 
             if edit.active_tab == DetailTab::Lighting && model.lighting.has_lighting {
-                stage_col = stage_col.push(lighting_section(&model.lighting, edit, is_busy, palette));
+                stage_col =
+                    stage_col.push(lighting_section(&model.lighting, edit, is_busy, palette));
             } else {
                 stage_col = stage_col.push(dpi_section(&model.dpi, edit, is_busy, palette));
                 stage_col = stage_col.push(polling_section(&model.polling, is_busy, palette));
@@ -1115,9 +1116,9 @@ fn lighting_section<'a>(
     is_busy: bool,
     palette: Palette,
 ) -> Element<'a, Message> {
-    let selected_zone = edit.selected_lighting_zone.filter(|idx| {
-        lighting.zones.iter().any(|z| z.index == *idx)
-    });
+    let selected_zone = edit
+        .selected_lighting_zone
+        .filter(|idx| lighting.zones.iter().any(|z| z.index == *idx));
     let active_zone = target_lighting_zone(lighting, selected_zone);
     let mixed = if selected_zone.is_none() && lighting.zones.len() > 1 {
         has_mixed_fields(&lighting.zones)
@@ -1201,10 +1202,14 @@ fn lighting_section<'a>(
     }
     master_controls = master_controls.push(master_switch);
 
-    let master_row = row![master_label_col, Space::new().width(Length::Fill), master_controls]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+    let master_row = row![
+        master_label_col,
+        Space::new().width(Length::Fill),
+        master_controls
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
 
     // Optional Zone selector (hidden when zones.len() <= 1)
     let header_el: Element<'a, Message> = if lighting.zones.len() > 1 {
@@ -1277,10 +1282,7 @@ fn lighting_section<'a>(
 }
 
 fn master_label_col_spacer<'a>() -> Element<'a, Message> {
-    text("Zones")
-        .font(font_ui(Weight::Medium))
-        .size(12)
-        .into()
+    text("Zones").font(font_ui(Weight::Medium)).size(12).into()
 }
 
 fn master_switch_widget<'a>(
@@ -1290,8 +1292,8 @@ fn master_switch_widget<'a>(
     palette: Palette,
 ) -> Element<'a, Message> {
     let enabled = lighting.enabled;
-    let switch_knob = container(Space::new().width(14).height(14)).style(move |_theme| {
-        container::Style {
+    let switch_knob =
+        container(Space::new().width(14).height(14)).style(move |_theme| container::Style {
             background: Some(
                 if enabled {
                     palette.accent_fg
@@ -1302,8 +1304,7 @@ fn master_switch_widget<'a>(
             ),
             border: Border::default().rounded(7.0),
             ..container::Style::default()
-        }
-    });
+        });
     let switch_track = container(
         row![
             if enabled {
@@ -1355,7 +1356,9 @@ fn master_switch_widget<'a>(
     )
     .padding(Padding::from([4, 8]))
     .style(secondary_button_style(palette))
-    .on_press_maybe((!is_busy && !lighting.zones.is_empty()).then_some(Message::ToggleLightingMaster))
+    .on_press_maybe(
+        (!is_busy && !lighting.zones.is_empty()).then_some(Message::ToggleLightingMaster),
+    )
     .into()
 }
 
@@ -1371,9 +1374,7 @@ fn lighting_body<'a>(
     sub_color: Color,
     palette: Palette,
 ) -> Element<'a, Message> {
-    let active_effect = active_zone
-        .map(|z| z.effect)
-        .unwrap_or(LightingEffect::Off);
+    let active_effect = active_zone.map(|z| z.effect).unwrap_or(LightingEffect::Off);
     let active_hex = active_zone
         .map(|z| z.primary_color_hex.as_str())
         .unwrap_or("#10B981");
@@ -1400,10 +1401,7 @@ fn lighting_body<'a>(
     // Color panel
     let is_spectrum = active_effect == LightingEffect::Spectrum;
     let color_enabled = controls_enabled && !is_spectrum;
-    let hex_value = edit
-        .lighting_hex_draft
-        .as_deref()
-        .unwrap_or(active_hex);
+    let hex_value = edit.lighting_hex_draft.as_deref().unwrap_or(active_hex);
     let draft_rgb = RgbColor::from_hex(hex_value.trim()).unwrap_or(active_rgb);
     let preview_swatch_color = if lighting.enabled && !is_spectrum {
         rgb_to_iced_color(draft_rgb, 100)
@@ -1411,9 +1409,12 @@ fn lighting_body<'a>(
         Color::from_rgb8(0x24, 0x30, 0x2C)
     };
 
-    let color_indicator = container(Space::new().width(24).height(24)).style(
-        lighting_zone_badge_style(palette, preview_swatch_color, lighting.enabled && !is_spectrum),
-    );
+    let color_indicator =
+        container(Space::new().width(24).height(24)).style(lighting_zone_badge_style(
+            palette,
+            preview_swatch_color,
+            lighting.enabled && !is_spectrum,
+        ));
 
     let mut hex_input = text_input("#10B981", hex_value)
         .font(font_mono(Weight::Medium))
@@ -1438,10 +1439,12 @@ fn lighting_body<'a>(
         .width(Length::Fill)
         .height(Length::Fixed(10.0))
         .content_fit(ContentFit::Fill);
-    let sat_bar = svg::Svg::new(svg::Handle::from_memory(saturation_gradient_svg(&pure_hue_hex)))
-        .width(Length::Fill)
-        .height(Length::Fixed(10.0))
-        .content_fit(ContentFit::Fill);
+    let sat_bar = svg::Svg::new(svg::Handle::from_memory(saturation_gradient_svg(
+        &pure_hue_hex,
+    )))
+    .width(Length::Fill)
+    .height(Length::Fixed(10.0))
+    .content_fit(ContentFit::Fill);
 
     let hue_control: Element<'a, Message> = if color_enabled {
         slider(0..=360u16, hue, move |h| {
@@ -1548,14 +1551,18 @@ fn lighting_body<'a>(
         );
     }
 
-    if matches!(active_effect, LightingEffect::Breathing | LightingEffect::Wave) {
+    if matches!(
+        active_effect,
+        LightingEffect::Breathing | LightingEffect::Wave
+    ) {
         let sec_rgb = active_zone
             .and_then(|z| z.secondary_color_hex.as_deref())
             .and_then(|h| RgbColor::from_hex(h.trim()));
         let mut sec_swatches = row![].spacing(6).align_y(Alignment::Center);
         for swatch in CURATED_SWATCHES {
             let is_selected = lighting.enabled && sec_rgb == Some(swatch);
-            let on_press = controls_enabled.then_some(Message::SelectLightingSecondarySwatch(swatch));
+            let on_press =
+                controls_enabled.then_some(Message::SelectLightingSecondarySwatch(swatch));
             sec_swatches = sec_swatches.push(
                 button(Space::new().width(18).height(18))
                     .padding(0)
@@ -1580,8 +1587,8 @@ fn lighting_body<'a>(
     }
 
     let preset_button = |label: &'static str, preset: LightingPreset, hex_color: u32| {
-        let swatch = container(Space::new().width(10).height(10)).style(move |_theme| {
-            container::Style {
+        let swatch =
+            container(Space::new().width(10).height(10)).style(move |_theme| container::Style {
                 background: Some(
                     Color::from_rgb8(
                         ((hex_color >> 16) & 0xFF) as u8,
@@ -1596,8 +1603,7 @@ fn lighting_body<'a>(
                     radius: 5.0.into(),
                 },
                 ..container::Style::default()
-            }
-        });
+            });
         button(
             row![
                 swatch,
@@ -1650,17 +1656,18 @@ fn lighting_body<'a>(
 
     // Intensity panel (Brightness & Speed)
     let brightness_control: Element<'a, Message> = if controls_enabled {
-        slider(5u8..=100u8, display_brightness, Message::LightingBrightnessChanged)
-            .step(5u8)
-            .on_release(Message::LightingBrightnessReleased)
-            .width(Length::Fill)
-            .style(dpi_slider_style(palette))
-            .into()
-    } else {
-        dimmed_bar(
-            (f32::from(display_brightness) - 5.0) / 95.0,
-            palette,
+        slider(
+            5u8..=100u8,
+            display_brightness,
+            Message::LightingBrightnessChanged,
         )
+        .step(5u8)
+        .on_release(Message::LightingBrightnessReleased)
+        .width(Length::Fill)
+        .style(dpi_slider_style(palette))
+        .into()
+    } else {
+        dimmed_bar((f32::from(display_brightness) - 5.0) / 95.0, palette)
     };
 
     let speed_is_fixed = active_effect == LightingEffect::Static;
@@ -2233,7 +2240,9 @@ fn right_inspector<'a>(
             col = col.push(horizontal_rule(palette.border));
             col = col.push(inspector_device_info(model, palette));
         }
-        InspectionState::Loaded(_) if edit.active_tab == DetailTab::Lighting && model.lighting.has_lighting => {
+        InspectionState::Loaded(_)
+            if edit.active_tab == DetailTab::Lighting && model.lighting.has_lighting =>
+        {
             col = col.push(horizontal_rule(palette.border));
             col = col.push(lighting_inspector_section(
                 &model.lighting,
@@ -2548,9 +2557,7 @@ fn lighting_inspector_section<'a>(
         .selected_lighting_zone
         .filter(|idx| lighting.zones.iter().any(|z| z.index == *idx));
     let active_zone = target_lighting_zone(lighting, selected_zone);
-    let active_effect = active_zone
-        .map(|z| z.effect)
-        .unwrap_or(LightingEffect::Off);
+    let active_effect = active_zone.map(|z| z.effect).unwrap_or(LightingEffect::Off);
     let mixed = if selected_zone.is_none() && lighting.zones.len() > 1 {
         has_mixed_fields(&lighting.zones)
     } else {
@@ -3104,7 +3111,11 @@ mod tests {
         let _el = view(&state, "mouse:1", &loaded, &edit);
     }
 
-    fn lighting_inspection(enabled: bool, multi_zone: bool, effect: LightingEffect) -> DeviceInspection {
+    fn lighting_inspection(
+        enabled: bool,
+        multi_zone: bool,
+        effect: LightingEffect,
+    ) -> DeviceInspection {
         use hidra_core::capabilities::{LightingTelemetry, LightingZoneInfo, LightingZoneState};
 
         let mut insp = full_inspection();

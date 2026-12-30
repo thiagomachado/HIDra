@@ -14,7 +14,7 @@ use crate::capabilities::{
 };
 use crate::session::SessionError;
 
-use super::hidpp::{format_hidpp2_error, send_and_receive_checked, HidppCallError};
+use super::hidpp::{HidppCallError, format_hidpp2_error, send_and_receive_checked};
 
 pub(crate) const FEATURE_ID_RGB_EFFECTS: u16 = 0x8071;
 pub(crate) const FEATURE_ID_PER_KEY_LIGHTING_V2: u16 = 0x8081;
@@ -85,7 +85,11 @@ fn map_effect_to_id(effect: LightingEffect) -> u8 {
     }
 }
 
-fn map_call_error_to_session(feature_id: u16, function_id: u8, err: HidppCallError) -> SessionError {
+fn map_call_error_to_session(
+    feature_id: u16,
+    function_id: u8,
+    err: HidppCallError,
+) -> SessionError {
     match err {
         HidppCallError::Transport(t) => SessionError::Transport(t),
         HidppCallError::Hidpp2 { code } => SessionError::Protocol(format!(
@@ -252,13 +256,8 @@ pub(crate) fn inspect_lighting(
             let mut found_any = false;
             for effect_idx in 0..MAX_EFFECTS_PER_CLUSTER {
                 let e = effect_idx as u8;
-                let Some(reply) = probe_optional(
-                    transport,
-                    device_index,
-                    feat_idx,
-                    FN_8071_GET_INFO,
-                    &[c, e],
-                )?
+                let Some(reply) =
+                    probe_optional(transport, device_index, feat_idx, FN_8071_GET_INFO, &[c, e])?
                 else {
                     break;
                 };
@@ -272,14 +271,12 @@ pub(crate) fn inspect_lighting(
             if !found_any {
                 break;
             }
-            let state = probe_optional(
-                transport,
-                device_index,
-                feat_idx,
-                FN_8071_GET_EFFECT,
-                &[c],
-            )?
-            .map_or_else(|| default_zone_state(c), |r| parse_8071_zone_state(c, &r[4..]));
+            let state =
+                probe_optional(transport, device_index, feat_idx, FN_8071_GET_EFFECT, &[c])?
+                    .map_or_else(
+                        || default_zone_state(c),
+                        |r| parse_8071_zone_state(c, &r[4..]),
+                    );
 
             zones.push(LightingZoneInfo {
                 index: c,
@@ -410,7 +407,9 @@ fn send_8081_range_rgb(
         FN_8081_SET_RANGE_RGB,
         &set_params,
     )
-    .map_err(|e| map_call_error_to_session(FEATURE_ID_PER_KEY_LIGHTING_V2, FN_8081_SET_RANGE_RGB, e))?;
+    .map_err(|e| {
+        map_call_error_to_session(FEATURE_ID_PER_KEY_LIGHTING_V2, FN_8081_SET_RANGE_RGB, e)
+    })?;
     Ok(())
 }
 
@@ -505,7 +504,9 @@ pub(crate) fn apply_lighting(
                 FN_8071_SET_EFFECT,
                 &params,
             )
-            .map_err(|e| map_call_error_to_session(FEATURE_ID_RGB_EFFECTS, FN_8071_SET_EFFECT, e))?;
+            .map_err(|e| {
+                map_call_error_to_session(FEATURE_ID_RGB_EFFECTS, FN_8071_SET_EFFECT, e)
+            })?;
         } else if let Some(feat_8081) = idx_8081 {
             let color = if effective_effect == LightingEffect::Off {
                 RgbColor { r: 0, g: 0, b: 0 }
@@ -522,9 +523,7 @@ pub(crate) fn apply_lighting(
         }
     }
 
-    if pending_8081_commit
-        && let Some(feat_8081) = idx_8081
-    {
+    if pending_8081_commit && let Some(feat_8081) = idx_8081 {
         commit_8081(transport, device_index, feat_8081)?;
     }
 
@@ -714,8 +713,8 @@ mod tests {
         // 0x8071 fn=0x01 [0] -> ERR 0x05 (LOGITECH_INTERNAL)
         // 0x8071 fn=0x07 [] -> 00 00 00 ff ff 01 2c (300s = 5m power-save timeout)
         // 0x8081 fn=0x00 [] -> OK [0x00, 0x00, 0x0f, ...]
-        let mut transport = QueuedMockTransport::new(|dev, feat, fn_id, sw, params| {
-            match (feat, fn_id) {
+        let mut transport =
+            QueuedMockTransport::new(|dev, feat, fn_id, sw, params| match (feat, fn_id) {
                 (0x0A, FN_8071_GET_INFO) => {
                     let c = params[0];
                     let e = params[1];
@@ -747,10 +746,11 @@ mod tests {
                     sw,
                     &[0x00, 0x00, 0x00, 0xff, 0xff, 0x01, 0x2c],
                 )),
-                (0x09, FN_8081_GET_ZONE_INFO) => Ok(reply_ok(dev, feat, fn_id, sw, &[0x00, 0x00, 0x0F])),
+                (0x09, FN_8081_GET_ZONE_INFO) => {
+                    Ok(reply_ok(dev, feat, fn_id, sw, &[0x00, 0x00, 0x0F]))
+                }
                 _ => Ok(reply_err(dev, feat, fn_id, sw, 0x07)),
-            }
-        });
+            });
 
         let telemetry = inspect_lighting(&mut transport, 0x01, &g705_features())
             .unwrap()
@@ -775,7 +775,10 @@ mod tests {
         let mut transport =
             QueuedMockTransport::new(|_, _, _, _, _| Err(TransportError::PermissionDenied));
         let err = inspect_lighting(&mut transport, 0x01, &g705_features()).unwrap_err();
-        assert_eq!(err, SessionError::Transport(TransportError::PermissionDenied));
+        assert_eq!(
+            err,
+            SessionError::Transport(TransportError::PermissionDenied)
+        );
     }
 
     #[test]
