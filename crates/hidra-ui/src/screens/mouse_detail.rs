@@ -2372,18 +2372,36 @@ fn lighting_inspector_section<'a>(
 
     section = section.push(horizontal_rule(palette.border));
     section = section.push(inspector_section_title("ON-BOARD MEMORY", palette));
-    if let Some(profile) = profile
+    if lighting.onboard_supported
+        && let Some(profile) = profile
         && profile.supports_onboard_save
     {
         section = section.push(onboard_save_control(profile, edit, is_busy, palette));
-    }
-    if !lighting.onboard_supported {
+    } else {
         section = section.push(
-            text("Onboard lighting save is not supported on this device.")
-                .font(font_ui(Weight::Normal))
-                .size(11)
-                .color(palette.text_muted),
+            button(
+                container(
+                    text("Save to Onboard Memory")
+                        .font(font_ui(Weight::Medium))
+                        .size(12)
+                        .wrapping(Wrapping::None),
+                )
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([8, 12]))
+            .style(secondary_button_style(palette))
+            .on_press_maybe(None),
         );
+        if !lighting.onboard_supported {
+            section = section.push(
+                text("Onboard lighting save is not supported on this device.")
+                    .font(font_ui(Weight::Normal))
+                    .size(11)
+                    .color(palette.text_muted),
+            );
+        }
     }
 
     section.into()

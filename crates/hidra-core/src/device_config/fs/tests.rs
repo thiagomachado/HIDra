@@ -51,6 +51,7 @@ fn sample_entry() -> DeviceConfigEntry {
         category_override: None,
         last_model: Some("PRO X SUPERLIGHT".to_string()),
         last_manufacturer: Some("Logitech".to_string()),
+        last_lighting: None,
         last_seen_at: "2026-12-21T13:30:00.000Z".to_string(),
     }
 }
@@ -109,6 +110,7 @@ fn save_creates_parent_dirs_and_round_trips_entries_with_overrides_and_unknown_t
             category_override: Some(DeviceType::Keyboard),
             last_model: Some("Custom Board".to_string()),
             last_manufacturer: Some("Acme".to_string()),
+            last_lighting: None,
             last_seen_at: "2026-12-21T13:31:00.000Z".to_string(),
         },
     );

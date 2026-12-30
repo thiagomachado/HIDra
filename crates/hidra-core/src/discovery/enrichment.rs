@@ -66,6 +66,7 @@ fn upsert_concrete_entry(
         category_override,
         last_model,
         last_manufacturer,
+        last_lighting: existing.and_then(|e| e.last_lighting.clone()),
         last_seen_at: existing.map(|e| e.last_seen_at.clone()).unwrap_or_default(),
     };
 
@@ -535,6 +536,7 @@ mod tests {
                 category_override: Some(DeviceType::Trackball),
                 last_model: Some("Old Name".to_string()),
                 last_manufacturer: Some("Logitech".to_string()),
+                last_lighting: None,
                 last_seen_at: "2026-12-20T00:00:00.000Z".to_string(),
             },
         );
@@ -586,6 +588,7 @@ mod tests {
                 category_override: Some(DeviceType::Keyboard),
                 last_model: Some("Custom Split Keyboard".to_string()),
                 last_manufacturer: Some("Acme".to_string()),
+                last_lighting: None,
                 last_seen_at: "2026-12-20T00:00:00.000Z".to_string(),
             },
         );
@@ -628,6 +631,7 @@ mod tests {
                 category_override: None,
                 last_model: Some("PRO X SUPERLIGHT".to_string()),
                 last_manufacturer: Some("Logitech".to_string()),
+                last_lighting: None,
                 last_seen_at: "2026-12-20T00:00:00.000Z".to_string(),
             },
         );
@@ -714,6 +718,7 @@ mod tests {
                 category_override: None,
                 last_model: Some("Mode A Gamepad".to_string()),
                 last_manufacturer: Some("Logitech".to_string()),
+                last_lighting: None,
                 last_seen_at: "2020-01-01T00:00:00.000Z".to_string(),
             },
         );
@@ -728,6 +733,7 @@ mod tests {
                 category_override: None,
                 last_model: Some("Mode B XInput".to_string()),
                 last_manufacturer: Some("Logitech".to_string()),
+                last_lighting: None,
                 last_seen_at: "2020-01-02T00:00:00.000Z".to_string(),
             },
         );
@@ -800,6 +806,7 @@ mod tests {
                 category_override: None,
                 last_model: Some("G203 LIGHTSYNC".to_string()),
                 last_manufacturer: Some("Logitech".to_string()),
+                last_lighting: None,
                 last_seen_at: "2020-01-01T00:00:00.000Z".to_string(),
             },
         );
