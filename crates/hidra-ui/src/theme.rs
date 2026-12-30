@@ -557,6 +557,76 @@ pub fn dpi_fill_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::S
     }
 }
 
+/// Button style for curated RGB lighting color swatches.
+pub fn swatch_button_style(
+    palette: Palette,
+    color: Color,
+    selected: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base_border = if selected {
+            Border {
+                color: palette.text_primary,
+                width: 2.0,
+                radius: 6.0.into(),
+            }
+        } else {
+            bordered(palette.border, 6.0)
+        };
+        let base = button::Style {
+            background: Some(color.into()),
+            text_color: palette.text_primary,
+            border: base_border,
+            ..button::Style::default()
+        };
+
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered | button::Status::Pressed => button::Style {
+                border: Border {
+                    color: palette.accent,
+                    width: 2.0,
+                    radius: 6.0.into(),
+                },
+                ..base
+            },
+            button::Status::Disabled => disabled_button_style(base),
+        }
+    }
+}
+
+/// Container style for the matte hardware lighting live preview well.
+pub fn lighting_preview_container_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.media_slot_bg.into()),
+        text_color: Some(palette.text_primary),
+        border: bordered(palette.border, 10.0),
+        ..container::Style::default()
+    }
+}
+
+/// Container style for an LED zone indicator inside the lighting preview silhouette.
+pub fn lighting_zone_badge_style(
+    palette: Palette,
+    color: Color,
+    enabled: bool,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| {
+        let (bg, border_color) = if enabled {
+            (color, color.scale_alpha(0.6))
+        } else {
+            (hex(0x24302C), palette.border)
+        };
+        container::Style {
+            background: Some(bg.into()),
+            border: bordered(border_color, 6.0),
+            ..container::Style::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,5 +881,43 @@ mod tests {
             slider_hovered.handle.background,
             palette.text_primary.into()
         );
+    }
+
+    #[rstest]
+    #[case(ThemeMode::Dark)]
+    #[case(ThemeMode::Light)]
+    fn test_lighting_style_builders(#[case] mode: ThemeMode) {
+        let palette = mode.palette();
+        let theme = mode.iced_theme();
+        let jade = hex(0x10B981);
+
+        let swatch_selected = swatch_button_style(palette, jade, true)(&theme, button::Status::Active);
+        assert_eq!(swatch_selected.background, Some(jade.into()));
+        assert_eq!(swatch_selected.border.color, palette.text_primary);
+        assert_eq!(swatch_selected.border.width, 2.0);
+
+        let swatch_idle = swatch_button_style(palette, jade, false)(&theme, button::Status::Active);
+        assert_eq!(swatch_idle.background, Some(jade.into()));
+        assert_eq!(swatch_idle.border.color, palette.border);
+        assert_eq!(swatch_idle.border.width, 1.0);
+
+        let swatch_hover =
+            swatch_button_style(palette, jade, false)(&theme, button::Status::Hovered);
+        assert_eq!(swatch_hover.border.color, palette.accent);
+
+        let swatch_disabled =
+            swatch_button_style(palette, jade, false)(&theme, button::Status::Disabled);
+        assert!(swatch_disabled.border.color.a < 1.0);
+
+        let preview = lighting_preview_container_style(palette)(&theme);
+        assert_eq!(preview.background, Some(palette.media_slot_bg.into()));
+        assert_eq!(preview.border.color, palette.border);
+
+        let badge_on = lighting_zone_badge_style(palette, jade, true)(&theme);
+        assert_eq!(badge_on.background, Some(jade.into()));
+
+        let badge_off = lighting_zone_badge_style(palette, jade, false)(&theme);
+        assert_eq!(badge_off.background, Some(hex(0x24302C).into()));
+        assert_eq!(badge_off.border.color, palette.border);
     }
 }
