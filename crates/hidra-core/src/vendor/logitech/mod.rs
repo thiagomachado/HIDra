@@ -1,5 +1,6 @@
 pub mod hidpp;
 pub mod inspect;
+pub(crate) mod lighting;
 pub mod onboard;
 pub mod write;
 
