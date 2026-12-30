@@ -213,11 +213,16 @@ impl<A: Authorizer> DaemonHandler<A> {
                     notes: result.notes,
                 }))
             }
-            RequestPayload::SaveToOnboard { target, slot } => {
+            RequestPayload::SaveToOnboard {
+                target,
+                slot,
+                dpi_stages,
+            } => {
                 let backup_store = MemoryBackupStore::new();
                 let report = save_device_onboard_profile_with(
                     &target,
                     slot,
+                    dpi_stages.as_ref(),
                     hid,
                     non_hid,
                     registry,
@@ -295,6 +300,7 @@ mod tests {
             required_action(&RequestPayload::SaveToOnboard {
                 target: "dev".to_string(),
                 slot: None,
+                dpi_stages: None,
             }),
             Some(PolkitAction::Configure)
         );

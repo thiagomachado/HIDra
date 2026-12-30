@@ -8,7 +8,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use hidra_core::{
     ButtonListReport, CapturedDeviceSnapshot, ConfigChange, DeviceConfigFile, DeviceInspection,
-    DeviceSnapshot,
+    DeviceSnapshot, DpiStageConfig,
 };
 
 use crate::protocol::IpcError;
@@ -220,10 +220,12 @@ impl HidraService for UnixSocketClient {
         &self,
         target: &str,
         slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
     ) -> Result<OnboardSavedOutcome, IpcError> {
         match self.send_request(RequestPayload::SaveToOnboard {
             target: target.to_string(),
             slot,
+            dpi_stages: dpi_stages.cloned(),
         })? {
             ResponsePayload::OnboardSaved(outcome) => Ok(outcome),
             other => Err(IpcError::Protocol(format!(

@@ -1432,6 +1432,7 @@ impl HidraService for MockSaveService {
         &self,
         target: &str,
         slot: Option<u8>,
+        _dpi_stages: Option<&hidra_core::DpiStageConfig>,
     ) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
         self.save_calls.lock().unwrap().push(target.to_string());
         Ok(hidra_ipc::OnboardSavedOutcome {

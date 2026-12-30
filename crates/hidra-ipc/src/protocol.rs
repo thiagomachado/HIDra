@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use hidra_core::backend::DiscoveryError;
 use hidra_core::{
     ButtonListReport, ConfigChange, DeviceConfigFile, DeviceInspection, DeviceSnapshot,
-    DiscoveryResult, InspectError, SessionError,
+    DiscoveryResult, DpiStageConfig, InspectError, SessionError,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,8 @@ pub enum RequestPayload {
         target: String,
         #[serde(default)]
         slot: Option<u8>,
+        #[serde(default)]
+        dpi_stages: Option<DpiStageConfig>,
     },
 }
 

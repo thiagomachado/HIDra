@@ -900,7 +900,7 @@ fn save_to_onboard_via_service(
     slot: Option<u8>,
 ) -> Result<OnboardSavedOutcome, String> {
     service
-        .save_to_onboard(device_id, slot)
+        .save_to_onboard(device_id, slot, None)
         .map_err(|err| err.to_string())
 }
 

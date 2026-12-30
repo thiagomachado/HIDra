@@ -3,7 +3,7 @@ pub mod logitech;
 
 use crate::backend::HidBackend;
 use crate::backup::DeviceSnapshot;
-use crate::capabilities::InspectionDetails;
+use crate::capabilities::{DpiStageConfig, InspectionDetails};
 use crate::model::{HidDevice, NonHidDevice, PhysicalDeviceGroup, UsbNonHidInfo};
 use crate::session::{ButtonInfo, ConfigChange, SessionError};
 
@@ -112,11 +112,13 @@ pub trait VendorDriver: Send + Sync {
 
     /// Saves the active runtime configuration of `device` into its onboard memory.
     /// When `slot` is `None`, the device's currently active onboard profile slot is used.
+    /// When `dpi_stages` is `Some`, the DPI stage configuration is written alongside the profile.
     fn save_onboard_profile(
         &self,
         device: &HidDevice,
         _group: &PhysicalDeviceGroup,
         _slot: Option<u8>,
+        _dpi_stages: Option<&DpiStageConfig>,
         _backend: &dyn HidBackend,
     ) -> Result<VendorOnboardSave, SessionError> {
         Err(SessionError::UnsupportedDevice {
@@ -277,11 +279,12 @@ impl VendorRegistry {
         device: &HidDevice,
         group: &PhysicalDeviceGroup,
         slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
         backend: &dyn HidBackend,
     ) -> Result<VendorOnboardSave, SessionError> {
         for driver in &self.drivers {
             if driver.supports(group) {
-                match driver.save_onboard_profile(device, group, slot, backend) {
+                match driver.save_onboard_profile(device, group, slot, dpi_stages, backend) {
                     Err(SessionError::UnsupportedDevice { .. }) => continue,
                     other => return other,
                 }

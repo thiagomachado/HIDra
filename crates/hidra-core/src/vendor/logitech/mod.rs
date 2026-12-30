@@ -5,7 +5,7 @@ pub mod write;
 
 use crate::backend::{HidBackend, TransportError};
 use crate::backup::DeviceSnapshot;
-use crate::capabilities::InspectionDetails;
+use crate::capabilities::{DpiStageConfig, InspectionDetails};
 use crate::model::{
     DeviceProtocol, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
 };
@@ -232,12 +232,17 @@ impl VendorDriver for LogitechDriver {
         device: &HidDevice,
         _group: &PhysicalDeviceGroup,
         slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
         backend: &dyn HidBackend,
     ) -> Result<VendorOnboardSave, SessionError> {
         let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
         let mut transport = backend.open(&device.path)?;
-        let saved =
-            onboard::save_hidpp_onboard_profile(transport.as_mut(), device_index, slot, None)?;
+        let saved = onboard::save_hidpp_onboard_profile(
+            transport.as_mut(),
+            device_index,
+            slot,
+            dpi_stages,
+        )?;
         Ok(VendorOnboardSave {
             slot: saved.slot,
             notes: saved.notes,

@@ -307,7 +307,7 @@ fn run_profile_save(
     };
 
     let outcome = service
-        .save_to_onboard(&save_target, resolved_slot)
+        .save_to_onboard(&save_target, resolved_slot, None)
         .map_err(|err| format::format_ipc_error(&err))?;
     if opts.json {
         format::format_onboard_saved_json(&outcome)
