@@ -209,7 +209,7 @@ fn read_mode(
 
 fn resolve_target_slot(
     slot_count: u8,
-    active_slot: u8,
+    active_slot: Option<u8>,
     requested_slot: Option<u8>,
 ) -> Result<u8, SessionError> {
     if let Some(slot) = requested_slot {
@@ -220,7 +220,11 @@ fn resolve_target_slot(
         }
         return Ok(slot);
     }
-    Ok(active_slot)
+    active_slot.ok_or_else(|| {
+        SessionError::Protocol(format!(
+            "active onboard profile slot 0 is out of range (1..={slot_count})"
+        ))
+    })
 }
 
 fn read_active_slot(
@@ -228,16 +232,20 @@ fn read_active_slot(
     device_index: u8,
     onboard_idx: u8,
     slot_count: u8,
-) -> Result<u8, SessionError> {
+    allow_zero: bool,
+) -> Result<Option<u8>, SessionError> {
     let reply = send_and_receive_checked(transport, device_index, onboard_idx, 0x04, &[])
         .map_err(|err| map_call_error(err, "reading active onboard profile slot"))?;
     let raw_slot = u16::from_be_bytes([reply[4], reply[5]]);
+    if raw_slot == 0 && allow_zero {
+        return Ok(None);
+    }
     if raw_slot == 0 || raw_slot > u16::from(slot_count) {
         return Err(SessionError::Protocol(format!(
             "active onboard profile slot {raw_slot} is out of range (1..={slot_count})"
         )));
     }
-    Ok(raw_slot as u8)
+    Ok(Some(raw_slot as u8))
 }
 
 fn read_runtime_dpi(
@@ -489,7 +497,14 @@ pub(crate) fn read_onboard_dpi_stages(
         )));
     }
 
-    let active_slot = read_active_slot(transport, device_index, onboard_idx, desc.slot_count)?;
+    let active_slot =
+        read_active_slot(transport, device_index, onboard_idx, desc.slot_count, false)?
+            .ok_or_else(|| {
+                SessionError::Protocol(format!(
+                    "active onboard profile slot 0 is out of range (1..={})",
+                    desc.slot_count
+                ))
+            })?;
     let sector = read_sector(
         transport,
         device_index,
@@ -675,7 +690,13 @@ pub(crate) fn save_hidpp_onboard_profile(
         validate_dpi_stages(stages, &layout, constraints.as_ref())?;
     }
 
-    let active_slot = read_active_slot(transport, device_index, onboard_idx, desc.slot_count)?;
+    let active_slot = read_active_slot(
+        transport,
+        device_index,
+        onboard_idx,
+        desc.slot_count,
+        requested_slot.is_some(),
+    )?;
     let slot = resolve_target_slot(desc.slot_count, active_slot, requested_slot)?;
 
     let dpi = if dpi_stages.is_some() {
@@ -701,7 +722,7 @@ pub(crate) fn save_hidpp_onboard_profile(
     }
 
     // Activate the saved DPI value immediately only when saving to the currently active slot.
-    if slot == active_slot {
+    if active_slot == Some(slot) {
         let target_runtime_dpi = if let Some(stages) = dpi_stages {
             stages
                 .slots

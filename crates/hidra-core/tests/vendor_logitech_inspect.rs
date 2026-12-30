@@ -492,7 +492,7 @@ fn test_inspect_populates_dpi_stages_and_0x1b04_controls() {
         )),
         Ok(reply(dev, onboard_idx, 0x02, &[1])), // Onboard mode
         Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])), // slot 1
-        // read_onboard_dpi_stages: resolve 0x8100, desc, mode, active slot, sector chunks
+        // read_onboard_dpi_stages: resolve 0x8100, desc, active slot, sector chunks
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[onboard_idx])),
         Ok(reply(
             dev,
@@ -500,7 +500,6 @@ fn test_inspect_populates_dpi_stages_and_0x1b04_controls() {
             0x00,
             &[0x01, 0x05, 0x01, 1, 0x00, 0x00, 0x00, sz_hi, sz_lo],
         )),
-        Ok(reply(dev, onboard_idx, 0x02, &[1])),
         Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])),
     ];
     for chunk in sector.chunks(16) {
@@ -611,7 +610,7 @@ fn test_inspect_records_warning_and_continues_on_stage_crc_error() {
         )),
         Ok(reply(dev, onboard_idx, 0x02, &[1])),
         Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])),
-        // read_onboard_dpi_stages: resolve 0x8100, desc, mode, active slot, corrupted sector
+        // read_onboard_dpi_stages: resolve 0x8100, desc, active slot, corrupted sector
         Ok(reply(dev, FEATURE_IROOT, 0x00, &[onboard_idx])),
         Ok(reply(
             dev,
@@ -619,7 +618,6 @@ fn test_inspect_records_warning_and_continues_on_stage_crc_error() {
             0x00,
             &[0x01, 0x05, 0x01, 1, 0x00, 0x00, 0x00, sz_hi, sz_lo],
         )),
-        Ok(reply(dev, onboard_idx, 0x02, &[1])),
         Ok(reply(dev, onboard_idx, 0x04, &[0x00, 0x01])),
     ];
     for chunk in sector.chunks(16) {

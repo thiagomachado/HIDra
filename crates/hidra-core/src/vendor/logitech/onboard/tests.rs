@@ -1163,3 +1163,69 @@ fn test_save_onboard_active_slot_activates_saved_default_dpi() {
         1600
     );
 }
+
+#[test]
+fn test_save_onboard_explicit_slot_succeeds_when_host_mode_reports_active_slot_zero() {
+    let sector_size = 32usize;
+    let original_sector = build_sample_sector(sector_size, 1, 0);
+    let new_stages = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600), None, None],
+        default_index: 1,
+        switched_index: Some(0),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+
+    let mut expected_sector = original_sector.clone();
+    expected_sector[PROFILE_OFFSET_DEFAULT_DPI_IDX] = 1;
+    expected_sector[PROFILE_OFFSET_SWITCHED_DPI_IDX] = 0;
+    let vals: [u16; 5] = [400, 800, 1600, 0, 0];
+    for (i, v) in vals.iter().enumerate() {
+        let off = PROFILE_OFFSET_DPI_SLOTS + i * 2;
+        expected_sector[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let crc = crc16_ccitt(&expected_sector[..sector_size - 2]);
+    expected_sector[sector_size - 2..].copy_from_slice(&crc.to_be_bytes());
+
+    let mut responses = vec![
+        Ok(feature_lookup_reply(ONBOARD_IDX)),
+        Ok(build_desc_reply(
+            SUPPORTED_MEMORY_MODEL_ID,
+            SUPPORTED_PROFILE_FORMAT_ID,
+            0x01,
+            3,
+            sector_size as u16,
+        )),
+        // Host mode (2)
+        Ok(reply(ONBOARD_IDX, 0x02, &[2])),
+        Ok(feature_lookup_reply(DPI_IDX)),
+        Ok(build_dpi_range_reply(100, 50, 25600)),
+        // fn 0x04 returns 0 in Host mode
+        Ok(reply(ONBOARD_IDX, 0x04, &0u16.to_be_bytes())),
+        Ok(feature_lookup_reply(EXT_RATE_IDX)),
+        Ok(reply(EXT_RATE_IDX, 0x01, &[3])),
+    ];
+    push_sector_read_responses(&mut responses, &original_sector);
+    responses.push(Ok(reply(ONBOARD_IDX, 0x06, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x07, &[])));
+    responses.push(Ok(reply(ONBOARD_IDX, 0x08, &[])));
+    push_sector_read_responses(&mut responses, &expected_sector);
+
+    let mut transport = MockTransport::new(responses);
+    let result = save_hidpp_onboard_profile(&mut transport, DEV_IDX, Some(1), Some(&new_stages))
+        .expect("explicit slot save should succeed when fn 0x04 returns 0");
+    assert_eq!(result.slot, 1);
+    assert!(
+        result
+            .notes
+            .iter()
+            .any(|n| n.contains("Host mode")),
+        "expected Host mode advisory note, got: {:?}",
+        result.notes
+    );
+    assert!(
+        !transport.written.iter().any(|f| is_dpi_write_frame(f)),
+        "must skip write_runtime_dpi when active slot is 0"
+    );
+}
