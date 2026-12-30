@@ -529,22 +529,22 @@ fn stage_header<'a>(
     .style(segmented_tab_style(palette, is_sensor))
     .on_press_maybe((!is_sensor).then_some(Message::SelectDetailTab(DetailTab::SensorAndDpi)));
 
-    let mut tabs_row = row![mapping_tab, sensor_tab]
+    let lighting_tab = button(
+        text("Lighting")
+            .font(font_ui(Weight::Medium))
+            .size(13)
+            .wrapping(Wrapping::None),
+    )
+    .padding(Padding::from([7, 14]))
+    .style(segmented_tab_style(palette, is_lighting))
+    .on_press_maybe(
+        (model.lighting.has_lighting && !is_lighting)
+            .then_some(Message::SelectDetailTab(DetailTab::Lighting)),
+    );
+
+    let tabs_row = row![mapping_tab, sensor_tab, lighting_tab]
         .spacing(4)
         .align_y(Alignment::Center);
-
-    if model.lighting.has_lighting {
-        let lighting_tab = button(
-            text("Lighting")
-                .font(font_ui(Weight::Medium))
-                .size(13)
-                .wrapping(Wrapping::None),
-        )
-        .padding(Padding::from([7, 14]))
-        .style(segmented_tab_style(palette, is_lighting))
-        .on_press_maybe((!is_lighting).then_some(Message::SelectDetailTab(DetailTab::Lighting)));
-        tabs_row = tabs_row.push(lighting_tab);
-    }
 
     let sub_tabs = container(tabs_row)
         .padding(4)
