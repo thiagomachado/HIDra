@@ -504,6 +504,12 @@ pub(crate) fn apply_hidpp_changes(
             ConfigChange::RemapButton { .. } | ConfigChange::ResetButton { .. } => {
                 button_changes.push(change);
             }
+            ConfigChange::SetLighting { .. } | ConfigChange::SetLightingSleepOnIdle { .. } => {
+                return Err(SessionError::ValidationFailed {
+                    reason: "lighting configuration is not yet implemented for Logitech devices"
+                        .to_string(),
+                });
+            }
         }
     }
 

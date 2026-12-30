@@ -16,3 +16,13 @@ fn formats_utc_iso_timestamp_for_epoch_and_known_date(
         expected
     );
 }
+
+#[test]
+fn structured_snapshot_deserializes_legacy_json_without_lighting() {
+    assert_eq!(SNAPSHOT_SCHEMA_VERSION, 1);
+    let legacy_json = r#"{"dpi":1600,"polling_rate_hz":1000,"active_profile_slot":1,"profile_mode":"Onboard","buttons":[]}"#;
+    let snapshot: StructuredSnapshot =
+        serde_json::from_str(legacy_json).expect("deserialize legacy StructuredSnapshot");
+    assert_eq!(snapshot.dpi, Some(1600));
+    assert_eq!(snapshot.lighting, None);
+}

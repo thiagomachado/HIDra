@@ -364,6 +364,7 @@ fn capture_snapshot_succeeds_with_full_state_and_fails_hard_on_errors() {
                 reporting_flags: 0x05,
                 remapped_to: Some(0x0056),
             }],
+            lighting: None,
         }
     );
 
@@ -526,6 +527,7 @@ fn restore_snapshot_encodes_paired_valid_flags_and_notes_missing_features() {
                 reporting_flags: 0x05,
                 remapped_to: None,
             }],
+            lighting: None,
         },
         vendor_blob: None,
     };

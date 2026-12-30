@@ -1,4 +1,4 @@
-use crate::capabilities::{DeviceCapability, ProfileMode};
+use crate::capabilities::{DeviceCapability, LightingEffect, LightingTelemetry, ProfileMode};
 
 use super::types::{ButtonInfo, ConfigChange, SessionError};
 
@@ -63,6 +63,7 @@ pub(super) fn validate_change(
     change: &ConfigChange,
     capabilities: &[DeviceCapability],
     buttons: &[ButtonInfo],
+    lighting: Option<&LightingTelemetry>,
 ) -> Result<(), SessionError> {
     match change {
         ConfigChange::SetDpi { dpi } => {
@@ -212,6 +213,96 @@ pub(super) fn validate_change(
             find_remappable_source(*source_cid, buttons)?;
             Ok(())
         }
+        ConfigChange::SetLighting {
+            zone_index,
+            enabled,
+            effect,
+            brightness,
+            speed,
+            ..
+        } => {
+            ensure_lighting_capability(capabilities)?;
+            if *enabled && *effect == LightingEffect::Off {
+                return Err(SessionError::ValidationFailed {
+                    reason: "cannot enable lighting with effect Off".to_string(),
+                });
+            }
+            if let Some(b) = brightness {
+                if *enabled && *b == 0 {
+                    return Err(SessionError::ValidationFailed {
+                        reason: "brightness must be at least 1 when lighting is enabled"
+                            .to_string(),
+                    });
+                }
+                if *b > 100 {
+                    return Err(SessionError::ValidationFailed {
+                        reason: format!("brightness {b} exceeds maximum 100"),
+                    });
+                }
+            }
+            if let Some(s) = speed
+                && !(10..=100).contains(s)
+            {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!("speed {s} must be between 10 and 100"),
+                });
+            }
+            if let Some(idx) = zone_index {
+                let Some(info) = lighting else {
+                    return Err(SessionError::ValidationFailed {
+                        reason: format!("lighting zone {idx} is unavailable: no lighting telemetry"),
+                    });
+                };
+                let Some(zone) = info.zones.iter().find(|z| z.index == *idx) else {
+                    return Err(SessionError::ValidationFailed {
+                        reason: format!("lighting zone {idx} was not found on device"),
+                    });
+                };
+                if !zone.supported_effects.contains(effect) {
+                    return Err(SessionError::ValidationFailed {
+                        reason: format!(
+                            "lighting effect {effect:?} is not supported by zone {idx} ({})",
+                            zone.name
+                        ),
+                    });
+                }
+            } else if *enabled
+                && let Some(info) = lighting
+                && !info.zones.is_empty()
+                && !info
+                    .zones
+                    .iter()
+                    .any(|z| z.supported_effects.contains(effect))
+            {
+                return Err(SessionError::ValidationFailed {
+                    reason: format!("lighting effect {effect:?} is not supported by any zone"),
+                });
+            }
+            Ok(())
+        }
+        ConfigChange::SetLightingSleepOnIdle { .. } => {
+            ensure_lighting_capability(capabilities)?;
+            if !lighting.is_some_and(|l| l.sleep_on_idle_supported) {
+                return Err(SessionError::ValidationFailed {
+                    reason: "device does not support lighting sleep-on-idle configuration"
+                        .to_string(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ensure_lighting_capability(capabilities: &[DeviceCapability]) -> Result<(), SessionError> {
+    if capabilities
+        .iter()
+        .any(|cap| matches!(cap, DeviceCapability::Lighting))
+    {
+        Ok(())
+    } else {
+        Err(SessionError::ValidationFailed {
+            reason: "device does not support lighting configuration".to_string(),
+        })
     }
 }
 
@@ -250,7 +341,15 @@ pub(super) fn same_change_key(a: &ConfigChange, b: &ConfigChange) -> bool {
         (ConfigChange::SetDpi { .. }, ConfigChange::SetDpi { .. })
         | (ConfigChange::SetPollingRate { .. }, ConfigChange::SetPollingRate { .. })
         | (ConfigChange::SwitchProfileSlot { .. }, ConfigChange::SwitchProfileSlot { .. })
-        | (ConfigChange::SetProfileMode { .. }, ConfigChange::SetProfileMode { .. }) => true,
+        | (ConfigChange::SetProfileMode { .. }, ConfigChange::SetProfileMode { .. })
+        | (
+            ConfigChange::SetLightingSleepOnIdle { .. },
+            ConfigChange::SetLightingSleepOnIdle { .. },
+        ) => true,
+        (
+            ConfigChange::SetLighting { zone_index: a, .. },
+            ConfigChange::SetLighting { zone_index: b, .. },
+        ) => a == b,
         (
             ConfigChange::RemapButton { source_cid: a, .. }
             | ConfigChange::ResetButton { source_cid: a },
@@ -295,5 +394,226 @@ pub(super) fn append_onboard_notes(
         )
     }) {
         notes.push(ONBOARD_BUTTON_NOTE.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capabilities::{LightingEffect, LightingTelemetry, LightingZoneInfo, RgbColor};
+
+    fn sample_lighting(sleep_on_idle_supported: bool) -> LightingTelemetry {
+        LightingTelemetry {
+            enabled: true,
+            zones: vec![LightingZoneInfo {
+                index: 0,
+                name: "logo".to_string(),
+                supported_effects: vec![
+                    LightingEffect::Off,
+                    LightingEffect::Static,
+                    LightingEffect::Breathing,
+                ],
+                supports_per_zone_color: true,
+            }],
+            states: Vec::new(),
+            sleep_on_idle_supported,
+            sleep_on_idle_enabled: None,
+            onboard_supported: true,
+        }
+    }
+
+    #[test]
+    fn test_validate_lighting_rejects_missing_capability() {
+        let lighting = sample_lighting(true);
+        let change = ConfigChange::SetLighting {
+            zone_index: Some(0),
+            enabled: true,
+            effect: LightingEffect::Static,
+            primary_color: Some(RgbColor {
+                r: 0x10,
+                g: 0xB9,
+                b: 0x81,
+            }),
+            secondary_color: None,
+            brightness: Some(80),
+            speed: None,
+        };
+        assert!(matches!(
+            validate_change(&change, &[], &[], Some(&lighting)),
+            Err(SessionError::ValidationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_lighting_rejects_invalid_effect_and_ranges() {
+        let caps = [DeviceCapability::Lighting];
+        let lighting = sample_lighting(true);
+
+        // enabled: true with effect: Off
+        assert!(matches!(
+            validate_change(
+                &ConfigChange::SetLighting {
+                    zone_index: Some(0),
+                    enabled: true,
+                    effect: LightingEffect::Off,
+                    primary_color: None,
+                    secondary_color: None,
+                    brightness: Some(80),
+                    speed: None,
+                },
+                &caps,
+                &[],
+                Some(&lighting),
+            ),
+            Err(SessionError::ValidationFailed { .. })
+        ));
+
+        // enabled: true with brightness 0 and 101
+        for bad_brightness in [0u8, 101u8] {
+            assert!(matches!(
+                validate_change(
+                    &ConfigChange::SetLighting {
+                        zone_index: Some(0),
+                        enabled: true,
+                        effect: LightingEffect::Static,
+                        primary_color: None,
+                        secondary_color: None,
+                        brightness: Some(bad_brightness),
+                        speed: None,
+                    },
+                    &caps,
+                    &[],
+                    Some(&lighting),
+                ),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+        }
+
+        // speed 9 and 101
+        for bad_speed in [9u8, 101u8] {
+            assert!(matches!(
+                validate_change(
+                    &ConfigChange::SetLighting {
+                        zone_index: Some(0),
+                        enabled: true,
+                        effect: LightingEffect::Breathing,
+                        primary_color: None,
+                        secondary_color: None,
+                        brightness: Some(80),
+                        speed: Some(bad_speed),
+                    },
+                    &caps,
+                    &[],
+                    Some(&lighting),
+                ),
+                Err(SessionError::ValidationFailed { .. })
+            ));
+        }
+
+        // unknown zone_index
+        assert!(matches!(
+            validate_change(
+                &ConfigChange::SetLighting {
+                    zone_index: Some(99),
+                    enabled: true,
+                    effect: LightingEffect::Static,
+                    primary_color: None,
+                    secondary_color: None,
+                    brightness: Some(80),
+                    speed: None,
+                },
+                &caps,
+                &[],
+                Some(&lighting),
+            ),
+            Err(SessionError::ValidationFailed { .. })
+        ));
+
+        // unsupported effect for zone
+        assert!(matches!(
+            validate_change(
+                &ConfigChange::SetLighting {
+                    zone_index: Some(0),
+                    enabled: true,
+                    effect: LightingEffect::Reactive,
+                    primary_color: None,
+                    secondary_color: None,
+                    brightness: Some(80),
+                    speed: None,
+                },
+                &caps,
+                &[],
+                Some(&lighting),
+            ),
+            Err(SessionError::ValidationFailed { .. })
+        ));
+
+        // sleep_on_idle_supported == false
+        let no_sleep = sample_lighting(false);
+        assert!(matches!(
+            validate_change(
+                &ConfigChange::SetLightingSleepOnIdle { enabled: true },
+                &caps,
+                &[],
+                Some(&no_sleep),
+            ),
+            Err(SessionError::ValidationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_lighting_accepts_valid_changes() {
+        let caps = [DeviceCapability::Lighting];
+        let lighting = sample_lighting(true);
+
+        assert!(
+            validate_change(
+                &ConfigChange::SetLighting {
+                    zone_index: None,
+                    enabled: false,
+                    effect: LightingEffect::Off,
+                    primary_color: None,
+                    secondary_color: None,
+                    brightness: None,
+                    speed: None,
+                },
+                &caps,
+                &[],
+                Some(&lighting),
+            )
+            .is_ok()
+        );
+
+        assert!(
+            validate_change(
+                &ConfigChange::SetLighting {
+                    zone_index: Some(0),
+                    enabled: true,
+                    effect: LightingEffect::Breathing,
+                    primary_color: Some(RgbColor {
+                        r: 0x10,
+                        g: 0xB9,
+                        b: 0x81,
+                    }),
+                    secondary_color: None,
+                    brightness: Some(80),
+                    speed: Some(50),
+                },
+                &caps,
+                &[],
+                Some(&lighting),
+            )
+            .is_ok()
+        );
+
+        assert!(
+            validate_change(
+                &ConfigChange::SetLightingSleepOnIdle { enabled: true },
+                &caps,
+                &[],
+                Some(&lighting),
+            )
+            .is_ok()
+        );
     }
 }
