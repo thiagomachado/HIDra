@@ -28,7 +28,7 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
-    /// Alternates between [`ThemeMode::Dark`] (Abyssal Trench) and [`ThemeMode::Light`] (Clear Tide).
+    /// Alternates between [`ThemeMode::Dark`] (Fossa Abissal) and [`ThemeMode::Light`] (Névoa Mineral).
     pub fn toggle(self) -> Self {
         match self {
             Self::Dark => Self::Light,
@@ -39,14 +39,6 @@ impl ThemeMode {
     /// Returns `true` when the active theme is [`ThemeMode::Dark`].
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
-    }
-
-    /// Label shown on the header theme-switch button (the target mode).
-    pub fn toggle_label(self) -> &'static str {
-        match self {
-            Self::Dark => "Light",
-            Self::Light => "Dark",
-        }
     }
 
     /// Returns the color tokens for this theme mode.
@@ -61,9 +53,9 @@ impl ThemeMode {
     pub fn iced_theme(self) -> iced::Theme {
         let p = self.palette();
         let name = if self.is_dark() {
-            "Abyssal Trench"
+            "Fossa Abissal"
         } else {
-            "Clear Tide"
+            "Névoa Mineral"
         };
         iced::Theme::custom(
             name,
@@ -119,20 +111,20 @@ impl Palette {
         status_err: hex(0xEF4444),
     };
 
-    /// Clear Tide (light) palette.
+    /// Névoa Mineral (light) palette.
     pub const LIGHT: Self = Self {
-        bg: hex(0xF4F7F6),
-        header_bg: hex(0xF4F7F6),
-        surface_1: hex(0xFFFFFF),
-        surface_2: hex(0xE9EFEF),
-        media_slot_bg: hex(0xE9EFEF),
-        border: hex(0xD4DFDC),
-        text_primary: hex(0x0E1413),
-        text_secondary: hex(0x4B5E58),
-        text_muted: hex(0x70857E),
-        accent: hex(0x0D9488),
-        accent_button: hex(0x0F766E),
-        accent_fg: hex(0xFFFFFF),
+        bg: hex(0xB4C2BD),
+        header_bg: hex(0xA7B6B1),
+        surface_1: hex(0xC1CECA),
+        surface_2: hex(0x9CAEA8),
+        media_slot_bg: hex(0x9CAEA8),
+        border: hex(0x7B9089),
+        text_primary: hex(0x08100E),
+        text_secondary: hex(0x1A2B26),
+        text_muted: hex(0x2C403A),
+        accent: hex(0x065246),
+        accent_button: hex(0x065246),
+        accent_fg: hex(0xF0F5F3),
         status_ok: hex(0x15803D),
         status_warn: hex(0xB45309),
         status_err: hex(0xB91C1C),
@@ -650,12 +642,10 @@ mod tests {
         let mode = ThemeMode::default();
         assert_eq!(mode, ThemeMode::Dark);
         assert!(mode.is_dark());
-        assert_eq!(mode.toggle_label(), "Light");
 
         let toggled = mode.toggle();
         assert_eq!(toggled, ThemeMode::Light);
         assert!(!toggled.is_dark());
-        assert_eq!(toggled.toggle_label(), "Dark");
 
         assert_eq!(toggled.toggle(), ThemeMode::Dark);
     }
@@ -683,18 +673,18 @@ mod tests {
     #[rstest]
     fn test_light_palette_matches_brand_tokens() {
         let p = ThemeMode::Light.palette();
-        assert_rgb_hex(p.bg, 0xF4F7F6);
-        assert_rgb_hex(p.header_bg, 0xF4F7F6);
-        assert_rgb_hex(p.surface_1, 0xFFFFFF);
-        assert_rgb_hex(p.surface_2, 0xE9EFEF);
-        assert_rgb_hex(p.media_slot_bg, 0xE9EFEF);
-        assert_rgb_hex(p.border, 0xD4DFDC);
-        assert_rgb_hex(p.text_primary, 0x0E1413);
-        assert_rgb_hex(p.text_secondary, 0x4B5E58);
-        assert_rgb_hex(p.text_muted, 0x70857E);
-        assert_rgb_hex(p.accent, 0x0D9488);
-        assert_rgb_hex(p.accent_button, 0x0F766E);
-        assert_rgb_hex(p.accent_fg, 0xFFFFFF);
+        assert_rgb_hex(p.bg, 0xB4C2BD);
+        assert_rgb_hex(p.header_bg, 0xA7B6B1);
+        assert_rgb_hex(p.surface_1, 0xC1CECA);
+        assert_rgb_hex(p.surface_2, 0x9CAEA8);
+        assert_rgb_hex(p.media_slot_bg, 0x9CAEA8);
+        assert_rgb_hex(p.border, 0x7B9089);
+        assert_rgb_hex(p.text_primary, 0x08100E);
+        assert_rgb_hex(p.text_secondary, 0x1A2B26);
+        assert_rgb_hex(p.text_muted, 0x2C403A);
+        assert_rgb_hex(p.accent, 0x065246);
+        assert_rgb_hex(p.accent_button, 0x065246);
+        assert_rgb_hex(p.accent_fg, 0xF0F5F3);
         assert_rgb_hex(p.status_ok, 0x15803D);
         assert_rgb_hex(p.status_warn, 0xB45309);
         assert_rgb_hex(p.status_err, 0xB91C1C);
