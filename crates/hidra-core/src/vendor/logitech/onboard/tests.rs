@@ -1360,3 +1360,105 @@ fn test_hidpp_event_stream_ignores_timeouts_and_unrelated_reports() {
         Some(DeviceEvent::DpiStageChanged { slot_index: 2 })
     );
 }
+
+fn build_g705_sample_sector() -> Vec<u8> {
+    let mut sector = vec![0xFFu8; 255];
+    // Header from real G705 dump (profile_format=0x05, 1000Hz, default=3, switched=2)
+    let header: [u8; 16] = [
+        0x01, 0x03, 0x02, 0x58, 0x02, 0x0e, 0x06, 0x74, 0x0e, 0x00, 0x19, 0xaa, 0x1e, 0xff, 0xff,
+        0xff,
+    ];
+    sector[..16].copy_from_slice(&header);
+    // Base button table at 0x20 (6 entries * 4 bytes)
+    let buttons: [u8; 24] = [
+        0x80, 0x01, 0x00, 0x01, // Left Click
+        0x80, 0x01, 0x00, 0x02, // Right Click
+        0x80, 0x01, 0x00, 0x04, // Middle Click
+        0x80, 0x01, 0x00, 0x08, // Back
+        0x80, 0x01, 0x00, 0x10, // Forward
+        0x90, 0x05, 0x00, 0x00, // DPI Cycle
+    ];
+    sector[0x20..0x20 + buttons.len()].copy_from_slice(&buttons);
+    // G-Shift table mirror at 0x60
+    sector[0x60..0x60 + buttons.len()].copy_from_slice(&buttons);
+    let crc = crc16_ccitt(&sector[..253]);
+    sector[253..255].copy_from_slice(&crc.to_be_bytes());
+    sector
+}
+
+#[test]
+fn parse_and_patch_onboard_buttons_round_trip_g705_layout() {
+    let mut sector = build_g705_sample_sector();
+    let buttons = parse_onboard_buttons(&sector, 6).expect("parse G705 buttons");
+    assert_eq!(buttons.len(), 6);
+    assert_eq!(buttons[0].cid, 0x0050);
+    assert_eq!(buttons[0].name.as_deref(), Some("left-click"));
+    assert!(!buttons[0].remappable);
+    assert_eq!(buttons[3].cid, 0x0053);
+    assert_eq!(buttons[3].name.as_deref(), Some("back"));
+    assert!(buttons[3].remappable);
+    assert_eq!(buttons[4].cid, 0x0056);
+    assert_eq!(buttons[4].name.as_deref(), Some("forward"));
+    assert_eq!(buttons[5].cid, 0x00FD);
+    assert_eq!(buttons[5].name.as_deref(), Some("dpi-cycle"));
+    assert!(buttons.iter().all(|b| b.remapped_to.is_none()));
+
+    // Remap Back -> Forward
+    patch_onboard_buttons(
+        &mut sector,
+        6,
+        &[ConfigChange::RemapButton {
+            source_cid: 0x0053,
+            target_cid: 0x0056,
+        }],
+    )
+    .expect("patch remap");
+    assert_eq!(
+        &sector[0x20 + 3 * 4..0x20 + 4 * 4],
+        &[0x80, 0x01, 0x00, 0x10]
+    );
+    // G-Shift mirror at 0x60 stays untouched.
+    assert_eq!(
+        &sector[0x60 + 3 * 4..0x60 + 4 * 4],
+        &[0x80, 0x01, 0x00, 0x08]
+    );
+    let updated = parse_onboard_buttons(&sector, 6).expect("re-parse after remap");
+    assert_eq!(updated[3].remapped_to, Some(0x0056));
+
+    // Reset Back -> default
+    patch_onboard_buttons(
+        &mut sector,
+        6,
+        &[ConfigChange::ResetButton { source_cid: 0x0053 }],
+    )
+    .expect("patch reset");
+    let reset = parse_onboard_buttons(&sector, 6).expect("re-parse after reset");
+    assert_eq!(reset[3].remapped_to, None);
+}
+
+#[test]
+fn patch_onboard_buttons_rejects_unknown_source_and_target() {
+    let mut sector = build_g705_sample_sector();
+    assert!(matches!(
+        patch_onboard_buttons(
+            &mut sector,
+            6,
+            &[ConfigChange::RemapButton {
+                source_cid: 0x0099,
+                target_cid: 0x0056,
+            }],
+        ),
+        Err(SessionError::ButtonNotFound { .. })
+    ));
+    assert!(matches!(
+        patch_onboard_buttons(
+            &mut sector,
+            6,
+            &[ConfigChange::RemapButton {
+                source_cid: 0x0053,
+                target_cid: 0x0099,
+            }],
+        ),
+        Err(SessionError::ValidationFailed { .. })
+    ));
+}
