@@ -52,6 +52,7 @@ fn sample_entry() -> DeviceConfigEntry {
         last_model: Some("PRO X SUPERLIGHT".to_string()),
         last_manufacturer: Some("Logitech".to_string()),
         last_lighting: None,
+        last_buttons: None,
         last_seen_at: "2026-12-21T13:30:00.000Z".to_string(),
     }
 }
@@ -111,6 +112,7 @@ fn save_creates_parent_dirs_and_round_trips_entries_with_overrides_and_unknown_t
             last_model: Some("Custom Board".to_string()),
             last_manufacturer: Some("Acme".to_string()),
             last_lighting: None,
+        last_buttons: None,
             last_seen_at: "2026-12-21T13:31:00.000Z".to_string(),
         },
     );
@@ -171,4 +173,41 @@ fn effective_category_prefers_override_and_state_eq_ignores_last_seen_at() {
     let mut changed_model = base.clone();
     changed_model.last_model = Some("PRO X SUPERLIGHT 2".to_string());
     assert!(!base.state_eq(&changed_model));
+}
+
+#[test]
+fn device_config_entry_defaults_missing_last_buttons() {
+    let raw = r#"{
+        "vendor_id": 1133,
+        "product_id": 50503,
+        "topology_key": "3-2.3",
+        "slot": 1,
+        "detected_category": "Mouse",
+        "category_override": null,
+        "last_model": "PRO X SUPERLIGHT",
+        "last_manufacturer": "Logitech",
+        "last_seen_at": "2026-12-21T13:30:00.000Z"
+    }"#;
+    let entry: DeviceConfigEntry = serde_json::from_str(raw).expect("deserialize legacy entry");
+    assert_eq!(entry.last_buttons, None);
+}
+
+#[test]
+fn device_config_entry_roundtrips_last_buttons_and_state_eq() {
+    use crate::backup::ButtonMappingState;
+
+    let mut entry = sample_entry();
+    let base = entry.clone();
+    entry.last_buttons = Some(vec![ButtonMappingState {
+        cid: 0x0053,
+        reporting_flags: 0,
+        remapped_to: Some(0x0056),
+    }]);
+
+    assert!(!base.state_eq(&entry));
+
+    let json = serde_json::to_string(&entry).expect("serialize entry");
+    let decoded: DeviceConfigEntry = serde_json::from_str(&json).expect("deserialize entry");
+    assert_eq!(decoded, entry);
+    assert!(decoded.state_eq(&entry));
 }
