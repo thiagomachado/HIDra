@@ -141,6 +141,7 @@ fn fallback_unknown_model(device_id: &str) -> MouseDetailModel {
         dpi: DpiSectionView::default(),
         polling: PollingSectionView::default(),
         lighting: LightingSectionView::default(),
+        has_button_mapping: false,
         profile: None,
         onboard_slot_footer: None,
         firmware_footer: None,

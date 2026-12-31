@@ -4,6 +4,7 @@ use hidra_core::capabilities::{
     LightingTelemetry, ProfileMode, ProfileSummary, RgbColor,
 };
 use hidra_core::model::{DeviceProtocol, ProbeWarning};
+use hidra_core::session::ButtonInfo;
 
 use crate::model::{DeviceCardModel, resolve_display_name, short_protocol_label};
 
@@ -204,11 +205,121 @@ pub struct ProfileView {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DetailTab {
-    #[allow(dead_code)]
     Mapping,
     #[default]
     SensorAndDpi,
     Lighting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseHotspot {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+    DpiCycle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ButtonSlotLayout<'a> {
+    pub hotspots: Vec<(MouseHotspot, &'a ButtonInfo)>,
+    pub extras: Vec<&'a ButtonInfo>,
+}
+
+/// Classifies hardware buttons into standard top-down mouse hotspots and extra list entries.
+/// Each hotspot slot can be claimed at most once; collisions and unrecognized buttons go to `extras`.
+pub fn classify_buttons(buttons: &[ButtonInfo]) -> ButtonSlotLayout<'_> {
+    let mut hotspots = Vec::new();
+    let mut extras = Vec::new();
+    let mut claimed = [false; 6];
+
+    for button in buttons {
+        let candidate = match button.name.as_deref() {
+            Some("left-click") => Some((0, MouseHotspot::Left)),
+            Some("right-click") => Some((1, MouseHotspot::Right)),
+            Some("middle-click") => Some((2, MouseHotspot::Middle)),
+            Some("back") => Some((3, MouseHotspot::Back)),
+            Some("forward") => Some((4, MouseHotspot::Forward)),
+            Some("dpi-switch" | "dpi-cycle") => Some((5, MouseHotspot::DpiCycle)),
+            Some(_) => None,
+            None => match button.cid {
+                0x0050 => Some((0, MouseHotspot::Left)),
+                0x0051 => Some((1, MouseHotspot::Right)),
+                0x0052 => Some((2, MouseHotspot::Middle)),
+                0x0053 => Some((3, MouseHotspot::Back)),
+                0x0056 => Some((4, MouseHotspot::Forward)),
+                0x00FD => Some((5, MouseHotspot::DpiCycle)),
+                _ => None,
+            },
+        };
+
+        if let Some((slot_idx, hotspot)) = candidate
+            && !claimed[slot_idx]
+        {
+            claimed[slot_idx] = true;
+            hotspots.push((hotspot, button));
+        } else {
+            extras.push(button);
+        }
+    }
+
+    ButtonSlotLayout { hotspots, extras }
+}
+
+/// Returns all buttons that `source` may legally be remapped to, mirroring `hidra-core` validation.
+pub fn compatible_remap_targets<'a>(source: &ButtonInfo, all: &'a [ButtonInfo]) -> Vec<&'a ButtonInfo> {
+    all.iter()
+        .filter(|target| {
+            if target.cid == source.cid {
+                return false;
+            }
+            if source.group_mask != 0 && target.group != 0 {
+                return target.group <= 8
+                    && (source.group_mask & (1u8 << (target.group - 1))) != 0;
+            }
+            true
+        })
+        .collect()
+}
+
+/// Formats a readable label for a button, falling back to `0xXXXX` when no slug is reported.
+pub fn button_display_label(button: &ButtonInfo) -> String {
+    match button.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => slug
+            .split(['-', '_'])
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                if part.eq_ignore_ascii_case("dpi") {
+                    "DPI".to_owned()
+                } else {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut word = first.to_uppercase().to_string();
+                            word.push_str(chars.as_str());
+                            word
+                        }
+                        None => String::new(),
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => format!("0x{:04X}", button.cid),
+    }
+}
+
+/// Formats the current action assigned to `button` using `all` to resolve target labels.
+pub fn button_target_summary(button: &ButtonInfo, all: &[ButtonInfo]) -> String {
+    let Some(target_cid) = button.remapped_to else {
+        return "Default".to_owned();
+    };
+    if let Some(target) = all.iter().find(|b| b.cid == target_cid) {
+        format!("{} (0x{:04X})", button_display_label(target), target_cid)
+    } else {
+        format!("0x{target_cid:04X}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +461,7 @@ pub struct MouseDetailModel {
     pub dpi: DpiSectionView,
     pub polling: PollingSectionView,
     pub lighting: LightingSectionView,
+    pub has_button_mapping: bool,
     pub profile: Option<ProfileView>,
     pub onboard_slot_footer: Option<String>,
     pub firmware_footer: Option<String>,
@@ -376,6 +488,7 @@ impl MouseDetailModel {
             dpi: DpiSectionView::default(),
             polling: PollingSectionView::default(),
             lighting: LightingSectionView::default(),
+            has_button_mapping: false,
             profile: None,
             onboard_slot_footer: None,
             firmware_footer: None,
@@ -468,6 +581,10 @@ impl MouseDetailModel {
             .iter()
             .map(format_capability)
             .collect();
+        let has_button_mapping = inspection
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, DeviceCapability::ButtonMapping));
         let warnings = inspection.warnings.iter().map(format_warning).collect();
 
         let stage_footer_items = build_stage_footer(
@@ -487,6 +604,7 @@ impl MouseDetailModel {
             dpi,
             polling,
             lighting,
+            has_button_mapping,
             profile,
             onboard_slot_footer,
             firmware_footer,
@@ -1590,5 +1708,130 @@ mod tests {
         assert!(mixed.brightness);
         assert!(mixed.speed);
         assert!(mixed.any());
+    }
+
+    fn make_button(
+        cid: u16,
+        name: Option<&str>,
+        remappable: bool,
+        group: u8,
+        group_mask: u8,
+        remapped_to: Option<u16>,
+    ) -> ButtonInfo {
+        ButtonInfo {
+            cid,
+            name: name.map(str::to_owned),
+            task_id: None,
+            remappable,
+            group,
+            group_mask,
+            reporting_flags: 0,
+            remapped_to,
+        }
+    }
+
+    #[test]
+    fn classify_buttons_splits_hotspots_and_extras_without_collisions() {
+        let buttons = vec![
+            make_button(0x0050, Some("left-click"), false, 1, 0x01, None),
+            make_button(0x0051, Some("right-click"), false, 1, 0x01, None),
+            make_button(0x0052, Some("middle-click"), true, 2, 0x06, None),
+            make_button(0x0053, Some("back"), true, 2, 0x06, None),
+            make_button(0x0056, Some("forward"), true, 2, 0x06, None),
+            make_button(0x00FD, Some("dpi-switch"), true, 2, 0x06, None),
+            make_button(0x00D7, Some("tilt-left"), true, 3, 0x06, None),
+            make_button(0x00D8, Some("sniper"), true, 3, 0x06, None),
+            make_button(0x0099, Some("back"), true, 2, 0x06, None),
+            make_button(0x00C4, None, true, 0, 0, None),
+        ];
+
+        let layout = classify_buttons(&buttons);
+        let hotspot_pairs: Vec<(MouseHotspot, u16)> =
+            layout.hotspots.iter().map(|(h, b)| (*h, b.cid)).collect();
+        assert_eq!(
+            hotspot_pairs,
+            vec![
+                (MouseHotspot::Left, 0x0050),
+                (MouseHotspot::Right, 0x0051),
+                (MouseHotspot::Middle, 0x0052),
+                (MouseHotspot::Back, 0x0053),
+                (MouseHotspot::Forward, 0x0056),
+                (MouseHotspot::DpiCycle, 0x00FD),
+            ]
+        );
+        let extra_cids: Vec<u16> = layout.extras.iter().map(|b| b.cid).collect();
+        assert_eq!(extra_cids, vec![0x00D7, 0x00D8, 0x0099, 0x00C4]);
+    }
+
+    #[test]
+    fn compatible_remap_targets_respects_group_mask_and_excludes_self() {
+        let g1 = make_button(0x0050, Some("left-click"), false, 1, 0x01, None);
+        let src_masked = make_button(0x0053, Some("back"), true, 2, 0x06, None);
+        let g2 = make_button(0x0056, Some("forward"), true, 2, 0x06, None);
+        let g3 = make_button(0x0052, Some("middle-click"), true, 3, 0x06, None);
+        let g0 = make_button(0x00C4, None, true, 0, 0, None);
+        let g9 = make_button(0x00C5, Some("invalid-group"), true, 9, 0, None);
+        let src_open = make_button(0x00FE, Some("dpi-up"), true, 2, 0, None);
+
+        let all = vec![
+            g1.clone(),
+            src_masked.clone(),
+            g2.clone(),
+            g3.clone(),
+            g0.clone(),
+            g9.clone(),
+            src_open.clone(),
+        ];
+
+        let masked_cids: Vec<u16> = compatible_remap_targets(&src_masked, &all)
+            .into_iter()
+            .map(|b| b.cid)
+            .collect();
+        assert_eq!(masked_cids, vec![0x0056, 0x0052, 0x00C4, 0x00FE]);
+
+        let open_cids: Vec<u16> = compatible_remap_targets(&src_open, &all)
+            .into_iter()
+            .map(|b| b.cid)
+            .collect();
+        assert_eq!(
+            open_cids,
+            vec![0x0050, 0x0053, 0x0056, 0x0052, 0x00C4, 0x00C5]
+        );
+    }
+
+    #[test]
+    fn button_display_label_formats_slugs_and_fallback_cid() {
+        assert_eq!(
+            button_display_label(&make_button(0x0053, Some("back"), true, 2, 0x06, None)),
+            "Back"
+        );
+        assert_eq!(
+            button_display_label(&make_button(0x00FD, Some("dpi-switch"), true, 2, 0x06, None)),
+            "DPI Switch"
+        );
+        assert_eq!(
+            button_display_label(&make_button(0x00D7, Some("tilt-left"), true, 3, 0x06, None)),
+            "Tilt Left"
+        );
+        assert_eq!(
+            button_display_label(&make_button(0x00C4, None, true, 0, 0, None)),
+            "0x00C4"
+        );
+    }
+
+    #[test]
+    fn button_target_summary_shows_default_or_resolved_target() {
+        let back = make_button(0x0053, Some("back"), true, 2, 0x06, None);
+        let back_to_fwd = make_button(0x0053, Some("back"), true, 2, 0x06, Some(0x0056));
+        let back_to_unknown = make_button(0x0053, Some("back"), true, 2, 0x06, Some(0x0099));
+        let forward = make_button(0x0056, Some("forward"), true, 2, 0x06, None);
+        let all = vec![back.clone(), forward];
+
+        assert_eq!(button_target_summary(&back, &all), "Default");
+        assert_eq!(
+            button_target_summary(&back_to_fwd, &all),
+            "Forward (0x0056)"
+        );
+        assert_eq!(button_target_summary(&back_to_unknown, &all), "0x0099");
     }
 }
