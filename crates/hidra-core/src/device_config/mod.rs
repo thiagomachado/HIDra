@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backup::ButtonMappingState;
 use crate::capabilities::LightingTelemetry;
 use crate::model::DeviceType;
 
@@ -37,6 +38,9 @@ pub struct DeviceConfigEntry {
     /// Last lighting state applied locally (used to restore write-only lighting devices on startup).
     #[serde(default)]
     pub last_lighting: Option<LightingTelemetry>,
+    /// Last button mapping state applied locally (used to re-apply saved remaps on startup).
+    #[serde(default)]
+    pub last_buttons: Option<Vec<ButtonMappingState>>,
     /// UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
     pub last_seen_at: String,
 }
@@ -58,6 +62,7 @@ impl DeviceConfigEntry {
             && self.last_model == other.last_model
             && self.last_manufacturer == other.last_manufacturer
             && self.last_lighting == other.last_lighting
+            && self.last_buttons == other.last_buttons
     }
 }
 
