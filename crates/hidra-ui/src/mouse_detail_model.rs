@@ -268,15 +268,17 @@ pub fn classify_buttons(buttons: &[ButtonInfo]) -> ButtonSlotLayout<'_> {
 }
 
 /// Returns all buttons that `source` may legally be remapped to, mirroring `hidra-core` validation.
-pub fn compatible_remap_targets<'a>(source: &ButtonInfo, all: &'a [ButtonInfo]) -> Vec<&'a ButtonInfo> {
+pub fn compatible_remap_targets<'a>(
+    source: &ButtonInfo,
+    all: &'a [ButtonInfo],
+) -> Vec<&'a ButtonInfo> {
     all.iter()
         .filter(|target| {
             if target.cid == source.cid {
                 return false;
             }
             if source.group_mask != 0 && target.group != 0 {
-                return target.group <= 8
-                    && (source.group_mask & (1u8 << (target.group - 1))) != 0;
+                return target.group <= 8 && (source.group_mask & (1u8 << (target.group - 1))) != 0;
             }
             true
         })
@@ -285,7 +287,12 @@ pub fn compatible_remap_targets<'a>(source: &ButtonInfo, all: &'a [ButtonInfo]) 
 
 /// Formats a readable label for a button, falling back to `0xXXXX` when no slug is reported.
 pub fn button_display_label(button: &ButtonInfo) -> String {
-    match button.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    match button
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(slug) => slug
             .split(['-', '_'])
             .filter(|part| !part.is_empty())
@@ -1806,7 +1813,14 @@ mod tests {
             "Back"
         );
         assert_eq!(
-            button_display_label(&make_button(0x00FD, Some("dpi-switch"), true, 2, 0x06, None)),
+            button_display_label(&make_button(
+                0x00FD,
+                Some("dpi-switch"),
+                true,
+                2,
+                0x06,
+                None
+            )),
             "DPI Switch"
         );
         assert_eq!(

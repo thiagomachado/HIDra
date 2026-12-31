@@ -4568,7 +4568,12 @@ mod tests {
         }
     }
 
-    fn sample_button(cid: u16, name: &str, remappable: bool, remapped_to: Option<u16>) -> ButtonInfo {
+    fn sample_button(
+        cid: u16,
+        name: &str,
+        remappable: bool,
+        remapped_to: Option<u16>,
+    ) -> ButtonInfo {
         ButtonInfo {
             cid,
             name: Some(name.to_owned()),
@@ -4712,18 +4717,16 @@ mod tests {
         ));
 
         // Ignored while busy.
-        let (ignored, pending_ignored) = state.apply_message_inner(Message::ResetButton {
-            source_cid: 0x0053,
-        });
+        let (ignored, pending_ignored) =
+            state.apply_message_inner(Message::ResetButton { source_cid: 0x0053 });
         assert!(!ignored);
         assert!(pending_ignored.is_none());
 
         if let ActiveScreen::MouseDetail { edit, .. } = &mut state.screen {
             edit.is_applying = false;
         }
-        let (applied_reset, pending_reset) = state.apply_message_inner(Message::ResetButton {
-            source_cid: 0x0053,
-        });
+        let (applied_reset, pending_reset) =
+            state.apply_message_inner(Message::ResetButton { source_cid: 0x0053 });
         assert!(applied_reset);
         assert!(matches!(
             pending_reset,
