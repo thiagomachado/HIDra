@@ -28,7 +28,7 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
-    /// Alternates between [`ThemeMode::Dark`] (Abyssal Trench) and [`ThemeMode::Light`] (Clear Tide).
+    /// Alternates between [`ThemeMode::Dark`] (Fossa Abissal) and [`ThemeMode::Light`] (Névoa Mineral).
     pub fn toggle(self) -> Self {
         match self {
             Self::Dark => Self::Light,
@@ -39,14 +39,6 @@ impl ThemeMode {
     /// Returns `true` when the active theme is [`ThemeMode::Dark`].
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
-    }
-
-    /// Label shown on the header theme-switch button (the target mode).
-    pub fn toggle_label(self) -> &'static str {
-        match self {
-            Self::Dark => "Light",
-            Self::Light => "Dark",
-        }
     }
 
     /// Returns the color tokens for this theme mode.
@@ -61,9 +53,9 @@ impl ThemeMode {
     pub fn iced_theme(self) -> iced::Theme {
         let p = self.palette();
         let name = if self.is_dark() {
-            "Abyssal Trench"
+            "Fossa Abissal"
         } else {
-            "Clear Tide"
+            "Névoa Mineral"
         };
         iced::Theme::custom(
             name,
@@ -119,20 +111,20 @@ impl Palette {
         status_err: hex(0xEF4444),
     };
 
-    /// Clear Tide (light) palette.
+    /// Névoa Mineral (light) palette.
     pub const LIGHT: Self = Self {
-        bg: hex(0xF4F7F6),
-        header_bg: hex(0xF4F7F6),
-        surface_1: hex(0xFFFFFF),
-        surface_2: hex(0xE9EFEF),
-        media_slot_bg: hex(0xE9EFEF),
-        border: hex(0xD4DFDC),
-        text_primary: hex(0x0E1413),
-        text_secondary: hex(0x4B5E58),
-        text_muted: hex(0x70857E),
-        accent: hex(0x0D9488),
-        accent_button: hex(0x0F766E),
-        accent_fg: hex(0xFFFFFF),
+        bg: hex(0xB4C2BD),
+        header_bg: hex(0xA7B6B1),
+        surface_1: hex(0xC1CECA),
+        surface_2: hex(0x9CAEA8),
+        media_slot_bg: hex(0x9CAEA8),
+        border: hex(0x7B9089),
+        text_primary: hex(0x08100E),
+        text_secondary: hex(0x1A2B26),
+        text_muted: hex(0x2C403A),
+        accent: hex(0x065246),
+        accent_button: hex(0x065246),
+        accent_fg: hex(0xF0F5F3),
         status_ok: hex(0x15803D),
         status_warn: hex(0xB45309),
         status_err: hex(0xB91C1C),
@@ -557,6 +549,76 @@ pub fn dpi_fill_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::S
     }
 }
 
+/// Button style for curated RGB lighting color swatches.
+pub fn swatch_button_style(
+    palette: Palette,
+    color: Color,
+    selected: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base_border = if selected {
+            Border {
+                color: palette.text_primary,
+                width: 2.0,
+                radius: 6.0.into(),
+            }
+        } else {
+            bordered(palette.border, 6.0)
+        };
+        let base = button::Style {
+            background: Some(color.into()),
+            text_color: palette.text_primary,
+            border: base_border,
+            ..button::Style::default()
+        };
+
+        match status {
+            button::Status::Active => base,
+            button::Status::Hovered | button::Status::Pressed => button::Style {
+                border: Border {
+                    color: palette.accent,
+                    width: 2.0,
+                    radius: 6.0.into(),
+                },
+                ..base
+            },
+            button::Status::Disabled => disabled_button_style(base),
+        }
+    }
+}
+
+/// Container style for the matte hardware lighting live preview well.
+pub fn lighting_preview_container_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette.media_slot_bg.into()),
+        text_color: Some(palette.text_primary),
+        border: bordered(palette.border, 10.0),
+        ..container::Style::default()
+    }
+}
+
+/// Container style for an LED zone indicator inside the lighting preview silhouette.
+pub fn lighting_zone_badge_style(
+    palette: Palette,
+    color: Color,
+    enabled: bool,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| {
+        let (bg, border_color) = if enabled {
+            (color, color.scale_alpha(0.6))
+        } else {
+            (hex(0x24302C), palette.border)
+        };
+        container::Style {
+            background: Some(bg.into()),
+            border: bordered(border_color, 6.0),
+            ..container::Style::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,12 +642,10 @@ mod tests {
         let mode = ThemeMode::default();
         assert_eq!(mode, ThemeMode::Dark);
         assert!(mode.is_dark());
-        assert_eq!(mode.toggle_label(), "Light");
 
         let toggled = mode.toggle();
         assert_eq!(toggled, ThemeMode::Light);
         assert!(!toggled.is_dark());
-        assert_eq!(toggled.toggle_label(), "Dark");
 
         assert_eq!(toggled.toggle(), ThemeMode::Dark);
     }
@@ -613,18 +673,18 @@ mod tests {
     #[rstest]
     fn test_light_palette_matches_brand_tokens() {
         let p = ThemeMode::Light.palette();
-        assert_rgb_hex(p.bg, 0xF4F7F6);
-        assert_rgb_hex(p.header_bg, 0xF4F7F6);
-        assert_rgb_hex(p.surface_1, 0xFFFFFF);
-        assert_rgb_hex(p.surface_2, 0xE9EFEF);
-        assert_rgb_hex(p.media_slot_bg, 0xE9EFEF);
-        assert_rgb_hex(p.border, 0xD4DFDC);
-        assert_rgb_hex(p.text_primary, 0x0E1413);
-        assert_rgb_hex(p.text_secondary, 0x4B5E58);
-        assert_rgb_hex(p.text_muted, 0x70857E);
-        assert_rgb_hex(p.accent, 0x0D9488);
-        assert_rgb_hex(p.accent_button, 0x0F766E);
-        assert_rgb_hex(p.accent_fg, 0xFFFFFF);
+        assert_rgb_hex(p.bg, 0xB4C2BD);
+        assert_rgb_hex(p.header_bg, 0xA7B6B1);
+        assert_rgb_hex(p.surface_1, 0xC1CECA);
+        assert_rgb_hex(p.surface_2, 0x9CAEA8);
+        assert_rgb_hex(p.media_slot_bg, 0x9CAEA8);
+        assert_rgb_hex(p.border, 0x7B9089);
+        assert_rgb_hex(p.text_primary, 0x08100E);
+        assert_rgb_hex(p.text_secondary, 0x1A2B26);
+        assert_rgb_hex(p.text_muted, 0x2C403A);
+        assert_rgb_hex(p.accent, 0x065246);
+        assert_rgb_hex(p.accent_button, 0x065246);
+        assert_rgb_hex(p.accent_fg, 0xF0F5F3);
         assert_rgb_hex(p.status_ok, 0x15803D);
         assert_rgb_hex(p.status_warn, 0xB45309);
         assert_rgb_hex(p.status_err, 0xB91C1C);
@@ -811,5 +871,44 @@ mod tests {
             slider_hovered.handle.background,
             palette.text_primary.into()
         );
+    }
+
+    #[rstest]
+    #[case(ThemeMode::Dark)]
+    #[case(ThemeMode::Light)]
+    fn test_lighting_style_builders(#[case] mode: ThemeMode) {
+        let palette = mode.palette();
+        let theme = mode.iced_theme();
+        let jade = hex(0x10B981);
+
+        let swatch_selected =
+            swatch_button_style(palette, jade, true)(&theme, button::Status::Active);
+        assert_eq!(swatch_selected.background, Some(jade.into()));
+        assert_eq!(swatch_selected.border.color, palette.text_primary);
+        assert_eq!(swatch_selected.border.width, 2.0);
+
+        let swatch_idle = swatch_button_style(palette, jade, false)(&theme, button::Status::Active);
+        assert_eq!(swatch_idle.background, Some(jade.into()));
+        assert_eq!(swatch_idle.border.color, palette.border);
+        assert_eq!(swatch_idle.border.width, 1.0);
+
+        let swatch_hover =
+            swatch_button_style(palette, jade, false)(&theme, button::Status::Hovered);
+        assert_eq!(swatch_hover.border.color, palette.accent);
+
+        let swatch_disabled =
+            swatch_button_style(palette, jade, false)(&theme, button::Status::Disabled);
+        assert!(swatch_disabled.border.color.a < 1.0);
+
+        let preview = lighting_preview_container_style(palette)(&theme);
+        assert_eq!(preview.background, Some(palette.media_slot_bg.into()));
+        assert_eq!(preview.border.color, palette.border);
+
+        let badge_on = lighting_zone_badge_style(palette, jade, true)(&theme);
+        assert_eq!(badge_on.background, Some(jade.into()));
+
+        let badge_off = lighting_zone_badge_style(palette, jade, false)(&theme);
+        assert_eq!(badge_off.background, Some(hex(0x24302C).into()));
+        assert_eq!(badge_off.border.color, palette.border);
     }
 }

@@ -229,6 +229,7 @@ pub fn sample_snapshot(device_id: &str, captured_at: &str) -> DeviceSnapshot {
                 reporting_flags: 0x20,
                 remapped_to: None,
             }],
+            lighting: None,
         },
         vendor_blob: None,
     }

@@ -2,12 +2,15 @@ use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_
 use hidra_core::vendor::VendorRegistry;
 use hidra_core::{
     ButtonListReport, CapturedDeviceSnapshot, ConfigChange, DeviceConfigFile, DeviceInspection,
-    DeviceSnapshot, DiscoveryResult, MemoryBackupStore, MemoryDeviceConfigStore,
+    DeviceSnapshot, DiscoveryResult, DpiStageConfig, MemoryBackupStore, MemoryDeviceConfigStore,
     capture_device_snapshot_with, discover_devices_with_config, inspect_device_with,
     list_device_buttons_with, restore_device_snapshot_with, run_device_changes_with,
+    save_device_onboard_profile_with,
 };
 
-use crate::protocol::{ApplyChangesOutcome, IpcError, PROTOCOL_VERSION, RestoreSnapshotOutcome};
+use crate::protocol::{
+    ApplyChangesOutcome, IpcError, OnboardSavedOutcome, PROTOCOL_VERSION, RestoreSnapshotOutcome,
+};
 
 /// Daemon or local service version metadata returned by [`HidraService::ping`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,17 @@ pub trait HidraService {
         target: &str,
         snapshot: &DeviceSnapshot,
     ) -> Result<RestoreSnapshotOutcome, IpcError>;
+
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        _slot: Option<u8>,
+        _dpi_stages: Option<&DpiStageConfig>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
+        Err(IpcError::UnsupportedDevice {
+            id: target.to_string(),
+        })
+    }
 }
 
 enum LocalBackendSource {
@@ -166,6 +180,17 @@ impl HidraService for LocalHidraService {
             execute_restore_snapshot(target, snapshot, hid, non_hid)
         })
     }
+
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
+        self.with_resolved_backends(|hid, non_hid| {
+            execute_save_to_onboard(target, slot, dpi_stages, hid, non_hid)
+        })
+    }
 }
 
 /// Borrowed in-process [`HidraService`] adapter over `&dyn HidBackend` and `&dyn NonHidBackend`.
@@ -233,6 +258,21 @@ impl HidraService for LocalHidraServiceRef<'_> {
         snapshot: &DeviceSnapshot,
     ) -> Result<RestoreSnapshotOutcome, IpcError> {
         execute_restore_snapshot(target, snapshot, self.hid_backend, self.non_hid_backend)
+    }
+
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
+        execute_save_to_onboard(
+            target,
+            slot,
+            dpi_stages,
+            self.hid_backend,
+            self.non_hid_backend,
+        )
     }
 }
 
@@ -337,5 +377,30 @@ fn execute_restore_snapshot(
     Ok(RestoreSnapshotOutcome {
         device_id: result.device_id,
         notes: result.notes,
+    })
+}
+
+fn execute_save_to_onboard(
+    target: &str,
+    slot: Option<u8>,
+    dpi_stages: Option<&DpiStageConfig>,
+    hid_backend: &dyn HidBackend,
+    non_hid_backend: &dyn NonHidBackend,
+) -> Result<OnboardSavedOutcome, IpcError> {
+    let registry = VendorRegistry::default();
+    let backup_store = MemoryBackupStore::new();
+    let report = save_device_onboard_profile_with(
+        target,
+        slot,
+        dpi_stages,
+        hid_backend,
+        non_hid_backend,
+        &registry,
+        &backup_store,
+    )?;
+    Ok(OnboardSavedOutcome {
+        device_id: report.device_id,
+        slot: report.slot,
+        notes: report.notes,
     })
 }

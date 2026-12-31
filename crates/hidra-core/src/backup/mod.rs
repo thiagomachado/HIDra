@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::capabilities::ProfileMode;
+use crate::capabilities::{LightingTelemetry, ProfileMode};
 
 pub use fs::FsBackupStore;
 pub(crate) use fs::resolve_state_dir;
@@ -32,6 +32,8 @@ pub struct StructuredSnapshot {
     pub active_profile_slot: Option<u8>,
     pub profile_mode: Option<ProfileMode>,
     pub buttons: Vec<ButtonMappingState>,
+    #[serde(default)]
+    pub lighting: Option<LightingTelemetry>,
 }
 
 /// Opaque vendor-specific binary profile blob (reserved for Phase 3B).

@@ -147,7 +147,12 @@ impl<'a> ConfigSession<'a> {
         if self.committed {
             return Err(SessionError::AlreadyCommitted);
         }
-        validate_change(&change, &self.details.capabilities, &self.buttons)?;
+        validate_change(
+            &change,
+            &self.details.capabilities,
+            &self.buttons,
+            self.details.telemetry.lighting.as_ref(),
+        )?;
         if let Some(existing) = self
             .pending
             .iter_mut()

@@ -155,6 +155,57 @@ fn parses_inspect_flags(
         } if target == "dev1"
     ),
 )]
+#[case::profile_save(
+    &["hidra", "profile", "save", "dev1"],
+    |cmd: &Commands| matches!(
+        cmd,
+        Commands::Profile {
+            command: ProfileCommands::Save {
+                target,
+                slot: None,
+                dpi_slots: None,
+                default_dpi_slot: None,
+                switched_dpi_slot: None,
+                yes: false,
+                json: false,
+            }
+        } if target == "dev1"
+    ),
+)]
+#[case::profile_save_short_yes_json(
+    &["hidra", "profile", "save", "dev1", "-y", "--json"],
+    |cmd: &Commands| matches!(
+        cmd,
+        Commands::Profile {
+            command: ProfileCommands::Save {
+                target,
+                slot: None,
+                dpi_slots: None,
+                default_dpi_slot: None,
+                switched_dpi_slot: None,
+                yes: true,
+                json: true,
+            }
+        } if target == "dev1"
+    ),
+)]
+#[case::profile_save_long_yes(
+    &["hidra", "profile", "save", "dev1", "--yes"],
+    |cmd: &Commands| matches!(
+        cmd,
+        Commands::Profile {
+            command: ProfileCommands::Save {
+                target,
+                slot: None,
+                dpi_slots: None,
+                default_dpi_slot: None,
+                switched_dpi_slot: None,
+                yes: true,
+                json: false,
+            }
+        } if target == "dev1"
+    ),
+)]
 #[case::button_list(
     &["hidra", "button", "list", "dev1"],
     |cmd: &Commands| matches!(
@@ -334,6 +385,7 @@ fn rejects_invalid_phase3a_subcommand_args(#[case] args: &[&str]) {
 #[case::rate_set(&["hidra", "rate", "set", "dev1", "1000"], true)]
 #[case::profile_switch(&["hidra", "profile", "switch", "dev1", "2"], true)]
 #[case::profile_mode(&["hidra", "profile", "mode", "dev1", "onboard"], true)]
+#[case::profile_save(&["hidra", "profile", "save", "dev1"], false)]
 #[case::button_map(&["hidra", "button", "map", "dev1", "back", "forward"], true)]
 #[case::button_reset(&["hidra", "button", "reset", "dev1", "back"], true)]
 #[case::config_backups(&["hidra", "config", "backups", "dev1"], true)]
@@ -1068,6 +1120,8 @@ fn test_cli_list_persists_updated_device_config_in_client() {
             category_override: None,
             last_model: Some("PRO X SUPERLIGHT".to_string()),
             last_manufacturer: Some("Logitech".to_string()),
+            last_lighting: None,
+            last_buttons: None,
             last_seen_at: "2026-01-01T00:00:00.000Z".to_string(),
         },
     );
@@ -1287,4 +1341,950 @@ fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
         *service.apply_targets.lock().unwrap(),
         vec![CANONICAL_ID, CANONICAL_ID, CANONICAL_ID]
     );
+}
+
+struct MockSaveService {
+    active_slot: Option<u8>,
+    profile_mode: Option<ProfileMode>,
+    dpi_telemetry: Option<hidra_core::capabilities::DpiTelemetry>,
+    notes: Vec<String>,
+    save_calls: Mutex<Vec<String>>,
+    saved_slots: Mutex<Vec<Option<u8>>>,
+    saved_dpi_stages: Mutex<Vec<Option<hidra_core::DpiStageConfig>>>,
+    inspect_calls: Mutex<Vec<String>>,
+}
+
+impl MockSaveService {
+    fn new(active_slot: Option<u8>, profile_mode: Option<ProfileMode>, notes: Vec<String>) -> Self {
+        Self {
+            active_slot,
+            profile_mode,
+            dpi_telemetry: None,
+            notes,
+            save_calls: Mutex::new(Vec::new()),
+            saved_slots: Mutex::new(Vec::new()),
+            saved_dpi_stages: Mutex::new(Vec::new()),
+            inspect_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_dpi_stages(
+        active_slot: Option<u8>,
+        profile_mode: Option<ProfileMode>,
+        stages: hidra_core::DpiStageConfig,
+    ) -> Self {
+        Self {
+            active_slot,
+            profile_mode,
+            dpi_telemetry: Some(hidra_core::capabilities::DpiTelemetry {
+                current: 400,
+                default: Some(400),
+                stages: Some(stages),
+            }),
+            notes: vec![],
+            save_calls: Mutex::new(Vec::new()),
+            saved_slots: Mutex::new(Vec::new()),
+            saved_dpi_stages: Mutex::new(Vec::new()),
+            inspect_calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HidraService for MockSaveService {
+    fn ping(&self) -> Result<hidra_ipc::PongInfo, IpcError> {
+        unimplemented!()
+    }
+
+    fn discover(
+        &self,
+        _device_config: Option<hidra_core::DeviceConfigFile>,
+    ) -> Result<hidra_ipc::DiscoverOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn inspect(&self, target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+        use hidra_core::capabilities::{
+            DeviceInspection, DeviceTelemetry, InspectedDevice, ProfileSummary,
+        };
+        use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+
+        self.inspect_calls.lock().unwrap().push(target.to_string());
+        Ok(DeviceInspection {
+            device: InspectedDevice::Hid(HidDevice {
+                id: "046d:c094@usb-mouse-1".to_string(),
+                vendor_id: 0x046d,
+                product_id: 0xc094,
+                manufacturer: "Logitech".to_string(),
+                model: "G PRO X SUPERLIGHT".to_string(),
+                protocol: DeviceProtocol::Vendor {
+                    name: "HID++".to_string(),
+                    version: Some("4.5".to_string()),
+                },
+                device_type: Some(DeviceType::Mouse),
+                path: "/dev/hidraw0".to_string(),
+                slot: Some(1),
+                warning: None,
+            }),
+            capabilities: vec![],
+            telemetry: DeviceTelemetry {
+                dpi: self.dpi_telemetry.clone(),
+                profile: Some(ProfileSummary {
+                    active_slot: self.active_slot,
+                    mode: self.profile_mode,
+                    name: Some("Default".to_string()),
+                }),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        })
+    }
+
+    fn list_buttons(&self, _target: &str) -> Result<hidra_core::ButtonListReport, IpcError> {
+        unimplemented!()
+    }
+
+    fn capture_snapshot(
+        &self,
+        _target: &str,
+        _validate_changes: Option<&[ConfigChange]>,
+    ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+        unimplemented!()
+    }
+
+    fn apply_changes(
+        &self,
+        _target: &str,
+        _changes: &[ConfigChange],
+    ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn restore_snapshot(
+        &self,
+        _target: &str,
+        _snapshot: &hidra_core::DeviceSnapshot,
+    ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+        dpi_stages: Option<&hidra_core::DpiStageConfig>,
+    ) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
+        self.save_calls.lock().unwrap().push(target.to_string());
+        self.saved_slots.lock().unwrap().push(slot);
+        self.saved_dpi_stages
+            .lock()
+            .unwrap()
+            .push(dpi_stages.cloned());
+        Ok(hidra_ipc::OnboardSavedOutcome {
+            device_id: "046d:c094@usb-mouse-1".to_string(),
+            slot: slot.or(self.active_slot).unwrap_or(1),
+            notes: self.notes.clone(),
+        })
+    }
+}
+
+#[test]
+fn test_profile_save_with_yes_succeeds_text_and_json() {
+    let dev_id = "046d:c094@usb-mouse-1";
+    let note = "Saved while in Host mode; changes apply after switching to Onboard mode.";
+    let service = MockSaveService::new(Some(2), Some(ProfileMode::Onboard), vec![note.to_string()]);
+
+    let text_out = run_with_service(
+        Cli::try_parse_from(["hidra", "profile", "save", dev_id, "--yes"]).unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        text_out.contains("Profile 2"),
+        "expected text output to mention Profile 2, got: {text_out}"
+    );
+    assert!(text_out.contains(dev_id));
+    assert!(text_out.contains(note));
+
+    let json_out = run_with_service(
+        Cli::try_parse_from(["hidra", "profile", "save", dev_id, "-y", "--json"]).unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["device_id"], dev_id);
+    assert_eq!(parsed["slot"], 2);
+    assert_eq!(parsed["notes"], serde_json::json!([note]));
+
+    assert_eq!(
+        *service.save_calls.lock().unwrap(),
+        vec![dev_id.to_string(), dev_id.to_string()]
+    );
+}
+
+#[test]
+fn test_profile_save_json_without_yes_fails_without_writing() {
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+
+    let err = run_with_service(
+        Cli::try_parse_from(["hidra", "profile", "save", dev_id, "--json"]).unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("--yes"),
+        "expected error message instructing --yes, got: {err}"
+    );
+    assert!(
+        service.save_calls.lock().unwrap().is_empty(),
+        "save_to_onboard must not be called when --json is passed without --yes"
+    );
+    assert!(
+        service.inspect_calls.lock().unwrap().is_empty(),
+        "inspect must not be called when --json is passed without --yes"
+    );
+}
+
+#[test]
+fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
+    use std::io::Cursor;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+
+    // Host mode + "y" proceeds and prints Host-mode note + active slot prompt.
+    let service_yes = MockSaveService::new(Some(2), Some(ProfileMode::Host), vec![]);
+    let mut out_yes = Vec::new();
+    let res_yes = run_profile_save(
+        dev_id,
+        ProfileSaveOptions {
+            slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
+            yes: false,
+            json: false,
+        },
+        &service_yes,
+        true,
+        &mut Cursor::new(b"y\n"),
+        &mut out_yes,
+    )
+    .unwrap();
+    let prompt_yes = String::from_utf8(out_yes).unwrap();
+    assert!(
+        prompt_yes.contains("Overwrite onboard Profile 2? [y/N]: "),
+        "unexpected prompt: {prompt_yes}"
+    );
+    assert!(
+        prompt_yes.contains("Host mode"),
+        "expected Host mode note in prompt, got: {prompt_yes}"
+    );
+    assert!(res_yes.contains("Profile 2"));
+    assert_eq!(*service_yes.save_calls.lock().unwrap(), vec![dev_id]);
+
+    // Onboard mode + "yes" proceeds without Host-mode note.
+    let service_yes_word = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+    let mut out_yes_word = Vec::new();
+    run_profile_save(
+        dev_id,
+        ProfileSaveOptions {
+            slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
+            yes: false,
+            json: false,
+        },
+        &service_yes_word,
+        true,
+        &mut Cursor::new(b"YES\n"),
+        &mut out_yes_word,
+    )
+    .unwrap();
+    let prompt_onboard = String::from_utf8(out_yes_word).unwrap();
+    assert!(prompt_onboard.contains("Overwrite onboard Profile 1? [y/N]: "));
+    assert!(
+        !prompt_onboard.contains("Host mode"),
+        "did not expect Host mode note for Onboard mode: {prompt_onboard}"
+    );
+    assert_eq!(*service_yes_word.save_calls.lock().unwrap(), vec![dev_id]);
+
+    // "n" cancels without calling save_to_onboard.
+    let service_no = MockSaveService::new(Some(2), Some(ProfileMode::Host), vec![]);
+    let mut out_no = Vec::new();
+    let res_no = run_profile_save(
+        dev_id,
+        ProfileSaveOptions {
+            slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
+            yes: false,
+            json: false,
+        },
+        &service_no,
+        true,
+        &mut Cursor::new(b"n\n"),
+        &mut out_no,
+    )
+    .unwrap();
+    assert!(res_no.to_ascii_lowercase().contains("cancel"));
+    assert!(service_no.save_calls.lock().unwrap().is_empty());
+
+    // Empty input cancels without calling save_to_onboard.
+    let service_empty = MockSaveService::new(Some(2), Some(ProfileMode::Onboard), vec![]);
+    let mut out_empty = Vec::new();
+    let res_empty = run_profile_save(
+        dev_id,
+        ProfileSaveOptions {
+            slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
+            yes: false,
+            json: false,
+        },
+        &service_empty,
+        true,
+        &mut Cursor::new(b"\n"),
+        &mut out_empty,
+    )
+    .unwrap();
+    assert!(res_empty.to_ascii_lowercase().contains("cancel"));
+    assert!(service_empty.save_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_profile_save_non_interactive_without_yes_fails_without_writing() {
+    use std::io::Cursor;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+    let mut out = Vec::new();
+
+    let err = run_profile_save(
+        dev_id,
+        ProfileSaveOptions {
+            slot: None,
+            dpi_slots: None,
+            default_dpi_slot: None,
+            switched_dpi_slot: None,
+            yes: false,
+            json: false,
+        },
+        &service,
+        false,
+        &mut Cursor::new(b"y\n"),
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("--yes"),
+        "expected error message instructing --yes, got: {err}"
+    );
+    assert!(service.save_calls.lock().unwrap().is_empty());
+    assert!(service.inspect_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_inspect_formats_dpi_stages_in_text_and_json() {
+    use hidra_core::capabilities::{
+        DeviceInspection, DeviceTelemetry, DpiStageConfig, DpiTelemetry, InspectedDevice,
+    };
+    use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+
+    let stages = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600), Some(3200), None],
+        default_index: 0,
+        switched_index: Some(2),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+    let inspection = DeviceInspection {
+        device: InspectedDevice::Hid(HidDevice {
+            id: "046d:c094@usb-mouse-1".to_string(),
+            vendor_id: 0x046d,
+            product_id: 0xc094,
+            manufacturer: "Logitech".to_string(),
+            model: "G502".to_string(),
+            protocol: DeviceProtocol::Vendor {
+                name: "HID++ 2.0".to_string(),
+                version: Some("HID++ 4.5".to_string()),
+            },
+            device_type: Some(DeviceType::Mouse),
+            path: "/dev/hidraw0".to_string(),
+            slot: Some(1),
+            warning: None,
+        }),
+        capabilities: vec![],
+        telemetry: DeviceTelemetry {
+            dpi: Some(DpiTelemetry {
+                current: 400,
+                default: Some(400),
+                stages: Some(stages.clone()),
+            }),
+            ..DeviceTelemetry::default()
+        },
+        warnings: vec![],
+    };
+
+    let text = format::format_inspection(&inspection);
+    assert!(
+        text.contains("DPI Stages:"),
+        "missing DPI Stages in:\n{text}"
+    );
+    assert!(
+        text.contains("[1] 400 (default)"),
+        "missing slot 1 in:\n{text}"
+    );
+    assert!(text.contains("[2] 800"), "missing slot 2 in:\n{text}");
+    assert!(
+        text.contains("[3] 1600 (shift)"),
+        "missing slot 3 in:\n{text}"
+    );
+    assert!(text.contains("[4] 3200"), "missing slot 4 in:\n{text}");
+    assert!(text.contains("[5] off"), "missing slot 5 in:\n{text}");
+    assert!(text.contains("cycle"), "missing cycle control in:\n{text}");
+    assert!(text.contains("shift"), "missing shift control in:\n{text}");
+
+    let json = format::format_inspection_json(&inspection).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        parsed["telemetry"]["dpi"]["stages"],
+        serde_json::to_value(&stages).unwrap()
+    );
+}
+
+#[test]
+fn test_profile_save_parses_dpi_slots_default_and_switched_1_based() {
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+
+    run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--dpi-slots",
+            "400,800,1600,3200,off",
+            "--default-dpi-slot",
+            "1",
+            "--switched-dpi-slot",
+            "3",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let saved = service.saved_dpi_stages.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    let stages = saved[0].as_ref().expect("expected dpi_stages to be Some");
+    assert_eq!(
+        stages.slots,
+        vec![Some(400), Some(800), Some(1600), Some(3200), None]
+    );
+    assert_eq!(stages.default_index, 0);
+    assert_eq!(stages.switched_index, Some(2));
+}
+
+#[test]
+fn test_profile_save_index_only_update_uses_active_slot_stages() {
+    use hidra_core::capabilities::DpiStageConfig;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let existing = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600), None, None],
+        default_index: 0,
+        switched_index: Some(2),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+    let service = MockSaveService::with_dpi_stages(Some(1), Some(ProfileMode::Onboard), existing);
+
+    run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--default-dpi-slot",
+            "2",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(*service.inspect_calls.lock().unwrap(), vec![dev_id]);
+    let saved = service.saved_dpi_stages.lock().unwrap();
+    let stages = saved[0].as_ref().expect("expected patched dpi_stages");
+    assert_eq!(
+        stages.slots,
+        vec![Some(400), Some(800), Some(1600), None, None]
+    );
+    assert_eq!(stages.default_index, 1);
+    assert_eq!(stages.switched_index, Some(2));
+    assert!(stages.has_cycle_control);
+    assert!(stages.has_shift_control);
+}
+
+#[test]
+fn test_profile_save_rejects_index_only_update_on_non_active_slot() {
+    use hidra_core::capabilities::DpiStageConfig;
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let existing = DpiStageConfig {
+        slots: vec![Some(400), Some(800), Some(1600)],
+        default_index: 0,
+        switched_index: None,
+        has_cycle_control: true,
+        has_shift_control: false,
+    };
+    let service = MockSaveService::with_dpi_stages(Some(1), Some(ProfileMode::Onboard), existing);
+
+    let err = run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--slot",
+            "2",
+            "--default-dpi-slot",
+            "1",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("--dpi-slots"),
+        "expected error instructing to pass --dpi-slots, got: {err}"
+    );
+    assert!(
+        service.save_calls.lock().unwrap().is_empty(),
+        "save_to_onboard must not be called for non-active slot index-only update"
+    );
+}
+
+#[test]
+fn test_profile_save_rejects_invalid_dpi_slots_list() {
+    assert!(parse_dpi_slots("0,800").is_err());
+    assert!(parse_dpi_slots("65535,800").is_err());
+    assert!(parse_dpi_slots("400,abc").is_err());
+    assert!(parse_dpi_slots("off,-").is_err());
+    assert!(parse_dpi_slots("").is_err());
+    assert!(parse_dpi_slots("400,,800").is_err());
+
+    let dev_id = "046d:c094@usb-mouse-1";
+    let service = MockSaveService::new(Some(1), Some(ProfileMode::Onboard), vec![]);
+
+    let err_zero_idx = run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "profile",
+            "save",
+            dev_id,
+            "--dpi-slots",
+            "400,800",
+            "--default-dpi-slot",
+            "0",
+            "--yes",
+        ])
+        .unwrap(),
+        &service,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err_zero_idx.contains("1-based") || err_zero_idx.contains("0"),
+        "unexpected error for slot index 0: {err_zero_idx}"
+    );
+    assert!(service.save_calls.lock().unwrap().is_empty());
+}
+
+struct MockLightingService {
+    device_id: String,
+    capabilities: Vec<hidra_core::capabilities::DeviceCapability>,
+    lighting: Option<hidra_core::capabilities::LightingTelemetry>,
+    applied_changes: Mutex<Vec<Vec<ConfigChange>>>,
+}
+
+impl MockLightingService {
+    fn with_lighting() -> Self {
+        use hidra_core::capabilities::{
+            DeviceCapability, LightingEffect, LightingTelemetry, LightingZoneInfo,
+            LightingZoneState, RgbColor,
+        };
+        Self {
+            device_id: "1234:5678@usb-mouse-1".to_string(),
+            capabilities: vec![DeviceCapability::Lighting],
+            lighting: Some(LightingTelemetry {
+                enabled: true,
+                zones: vec![LightingZoneInfo {
+                    index: 0,
+                    name: "logo".to_string(),
+                    supported_effects: vec![
+                        LightingEffect::Off,
+                        LightingEffect::Static,
+                        LightingEffect::Breathing,
+                        LightingEffect::Wave,
+                        LightingEffect::Spectrum,
+                        LightingEffect::Reactive,
+                    ],
+                    supports_per_zone_color: true,
+                }],
+                states: vec![LightingZoneState {
+                    index: 0,
+                    enabled: true,
+                    effect: LightingEffect::Static,
+                    primary_color: Some(RgbColor {
+                        r: 0x10,
+                        g: 0xB9,
+                        b: 0x81,
+                    }),
+                    secondary_color: None,
+                    brightness: Some(80),
+                    speed: Some(50),
+                }],
+                sleep_on_idle_supported: true,
+                sleep_on_idle_enabled: Some(false),
+                onboard_supported: true,
+            }),
+            applied_changes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn without_lighting() -> Self {
+        Self {
+            device_id: "1234:5678@usb-mouse-2".to_string(),
+            capabilities: vec![],
+            lighting: None,
+            applied_changes: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HidraService for MockLightingService {
+    fn ping(&self) -> Result<hidra_ipc::PongInfo, IpcError> {
+        unimplemented!()
+    }
+
+    fn discover(
+        &self,
+        _initial_config: Option<hidra_core::DeviceConfigFile>,
+    ) -> Result<hidra_ipc::DiscoverOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
+        use hidra_core::capabilities::{DeviceInspection, DeviceTelemetry, InspectedDevice};
+        use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+
+        Ok(DeviceInspection {
+            device: InspectedDevice::Hid(HidDevice {
+                id: self.device_id.clone(),
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                manufacturer: "Acme".to_string(),
+                model: "Pro Mouse".to_string(),
+                protocol: DeviceProtocol::UsbHid,
+                device_type: Some(DeviceType::Mouse),
+                path: "/dev/hidraw0".to_string(),
+                slot: None,
+                warning: None,
+            }),
+            capabilities: self.capabilities.clone(),
+            telemetry: DeviceTelemetry {
+                lighting: self.lighting.clone(),
+                ..DeviceTelemetry::default()
+            },
+            warnings: vec![],
+        })
+    }
+
+    fn list_buttons(&self, _target: &str) -> Result<hidra_core::ButtonListReport, IpcError> {
+        unimplemented!()
+    }
+
+    fn capture_snapshot(
+        &self,
+        _target: &str,
+        _validate_changes: Option<&[ConfigChange]>,
+    ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
+        use hidra_core::CapturedDeviceSnapshot;
+        use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
+
+        Ok(CapturedDeviceSnapshot {
+            device_id: self.device_id.clone(),
+            snapshot: DeviceSnapshot {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                device_id: self.device_id.clone(),
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                manufacturer: "Acme".to_string(),
+                model: "Pro Mouse".to_string(),
+                captured_at: "2026-12-30T20:00:00.000Z".to_string(),
+                structured: StructuredSnapshot {
+                    lighting: self.lighting.clone(),
+                    ..StructuredSnapshot::default()
+                },
+                vendor_blob: None,
+            },
+        })
+    }
+
+    fn apply_changes(
+        &self,
+        _target: &str,
+        changes: &[ConfigChange],
+    ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
+        self.applied_changes.lock().unwrap().push(changes.to_vec());
+        Ok(hidra_ipc::ApplyChangesOutcome {
+            device_id: self.device_id.clone(),
+            applied_changes: changes.to_vec(),
+            notes: vec![],
+        })
+    }
+
+    fn restore_snapshot(
+        &self,
+        _target: &str,
+        _snapshot: &hidra_core::DeviceSnapshot,
+    ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
+        unimplemented!()
+    }
+
+    fn save_to_onboard(
+        &self,
+        _target: &str,
+        _slot: Option<u8>,
+        _dpi_stages: Option<&hidra_core::DpiStageConfig>,
+    ) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
+        unimplemented!()
+    }
+}
+
+#[test]
+fn test_format_inspection_renders_and_omits_lighting_summary() {
+    let with_lighting = MockLightingService::with_lighting();
+    let inspection = with_lighting.inspect(&with_lighting.device_id).unwrap();
+    let text = format::format_inspection(&inspection);
+    assert!(
+        text.contains("Lighting:"),
+        "expected Lighting: section, got:\n{text}"
+    );
+    assert!(text.contains("#10B981"), "expected hex color, got:\n{text}");
+    assert!(
+        text.contains("Static"),
+        "expected effect name, got:\n{text}"
+    );
+    assert!(text.contains("80%"), "expected brightness, got:\n{text}");
+    assert!(text.contains("50%"), "expected speed, got:\n{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("sleep"),
+        "expected sleep-on-idle, got:\n{text}"
+    );
+    assert!(
+        text.to_ascii_lowercase().contains("onboard"),
+        "expected onboard support, got:\n{text}"
+    );
+
+    let json = format::format_inspection_json(&inspection).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(parsed["telemetry"]["lighting"].is_object());
+
+    let without_lighting = MockLightingService::without_lighting();
+    let empty_inspection = without_lighting
+        .inspect(&without_lighting.device_id)
+        .unwrap();
+    let empty_text = format::format_inspection(&empty_inspection);
+    assert!(
+        !empty_text.contains("Lighting:"),
+        "expected no Lighting: section when None, got:\n{empty_text}"
+    );
+}
+
+#[test]
+fn test_lighting_set_parses_hex_rejects_invalid_and_submits_exact_change() {
+    use hidra_core::capabilities::{LightingEffect, RgbColor};
+
+    let tmp = TempTestDir::new("lighting-set");
+    let store = FsBackupStore::new(tmp.path().to_path_buf());
+    let service = MockLightingService::with_lighting();
+
+    let out = run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "lighting",
+            "set",
+            &service.device_id,
+            "--zone",
+            "0",
+            "--effect",
+            "static",
+            "--color",
+            "#10B981",
+            "--secondary-color",
+            "#3B82F6",
+            "--brightness",
+            "80",
+            "--speed",
+            "50",
+        ])
+        .unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap();
+    assert!(out.contains(&service.device_id));
+
+    let applied = service.applied_changes.lock().unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(
+        applied[0],
+        vec![ConfigChange::SetLighting {
+            zone_index: Some(0),
+            enabled: true,
+            effect: LightingEffect::Static,
+            primary_color: Some(RgbColor {
+                r: 0x10,
+                g: 0xB9,
+                b: 0x81,
+            }),
+            secondary_color: Some(RgbColor {
+                r: 0x3B,
+                g: 0x82,
+                b: 0xF6,
+            }),
+            brightness: Some(80),
+            speed: Some(50),
+        }]
+    );
+    drop(applied);
+
+    // Invalid hex color rejected cleanly.
+    let err = run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "lighting",
+            "set",
+            &service.device_id,
+            "--effect",
+            "static",
+            "--color",
+            "not-a-color",
+        ])
+        .unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("hex") || err.to_ascii_lowercase().contains("color"),
+        "expected invalid color error, got: {err}"
+    );
+
+    // Unsupported effect rejected by clap parsing.
+    assert!(
+        Cli::try_parse_from([
+            "hidra",
+            "lighting",
+            "set",
+            &service.device_id,
+            "--effect",
+            "rainbow-unicorn",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn test_lighting_sleep_on_idle_submits_exact_change() {
+    let tmp = TempTestDir::new("lighting-sleep");
+    let store = FsBackupStore::new(tmp.path().to_path_buf());
+    let service = MockLightingService::with_lighting();
+
+    run_with_service(
+        Cli::try_parse_from([
+            "hidra",
+            "lighting",
+            "sleep-on-idle",
+            &service.device_id,
+            "on",
+        ])
+        .unwrap(),
+        &service,
+        Some(&store),
+        None,
+    )
+    .unwrap();
+
+    let applied = service.applied_changes.lock().unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(
+        applied[0],
+        vec![ConfigChange::SetLightingSleepOnIdle { enabled: true }]
+    );
+}
+
+#[test]
+fn test_lighting_commands_fail_cleanly_without_lighting_capability() {
+    let tmp = TempTestDir::new("lighting-unsupported");
+    let store = FsBackupStore::new(tmp.path().to_path_buf());
+    let service = MockLightingService::without_lighting();
+
+    for args in [
+        vec!["hidra", "lighting", "get", &service.device_id],
+        vec!["hidra", "lighting", "on", &service.device_id],
+        vec!["hidra", "lighting", "off", &service.device_id],
+        vec![
+            "hidra",
+            "lighting",
+            "set",
+            &service.device_id,
+            "--effect",
+            "static",
+        ],
+        vec![
+            "hidra",
+            "lighting",
+            "sleep-on-idle",
+            &service.device_id,
+            "on",
+        ],
+    ] {
+        let err = run_with_service(
+            Cli::try_parse_from(args.clone()).unwrap(),
+            &service,
+            Some(&store),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("lighting"),
+            "expected lighting unsupported error for {args:?}, got: {err}"
+        );
+    }
+    assert!(service.applied_changes.lock().unwrap().is_empty());
 }

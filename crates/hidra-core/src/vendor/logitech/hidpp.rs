@@ -2,7 +2,7 @@ use crate::backend::{HidTransport, TransportError};
 use crate::model::DeviceType;
 
 const REPORT_SHORT: u8 = 0x10;
-const REPORT_LONG: u8 = 0x11;
+pub(crate) const REPORT_LONG: u8 = 0x11;
 const SHORT_REPORT_LEN: usize = 7;
 pub(crate) const LONG_REPORT_LEN: usize = 20;
 const SW_ID: u8 = 0x0A;
