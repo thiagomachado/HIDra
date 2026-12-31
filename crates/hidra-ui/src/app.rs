@@ -1,14 +1,14 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
 use crate::mouse_detail_model::{DetailTab, LightingPreset, can_disable_dpi_slot};
 use crate::theme::ThemeMode;
-use hidra_core::backup::{BackupStore, FsBackupStore};
+use hidra_core::backup::{BackupStore, ButtonMappingState, FsBackupStore};
 use hidra_core::capabilities::{
     DeviceCapability, DeviceEvent, DeviceInspection, DpiStageConfig, LightingEffect,
     LightingTelemetry, LightingZoneInfo, LightingZoneState, ProfileMode, RgbColor,
 };
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
-use hidra_core::session::{ConfigChange, ONBOARD_RUNTIME_NOTE};
+use hidra_core::session::{ButtonInfo, ConfigChange, ONBOARD_RUNTIME_NOTE};
 use hidra_ipc::{HidraService, OnboardSavedOutcome};
 
 pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
@@ -58,6 +58,15 @@ pub enum ApplyError {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ButtonsLoadState {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(Vec<ButtonInfo>),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetailEditState {
     pub active_tab: DetailTab,
     pub selected_lighting_zone: Option<u8>,
@@ -65,6 +74,9 @@ pub struct DetailEditState {
     pub lighting_brightness_draft: Option<u8>,
     pub lighting_speed_draft: Option<u8>,
     pub last_active_lighting: Option<LightingZoneState>,
+    pub buttons_state: ButtonsLoadState,
+    pub selected_button_cid: Option<u16>,
+    pub pending_button_reload: bool,
     pub is_applying: bool,
     pub is_saving_onboard: bool,
     pub confirming_onboard_save: bool,
@@ -92,6 +104,10 @@ enum PendingTask {
         request_id: u64,
         slot: Option<u8>,
         dpi_stages: Option<DpiStageConfig>,
+    },
+    LoadButtons {
+        device_id: String,
+        request_id: u64,
     },
 }
 
@@ -143,6 +159,20 @@ pub enum Message {
     LightingSpeedReleased,
     ToggleLightingSleepOnIdle,
     ApplyLightingPreset(LightingPreset),
+    SelectButton(u16),
+    RetryLoadButtons,
+    RemapButton {
+        source_cid: u16,
+        target_cid: u16,
+    },
+    ResetButton {
+        source_cid: u16,
+    },
+    ButtonsLoaded {
+        device_id: String,
+        request_id: u64,
+        result: Result<Vec<ButtonInfo>, String>,
+    },
     ApplyChangeFinished {
         device_id: String,
         request_id: u64,
@@ -403,12 +433,32 @@ impl AppState {
                         {
                             edit.active_tab = DetailTab::SensorAndDpi;
                         }
-                        InspectionState::Loaded(data)
+                        if edit.active_tab == DetailTab::Mapping
+                            && !has_button_mapping_capability(&data)
+                        {
+                            edit.active_tab = DetailTab::SensorAndDpi;
+                        }
+                        let should_load_buttons = has_button_mapping_capability(&data);
+                        if should_load_buttons {
+                            edit.buttons_state = ButtonsLoadState::Loading;
+                        } else {
+                            edit.buttons_state = ButtonsLoadState::Idle;
+                            edit.selected_button_cid = None;
+                        }
+                        let pending = should_load_buttons.then(|| PendingTask::LoadButtons {
+                            device_id: active_id.clone(),
+                            request_id: *active_req_id,
+                        });
+                        *inspection = InspectionState::Loaded(data);
+                        edit.dpi_draft = None;
+                        return (true, pending);
                     }
                     Err(err) => {
                         edit.dpi_stages_draft = None;
                         edit.dpi_stages_dirty = false;
                         edit.selected_dpi_slot = 0;
+                        edit.buttons_state = ButtonsLoadState::Idle;
+                        edit.selected_button_cid = None;
                         InspectionState::Error(err)
                     }
                 };
@@ -705,7 +755,10 @@ impl AppState {
             }
             Message::SelectDetailTab(tab) => {
                 let ActiveScreen::MouseDetail {
-                    inspection, edit, ..
+                    device_id,
+                    request_id,
+                    inspection,
+                    edit,
                 } = &mut self.screen
                 else {
                     return (false, None);
@@ -719,10 +772,125 @@ impl AppState {
                         return (false, None);
                     }
                 }
-                if edit.active_tab == tab {
+                if tab == DetailTab::Mapping {
+                    let allowed = matches!(
+                        inspection,
+                        InspectionState::Loaded(data) if has_button_mapping_capability(data)
+                    );
+                    if !allowed {
+                        return (false, None);
+                    }
+                }
+                let pending = if tab == DetailTab::Mapping
+                    && matches!(edit.buttons_state, ButtonsLoadState::Idle)
+                {
+                    edit.buttons_state = ButtonsLoadState::Loading;
+                    Some(PendingTask::LoadButtons {
+                        device_id: device_id.clone(),
+                        request_id: *request_id,
+                    })
+                } else {
+                    None
+                };
+                if edit.active_tab == tab && pending.is_none() {
                     return (false, None);
                 }
                 edit.active_tab = tab;
+                (true, pending)
+            }
+            Message::SelectButton(cid) => {
+                let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen else {
+                    return (false, None);
+                };
+                if edit.selected_button_cid == Some(cid) {
+                    return (false, None);
+                }
+                edit.selected_button_cid = Some(cid);
+                (true, None)
+            }
+            Message::RetryLoadButtons => {
+                let ActiveScreen::MouseDetail {
+                    device_id,
+                    request_id,
+                    inspection: InspectionState::Loaded(data),
+                    edit,
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if !has_button_mapping_capability(data)
+                    || matches!(edit.buttons_state, ButtonsLoadState::Loading)
+                {
+                    return (false, None);
+                }
+                edit.buttons_state = ButtonsLoadState::Loading;
+                (
+                    true,
+                    Some(PendingTask::LoadButtons {
+                        device_id: device_id.clone(),
+                        request_id: *request_id,
+                    }),
+                )
+            }
+            Message::RemapButton {
+                source_cid,
+                target_cid,
+            } => {
+                let pending = self.begin_apply_change(ConfigChange::RemapButton {
+                    source_cid,
+                    target_cid,
+                });
+                if pending.is_some()
+                    && let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen
+                {
+                    edit.pending_button_reload = true;
+                }
+                (pending.is_some(), pending)
+            }
+            Message::ResetButton { source_cid } => {
+                let pending = self.begin_apply_change(ConfigChange::ResetButton { source_cid });
+                if pending.is_some()
+                    && let ActiveScreen::MouseDetail { edit, .. } = &mut self.screen
+                {
+                    edit.pending_button_reload = true;
+                }
+                (pending.is_some(), pending)
+            }
+            Message::ButtonsLoaded {
+                device_id,
+                request_id,
+                result,
+            } => {
+                let ActiveScreen::MouseDetail {
+                    device_id: active_id,
+                    request_id: active_req_id,
+                    edit,
+                    ..
+                } = &mut self.screen
+                else {
+                    return (false, None);
+                };
+                if *active_id != device_id || *active_req_id != request_id {
+                    return (false, None);
+                }
+                match result {
+                    Ok(buttons) => {
+                        let selection_valid = edit
+                            .selected_button_cid
+                            .is_some_and(|cid| buttons.iter().any(|b| b.cid == cid));
+                        if !selection_valid {
+                            edit.selected_button_cid = buttons
+                                .iter()
+                                .find(|b| b.remappable)
+                                .or_else(|| buttons.first())
+                                .map(|b| b.cid);
+                        }
+                        edit.buttons_state = ButtonsLoadState::Loaded(buttons);
+                    }
+                    Err(err) => {
+                        edit.buttons_state = ButtonsLoadState::Failed(err);
+                    }
+                }
                 (true, None)
             }
             Message::ToggleLightingMaster => {
@@ -1293,7 +1461,27 @@ impl AppState {
                         });
                     }
                 }
-                (true, None)
+                let pending_reload = if edit.pending_button_reload {
+                    edit.pending_button_reload = false;
+                    if let ActiveScreen::MouseDetail {
+                        device_id: active_id,
+                        request_id: active_req_id,
+                        edit,
+                        ..
+                    } = &mut self.screen
+                    {
+                        edit.buttons_state = ButtonsLoadState::Loading;
+                        Some(PendingTask::LoadButtons {
+                            device_id: active_id.clone(),
+                            request_id: *active_req_id,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (true, pending_reload)
             }
             Message::RequestSaveToOnboard => {
                 let ActiveScreen::MouseDetail {
@@ -1555,6 +1743,13 @@ impl AppState {
                     dpi_stages,
                 } => iced::Task::perform(
                     run_save_to_onboard(device_id, request_id, slot, dpi_stages),
+                    std::convert::identity,
+                ),
+                PendingTask::LoadButtons {
+                    device_id,
+                    request_id,
+                } => iced::Task::perform(
+                    run_load_buttons(device_id, request_id),
                     std::convert::identity,
                 ),
             };
@@ -2072,6 +2267,136 @@ async fn run_inspection(device_id: String, request_id: u64) -> Message {
     }
 }
 
+fn has_button_mapping_capability(inspection: &DeviceInspection) -> bool {
+    inspection
+        .capabilities
+        .iter()
+        .any(|cap| matches!(cap, DeviceCapability::ButtonMapping))
+}
+
+/// Computes `RemapButton` / `ResetButton` changes needed to bring `live` buttons in sync
+/// with locally saved `last_buttons`, skipping unknown or non-remappable CIDs.
+pub(crate) fn compute_button_reapply_changes(
+    saved: &[ButtonMappingState],
+    live: &[ButtonInfo],
+) -> Vec<ConfigChange> {
+    let mut changes = Vec::new();
+    for entry in saved {
+        let Some(current) = live.iter().find(|b| b.cid == entry.cid && b.remappable) else {
+            continue;
+        };
+        if current.remapped_to == entry.remapped_to {
+            continue;
+        }
+        match entry.remapped_to {
+            Some(target_cid) => {
+                if live.iter().any(|b| b.cid == target_cid) {
+                    changes.push(ConfigChange::RemapButton {
+                        source_cid: entry.cid,
+                        target_cid,
+                    });
+                }
+            }
+            None => changes.push(ConfigChange::ResetButton {
+                source_cid: entry.cid,
+            }),
+        }
+    }
+    changes
+}
+
+fn persist_last_buttons(device_id: &str, buttons: &[ButtonInfo]) {
+    let Ok(store) = FsDeviceConfigStore::open_default() else {
+        return;
+    };
+    let Ok(Some(mut cfg)) = store.load() else {
+        return;
+    };
+    let Some(entry) = cfg.devices.get_mut(device_id) else {
+        return;
+    };
+    entry.last_buttons = Some(
+        buttons
+            .iter()
+            .filter(|b| b.remappable)
+            .map(|b| ButtonMappingState {
+                cid: b.cid,
+                reporting_flags: b.reporting_flags,
+                remapped_to: b.remapped_to,
+            })
+            .collect(),
+    );
+    let _ = store.save(&cfg);
+}
+
+fn restore_saved_buttons_once(
+    service: &dyn HidraService,
+    device_id: &str,
+    live_buttons: &mut Vec<ButtonInfo>,
+) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static RESTORED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let restored = RESTORED.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_restore = restored
+        .lock()
+        .map(|mut set| set.insert(device_id.to_owned()))
+        .unwrap_or(false);
+    if !should_restore {
+        return;
+    }
+
+    let Ok(store) = FsDeviceConfigStore::open_default() else {
+        return;
+    };
+    let Ok(Some(cfg)) = store.load() else {
+        return;
+    };
+    let Some(saved) = cfg
+        .devices
+        .get(device_id)
+        .and_then(|e| e.last_buttons.as_deref())
+    else {
+        return;
+    };
+
+    let changes = compute_button_reapply_changes(saved, live_buttons);
+    if changes.is_empty() {
+        return;
+    }
+
+    if let Ok(backup_store) = FsBackupStore::open_default()
+        && hidra_ipc::commit_device_changes(service, &backup_store, device_id, &changes).is_ok()
+        && let Ok(refreshed) = service.list_buttons(device_id)
+    {
+        *live_buttons = refreshed.buttons;
+    }
+}
+
+async fn run_load_buttons(device_id: String, request_id: u64) -> Message {
+    let target = device_id.clone();
+    let result = match tokio::task::spawn_blocking(move || {
+        let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
+        let mut buttons = service
+            .list_buttons(&target)
+            .map_err(|err| err.to_string())?
+            .buttons;
+        restore_saved_buttons_once(service.as_ref(), &target, &mut buttons);
+        Ok(buttons)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join_err) => Err(format!("Button list task failed: {join_err}")),
+    };
+    Message::ButtonsLoaded {
+        device_id,
+        request_id,
+        result,
+    }
+}
+
 async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChange) -> Message {
     let target = device_id.clone();
     let result = match tokio::task::spawn_blocking(move || {
@@ -2081,6 +2406,13 @@ async fn run_apply_change(device_id: String, request_id: u64, change: ConfigChan
             .map_err(|err| ApplyError::CommitFailed(err.to_string()))?;
         let res = apply_change_via_service(service.as_ref(), &backup_store, &target, &change)?;
         persist_last_lighting(&target, &change, res.inspection.telemetry.lighting.as_ref());
+        if matches!(
+            change,
+            ConfigChange::RemapButton { .. } | ConfigChange::ResetButton { .. }
+        ) && let Ok(report) = service.list_buttons(&target)
+        {
+            persist_last_buttons(&target, &report.buttons);
+        }
         Ok(res)
     })
     .await
@@ -4234,5 +4566,171 @@ mod tests {
         if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
             assert_eq!(edit.active_tab, DetailTab::SensorAndDpi);
         }
+    }
+
+    fn sample_button(cid: u16, name: &str, remappable: bool, remapped_to: Option<u16>) -> ButtonInfo {
+        ButtonInfo {
+            cid,
+            name: Some(name.to_owned()),
+            task_id: None,
+            remappable,
+            group: 2,
+            group_mask: 0x06,
+            reporting_flags: 0,
+            remapped_to,
+        }
+    }
+
+    #[test]
+    fn compute_button_reapply_changes_skips_missing_and_non_remappable() {
+        use hidra_core::backup::ButtonMappingState;
+
+        let live = vec![
+            sample_button(0x0050, "left-click", false, None),
+            sample_button(0x0053, "back", true, None),
+            sample_button(0x0056, "forward", true, Some(0x0052)),
+        ];
+        let saved = vec![
+            ButtonMappingState {
+                cid: 0x0050,
+                reporting_flags: 0,
+                remapped_to: Some(0x0056),
+            },
+            ButtonMappingState {
+                cid: 0x0099,
+                reporting_flags: 0,
+                remapped_to: Some(0x0056),
+            },
+            ButtonMappingState {
+                cid: 0x0053,
+                reporting_flags: 0,
+                remapped_to: Some(0x0056),
+            },
+            ButtonMappingState {
+                cid: 0x0056,
+                reporting_flags: 0,
+                remapped_to: None,
+            },
+        ];
+
+        assert_eq!(
+            compute_button_reapply_changes(&saved, &live),
+            vec![
+                ConfigChange::RemapButton {
+                    source_cid: 0x0053,
+                    target_cid: 0x0056,
+                },
+                ConfigChange::ResetButton { source_cid: 0x0056 },
+            ]
+        );
+    }
+
+    #[test]
+    fn reapply_saved_buttons_diff_empty_when_in_sync() {
+        use hidra_core::backup::ButtonMappingState;
+
+        let live = vec![
+            sample_button(0x0053, "back", true, Some(0x0056)),
+            sample_button(0x0056, "forward", true, None),
+        ];
+        let saved = vec![
+            ButtonMappingState {
+                cid: 0x0053,
+                reporting_flags: 0,
+                remapped_to: Some(0x0056),
+            },
+            ButtonMappingState {
+                cid: 0x0056,
+                reporting_flags: 0,
+                remapped_to: None,
+            },
+        ];
+
+        assert!(compute_button_reapply_changes(&saved, &live).is_empty());
+    }
+
+    #[test]
+    fn selecting_button_and_mapping_tab_updates_edit_state() {
+        let mut state = loaded_detail_state();
+        if let ActiveScreen::MouseDetail { inspection, .. } = &mut state.screen
+            && let InspectionState::Loaded(data) = inspection
+        {
+            data.capabilities.push(DeviceCapability::ButtonMapping);
+        }
+
+        assert!(state.apply_message(Message::SelectDetailTab(DetailTab::Mapping)));
+        assert!(state.apply_message(Message::SelectButton(0x0056)));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.active_tab, DetailTab::Mapping);
+            assert_eq!(edit.selected_button_cid, Some(0x0056));
+        }
+    }
+
+    #[test]
+    fn buttons_loaded_selects_first_remappable_button_by_default() {
+        let mut state = loaded_detail_state();
+        let req_id = match &state.screen {
+            ActiveScreen::MouseDetail { request_id, .. } => *request_id,
+            _ => panic!("expected MouseDetail"),
+        };
+
+        let buttons = vec![
+            sample_button(0x0050, "left-click", false, None),
+            sample_button(0x0053, "back", true, None),
+            sample_button(0x0056, "forward", true, None),
+        ];
+
+        assert!(state.apply_message(Message::ButtonsLoaded {
+            device_id: "mouse:1".to_owned(),
+            request_id: req_id,
+            result: Ok(buttons.clone()),
+        }));
+        if let ActiveScreen::MouseDetail { edit, .. } = &state.screen {
+            assert_eq!(edit.buttons_state, ButtonsLoadState::Loaded(buttons));
+            assert_eq!(edit.selected_button_cid, Some(0x0053));
+        }
+    }
+
+    #[test]
+    fn remap_and_reset_messages_enqueue_apply_change() {
+        let mut state = loaded_detail_state();
+
+        let (applied_remap, pending_remap) = state.apply_message_inner(Message::RemapButton {
+            source_cid: 0x0053,
+            target_cid: 0x0056,
+        });
+        assert!(applied_remap);
+        assert!(matches!(
+            pending_remap,
+            Some(PendingTask::ApplyChange {
+                change: ConfigChange::RemapButton {
+                    source_cid: 0x0053,
+                    target_cid: 0x0056,
+                },
+                ..
+            })
+        ));
+
+        // Ignored while busy.
+        let (ignored, pending_ignored) = state.apply_message_inner(Message::ResetButton {
+            source_cid: 0x0053,
+        });
+        assert!(!ignored);
+        assert!(pending_ignored.is_none());
+
+        if let ActiveScreen::MouseDetail { edit, .. } = &mut state.screen {
+            edit.is_applying = false;
+        }
+        let (applied_reset, pending_reset) = state.apply_message_inner(Message::ResetButton {
+            source_cid: 0x0053,
+        });
+        assert!(applied_reset);
+        assert!(matches!(
+            pending_reset,
+            Some(PendingTask::ApplyChange {
+                change: ConfigChange::ResetButton { source_cid: 0x0053 },
+                ..
+            })
+        ));
     }
 }
