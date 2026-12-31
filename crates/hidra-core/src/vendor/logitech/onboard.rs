@@ -323,6 +323,54 @@ fn encode_report_rate_period_ms(hz: u16, profile_format_id: u8) -> Result<u8, Se
     })
 }
 
+fn read_sector_range(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    onboard_idx: u8,
+    sector_id: u16,
+    sector_size: usize,
+    start: usize,
+    len: usize,
+) -> Result<Vec<u8>, SessionError> {
+    let end = start + len;
+    if end > sector_size {
+        return Err(SessionError::Protocol(format!(
+            "onboard sector {sector_id} read range {start}..{end} exceeds sector size {sector_size}"
+        )));
+    }
+    let mut out = Vec::with_capacity(len);
+    let [sec_hi, sec_lo] = sector_id.to_be_bytes();
+    let mut offset = start;
+    while offset < end {
+        let remaining = end - offset;
+        let (read_offset, skip) =
+            if offset + ONBOARD_CHUNK_SIZE > sector_size && sector_size >= ONBOARD_CHUNK_SIZE {
+                let tail_offset = sector_size - ONBOARD_CHUNK_SIZE;
+                (tail_offset, offset - tail_offset)
+            } else {
+                (offset, 0)
+            };
+        let [off_hi, off_lo] = (read_offset as u16).to_be_bytes();
+        let reply = send_and_receive_checked(
+            transport,
+            device_index,
+            onboard_idx,
+            0x05,
+            &[sec_hi, sec_lo, off_hi, off_lo],
+        )
+        .map_err(|err| {
+            map_call_error(
+                err,
+                &format!("reading onboard sector {sector_id} at offset 0x{read_offset:04X}"),
+            )
+        })?;
+        let take = (ONBOARD_CHUNK_SIZE - skip).min(remaining);
+        out.extend_from_slice(&reply[4 + skip..4 + skip + take]);
+        offset += take;
+    }
+    Ok(out)
+}
+
 fn read_sector(
     transport: &mut dyn HidTransport,
     device_index: u8,
@@ -804,6 +852,38 @@ fn onboard_buttons_end_offset(button_count: u8) -> usize {
     PROFILE_OFFSET_BUTTONS + count * PROFILE_BUTTON_ENTRY_SIZE
 }
 
+fn decode_onboard_button_entries(raw: &[u8], button_count: u8) -> Vec<ButtonInfo> {
+    let count = usize::from(button_count).min(MAX_ONBOARD_BUTTON_COUNT);
+    let mut buttons = Vec::with_capacity(count);
+    for idx in 0..count {
+        let offset = idx * PROFILE_BUTTON_ENTRY_SIZE;
+        let entry: [u8; 4] = [
+            raw[offset],
+            raw[offset + 1],
+            raw[offset + 2],
+            raw[offset + 3],
+        ];
+        let (cid, name, remappable, default_entry) = onboard_button_slot_meta(idx);
+        let remapped_to = if entry == default_entry {
+            None
+        } else {
+            decode_onboard_button_action_cid(entry)
+        };
+        buttons.push(ButtonInfo {
+            cid,
+            name: name.map(str::to_owned),
+            task_id: None,
+            remappable,
+            group: 0,
+            group_mask: 0,
+            reporting_flags: 0,
+            remapped_to,
+        });
+    }
+    buttons
+}
+
+#[cfg(test)]
 pub(crate) fn parse_onboard_buttons(
     sector: &[u8],
     button_count: u8,
@@ -825,33 +905,11 @@ pub(crate) fn parse_onboard_buttons(
         )));
     }
 
-    let mut buttons = Vec::with_capacity(count);
-    for idx in 0..count {
-        let offset = PROFILE_OFFSET_BUTTONS + idx * PROFILE_BUTTON_ENTRY_SIZE;
-        let entry: [u8; 4] = [
-            sector[offset],
-            sector[offset + 1],
-            sector[offset + 2],
-            sector[offset + 3],
-        ];
-        let (cid, name, remappable, default_entry) = onboard_button_slot_meta(idx);
-        let remapped_to = if entry == default_entry {
-            None
-        } else {
-            decode_onboard_button_action_cid(entry)
-        };
-        buttons.push(ButtonInfo {
-            cid,
-            name: name.map(str::to_owned),
-            task_id: None,
-            remappable,
-            group: 0,
-            group_mask: 0,
-            reporting_flags: 0,
-            remapped_to,
-        });
-    }
-    Ok(buttons)
+    let end = onboard_buttons_end_offset(button_count);
+    Ok(decode_onboard_button_entries(
+        &sector[PROFILE_OFFSET_BUTTONS..end],
+        button_count,
+    ))
 }
 
 pub(crate) fn patch_onboard_buttons(
@@ -946,7 +1004,8 @@ pub(crate) fn has_onboard_button_mapping(
     )
 }
 
-/// Reads button mappings from the active HID++ `0x8100` onboard profile sector.
+/// Reads button mappings from the active HID++ `0x8100` onboard profile sector,
+/// fetching only the button table byte range (`0x20..`) to minimize wireless round-trips.
 pub(crate) fn read_onboard_buttons(
     transport: &mut dyn HidTransport,
     device_index: u8,
@@ -969,14 +1028,18 @@ pub(crate) fn read_onboard_buttons(
             None if desc.slot_count == 1 => 1,
             None => return Ok(None),
         };
-    let sector = read_sector(
+    let count = usize::from(desc.button_count).min(MAX_ONBOARD_BUTTON_COUNT);
+    let table_len = count * PROFILE_BUTTON_ENTRY_SIZE;
+    let raw = read_sector_range(
         transport,
         device_index,
         onboard_idx,
         u16::from(active_slot),
         usize::from(desc.sector_size),
+        PROFILE_OFFSET_BUTTONS,
+        table_len,
     )?;
-    Ok(Some(parse_onboard_buttons(&sector, desc.button_count)?))
+    Ok(Some(decode_onboard_button_entries(&raw, desc.button_count)))
 }
 
 /// Applies `RemapButton` / `ResetButton` changes directly into the active `0x8100` onboard sector
