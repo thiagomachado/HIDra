@@ -13,18 +13,18 @@ use hidra_core::backup::{
     FsBackupStore, RestoreSource, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot, VendorBlobSnapshot,
 };
 use hidra_core::capabilities::{
-    DeviceCapability, DeviceTelemetry, InspectError, InspectionDetails, ProfileMode,
+    DeviceCapability, DeviceTelemetry, DpiStageConfig, InspectError, InspectionDetails, ProfileMode,
 };
 use hidra_core::model::{
     DeviceProtocol, DeviceType, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
     UsbNonHidInfo,
 };
 use hidra_core::session::{
-    ButtonInfo, ConfigChange, ConfigSession, RollbackOutcome, SessionError,
+    ButtonInfo, ConfigChange, ConfigSession, OnboardSaveReport, RollbackOutcome, SessionError,
     list_device_backups_with, list_device_buttons_with, resolve_button_spec,
-    restore_device_config_with, run_device_changes_with,
+    restore_device_config_with, run_device_changes_with, save_device_onboard_profile_with,
 };
-use hidra_core::vendor::{VendorDriver, VendorRegistry, VendorSessionSnapshot};
+use hidra_core::vendor::{VendorDriver, VendorOnboardSave, VendorRegistry, VendorSessionSnapshot};
 
 const BASELINE_FILENAME: &str = "baseline.json";
 const LATEST_FILENAME: &str = "latest.json";
@@ -354,6 +354,9 @@ mod session_orchestration {
         restore_error: Arc<Mutex<Option<SessionError>>>,
         restored_snapshots: Arc<Mutex<Vec<DeviceSnapshot>>>,
         applied_batches: Arc<Mutex<Vec<Vec<ConfigChange>>>>,
+        onboard_save_notes: Vec<String>,
+        onboard_save_error: Option<SessionError>,
+        supports_onboard_save: bool,
     }
 
     impl FakeWriteDriver {
@@ -432,6 +435,9 @@ mod session_orchestration {
                 restore_error: Arc::new(Mutex::new(None)),
                 restored_snapshots: Arc::new(Mutex::new(Vec::new())),
                 applied_batches: Arc::new(Mutex::new(Vec::new())),
+                onboard_save_notes: vec![],
+                onboard_save_error: None,
+                supports_onboard_save: true,
             }
         }
     }
@@ -504,6 +510,7 @@ mod session_orchestration {
                             reporting_flags: 0x20,
                             remapped_to: None,
                         }],
+                        lighting: None,
                     },
                     vendor_blob: None,
                 },
@@ -548,6 +555,32 @@ mod session_orchestration {
                 return Err(err.clone());
             }
             Ok(vec![])
+        }
+
+        fn save_onboard_profile(
+            &self,
+            device: &HidDevice,
+            _group: &PhysicalDeviceGroup,
+            _slot: Option<u8>,
+            _dpi_stages: Option<&DpiStageConfig>,
+            _backend: &dyn HidBackend,
+        ) -> Result<VendorOnboardSave, SessionError> {
+            if !self.supports_onboard_save {
+                return Err(SessionError::UnsupportedDevice {
+                    id: device.id.clone(),
+                });
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push("save_onboard_profile".to_string());
+            if let Some(err) = &self.onboard_save_error {
+                return Err(err.clone());
+            }
+            Ok(VendorOnboardSave {
+                slot: 1,
+                notes: self.onboard_save_notes.clone(),
+            })
         }
     }
 
@@ -1539,5 +1572,115 @@ mod session_orchestration {
         )
         .unwrap();
         assert_eq!(restored.lock().unwrap()[1].structured.dpi, Some(400));
+    }
+
+    #[test]
+    fn test_save_device_onboard_profile_saves_backup_before_writing() {
+        let hid = single_vendor_hid_backend();
+        let non_hid = StubNonHidBackend(Ok(vec![]));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut driver = FakeWriteDriver::new(events.clone());
+        driver.onboard_save_notes = vec!["saved to slot 1".to_string()];
+        let registry = VendorRegistry::new(vec![Box::new(driver)]);
+        let store = RecordingBackupStore::new(events.clone());
+
+        let report = save_device_onboard_profile_with(
+            DEVICE_ID, None, None, &hid, &non_hid, &registry, &store,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report,
+            OnboardSaveReport {
+                device_id: DEVICE_ID.to_string(),
+                slot: 1,
+                backup_path: PathBuf::from("/backups/snap-1.json"),
+                notes: vec!["saved to slot 1".to_string()],
+            }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["capture", "backup.save", "save_onboard_profile"]
+        );
+    }
+
+    #[test]
+    fn test_save_device_onboard_profile_aborts_when_backup_fails() {
+        let hid = single_vendor_hid_backend();
+        let non_hid = StubNonHidBackend(Ok(vec![]));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeWriteDriver::new(events.clone());
+        let registry = VendorRegistry::new(vec![Box::new(driver)]);
+        let store = RecordingBackupStore::with_save_error(
+            events.clone(),
+            BackupError::Io {
+                path: PathBuf::from("/backups"),
+                message: "disk full".to_string(),
+            },
+        );
+
+        let err = save_device_onboard_profile_with(
+            DEVICE_ID, None, None, &hid, &non_hid, &registry, &store,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SessionError::Backup(BackupError::Io { .. })));
+        assert_eq!(*events.lock().unwrap(), vec!["capture", "backup.save"]);
+    }
+
+    #[test]
+    fn test_save_device_onboard_profile_rejects_read_only_and_unsupported_devices() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let store = RecordingBackupStore::new(events.clone());
+
+        // Read-only non-HID device
+        let empty_hid = empty_hid_backend();
+        let non_hid = StubNonHidBackend(Ok(vec![UsbNonHidInfo {
+            physical_key: "1-2".to_string(),
+            path: "/sys/bus/usb/devices/1-2".to_string(),
+            vendor_id: 0x045e,
+            product_id: 0x028e,
+            bcd_device: None,
+            serial_number: None,
+            manufacturer: Some("Microsoft".to_string()),
+            product: Some("Xbox 360 Controller".to_string()),
+            protocol: DeviceProtocol::XInput,
+        }]));
+        let registry = VendorRegistry::new(vec![]);
+        assert!(matches!(
+            save_device_onboard_profile_with(
+                "045e:028e@1-2",
+                None,
+                None,
+                &empty_hid,
+                &non_hid,
+                &registry,
+                &store
+            ),
+            Err(SessionError::ReadOnlyDevice { .. })
+        ));
+        assert!(events.lock().unwrap().is_empty());
+
+        // Unsupported HID device (driver does not implement save_onboard_profile)
+        let hid = single_vendor_hid_backend();
+        let no_non_hid = StubNonHidBackend(Ok(vec![]));
+        let mut driver = FakeWriteDriver::new(events.clone());
+        driver.supports_onboard_save = false;
+        let unsupported_registry = VendorRegistry::new(vec![Box::new(driver)]);
+        assert_eq!(
+            save_device_onboard_profile_with(
+                DEVICE_ID,
+                None,
+                None,
+                &hid,
+                &no_non_hid,
+                &unsupported_registry,
+                &store
+            )
+            .unwrap_err(),
+            SessionError::UnsupportedDevice {
+                id: DEVICE_ID.to_string()
+            }
+        );
+        assert_eq!(*events.lock().unwrap(), vec!["capture", "backup.save"]);
     }
 }

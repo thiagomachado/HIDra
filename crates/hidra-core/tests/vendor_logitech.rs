@@ -357,8 +357,10 @@ fn write_hooks_open_device_path_once_forward_slot_and_propagate_open_errors() {
         vendor_blob: None,
     };
 
-    let list_backend =
-        RecordingBackend::ok(vec![Ok(hidpp_reply(0xFF, 0x00, 0x00, SW_ID, &[0x00]))]);
+    let list_backend = RecordingBackend::ok(vec![
+        Ok(hidpp_reply(0xFF, 0x00, 0x00, SW_ID, &[0x00])), // 0x1B04 absent
+        Ok(hidpp_reply(0xFF, 0x00, 0x00, SW_ID, &[0x00])), // 0x8100 absent
+    ]);
     assert_eq!(
         driver.list_buttons(&direct_device, &group, &list_backend),
         Ok(vec![])
@@ -371,6 +373,8 @@ fn write_hooks_open_device_path_once_forward_slot_and_propagate_open_errors() {
         ..direct_device.clone()
     };
     let capture_backend = RecordingBackend::ok(vec![
+        Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
+        Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
         Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
         Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),
         Ok(hidpp_reply(0x02, 0x00, 0x00, SW_ID, &[0x00])),

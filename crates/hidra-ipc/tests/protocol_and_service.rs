@@ -6,14 +6,14 @@ use hidra_core::backend::{
 };
 use hidra_core::model::{HidInterfaceInfo, UsbNonHidInfo};
 use hidra_core::{
-    ConfigChange, DeviceConfigFile, DeviceSnapshot, DiscoveryResult, InspectError, SessionError,
-    StructuredSnapshot,
+    ConfigChange, DeviceConfigFile, DeviceSnapshot, DiscoveryResult, DpiStageConfig, InspectError,
+    SessionError, StructuredSnapshot,
 };
 use hidra_ipc::{
     ApplyChangesOutcome, FrameError, HidraService, IpcError, IpcRequest, IpcResponse,
-    LocalHidraService, LocalHidraServiceRef, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestPayload,
-    ResponsePayload, RestoreSnapshotOutcome, read_frame, resolve_service, resolve_service_with_env,
-    write_frame,
+    LocalHidraService, LocalHidraServiceRef, MAX_FRAME_BYTES, OnboardSavedOutcome,
+    PROTOCOL_VERSION, RequestPayload, ResponsePayload, RestoreSnapshotOutcome, read_frame,
+    resolve_service, resolve_service_with_env, write_frame,
 };
 
 #[cfg(unix)]
@@ -127,6 +127,36 @@ fn test_frame_round_trip() {
     let decoded_restore_resp: IpcResponse =
         read_frame(&mut Cursor::new(&restore_resp_wire)).expect("read_frame restore resp");
     assert_eq!(decoded_restore_resp, restore_resp);
+
+    let save_onboard_req = IpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        payload: RequestPayload::SaveToOnboard {
+            target: "046d:c547@1-2:1".to_string(),
+            slot: Some(1),
+            dpi_stages: None,
+        },
+    };
+    let mut save_onboard_wire = Vec::new();
+    write_frame(&mut save_onboard_wire, &save_onboard_req).expect("write_frame save_onboard req");
+    let decoded_save_onboard: IpcRequest =
+        read_frame(&mut Cursor::new(&save_onboard_wire)).expect("read_frame save_onboard req");
+    assert_eq!(decoded_save_onboard, save_onboard_req);
+
+    let save_onboard_resp = IpcResponse {
+        protocol_version: PROTOCOL_VERSION,
+        result: Ok(ResponsePayload::OnboardSaved(OnboardSavedOutcome {
+            device_id: "046d:c547@1-2:1".to_string(),
+            slot: 0,
+            notes: vec!["saved to onboard memory".to_string()],
+        })),
+    };
+    let mut save_onboard_resp_wire = Vec::new();
+    write_frame(&mut save_onboard_resp_wire, &save_onboard_resp)
+        .expect("write_frame save_onboard resp");
+    let decoded_save_onboard_resp: IpcResponse =
+        read_frame(&mut Cursor::new(&save_onboard_resp_wire))
+            .expect("read_frame save_onboard resp");
+    assert_eq!(decoded_save_onboard_resp, save_onboard_resp);
 }
 
 #[test]
@@ -390,4 +420,103 @@ fn test_ipc_error_conversions_from_core_errors() {
             cause: "timeout".to_string()
         }
     );
+}
+
+struct GenericMouseHidBackend;
+
+impl HidBackend for GenericMouseHidBackend {
+    fn enumerate(&self) -> Result<Vec<HidInterfaceInfo>, DiscoveryError> {
+        Ok(vec![HidInterfaceInfo {
+            path: "/dev/hidraw9".to_string(),
+            vendor_id: 0x1234,
+            product_id: 0x5678,
+            serial_number: None,
+            manufacturer: Some("Generic".to_string()),
+            product: Some("Mouse".to_string()),
+            usage_page: 0x0001,
+            usage: 0x0002,
+            interface_number: 0,
+        }])
+    }
+
+    fn physical_key(&self, _iface: &HidInterfaceInfo) -> Option<String> {
+        Some("usb-9".to_string())
+    }
+
+    fn open(&self, _path: &str) -> Result<Box<dyn HidTransport>, TransportError> {
+        Err(TransportError::Io("mock transport not used".to_string()))
+    }
+}
+
+#[test]
+fn test_local_hidra_service_ref_save_to_onboard_unsupported_and_missing() {
+    let hid = GenericMouseHidBackend;
+    let non_hid = EmptyNonHidBackend;
+    let borrowed = LocalHidraServiceRef::new(&hid, &non_hid);
+
+    let err = borrowed
+        .save_to_onboard("1234:5678@usb-9", None, None)
+        .expect_err("generic mouse should not support onboard save");
+    assert_eq!(
+        err,
+        IpcError::UnsupportedDevice {
+            id: "1234:5678@usb-9".to_string(),
+        }
+    );
+
+    let missing_err = borrowed
+        .save_to_onboard("missing-id", None, None)
+        .expect_err("missing device should return NotFound");
+    assert_eq!(
+        missing_err,
+        IpcError::NotFound {
+            target: "missing-id".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_save_to_onboard_deserializes_legacy_payload_without_dpi_stages() {
+    let json = r#"{
+        "protocol_version": 1,
+        "payload": {
+            "SaveToOnboard": {
+                "target": "046d:c547@1-2:1",
+                "slot": 1
+            }
+        }
+    }"#;
+    let req: IpcRequest = serde_json::from_str(json).expect("legacy SaveToOnboard should parse");
+    assert_eq!(
+        req.payload,
+        RequestPayload::SaveToOnboard {
+            target: "046d:c547@1-2:1".to_string(),
+            slot: Some(1),
+            dpi_stages: None,
+        }
+    );
+}
+
+#[test]
+fn test_save_to_onboard_round_trips_dpi_stages() {
+    let stages = DpiStageConfig {
+        slots: vec![Some(800), Some(1600), None, Some(3200), None],
+        default_index: 1,
+        switched_index: Some(0),
+        has_cycle_control: true,
+        has_shift_control: true,
+    };
+    let req = IpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        payload: RequestPayload::SaveToOnboard {
+            target: "046d:c547@1-2:1".to_string(),
+            slot: Some(2),
+            dpi_stages: Some(stages),
+        },
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &req).expect("write_frame save_onboard with dpi_stages");
+    let decoded: IpcRequest =
+        read_frame(&mut Cursor::new(&wire)).expect("read_frame save_onboard with dpi_stages");
+    assert_eq!(decoded, req);
 }

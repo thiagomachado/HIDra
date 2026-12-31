@@ -2,7 +2,8 @@ use hidra_core::backend::TransportError;
 use hidra_core::backup::BackupKind;
 use hidra_core::capabilities::{
     BatteryChargeState, BatteryLevel, BatteryStatus, DeviceCapability, DeviceInspection,
-    FirmwareComponent, FirmwareEntityType, InspectedDevice, ProfileMode, ProfileSummary,
+    DpiStageConfig, FirmwareComponent, FirmwareEntityType, InspectedDevice, LightingEffect,
+    LightingTelemetry, LightingZoneState, ProfileMode, ProfileSummary,
 };
 use hidra_core::model::{
     DeviceProtocol, DeviceType, DiscoveryResult, HidDevice, NonHidDevice, ProbeWarning,
@@ -11,7 +12,7 @@ use hidra_core::session::{
     BackupListReport, ButtonInfo, ButtonListReport, CommitReport, ConfigChange, RestoreReport,
     SessionError,
 };
-use hidra_ipc::IpcError;
+use hidra_ipc::{IpcError, OnboardSavedOutcome};
 
 const PERMISSION_DENIED_HINT: &str = "Note: Permission denied when querying one or more HID devices. Install and enable the hidrad daemon (`sudo make install-daemon`) or reload udev rules (`sudo udevadm trigger --subsystem-match=hidraw`) to enable full device queries.";
 
@@ -353,12 +354,183 @@ fn format_firmware_component(component: &FirmwareComponent) -> String {
     }
 }
 
+fn format_dpi_stages(stages: &DpiStageConfig) -> String {
+    let items: Vec<String> = stages
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            let num = idx + 1;
+            match slot {
+                Some(dpi) => {
+                    let mut tags = Vec::new();
+                    if idx == stages.default_index as usize {
+                        tags.push("default");
+                    }
+                    if stages.switched_index == Some(idx as u8) {
+                        tags.push("shift");
+                    }
+                    if tags.is_empty() {
+                        format!("[{num}] {dpi}")
+                    } else {
+                        format!("[{num}] {dpi} ({})", tags.join(", "))
+                    }
+                }
+                None => format!("[{num}] off"),
+            }
+        })
+        .collect();
+    let mut out = items.join(", ");
+    let mut controls = Vec::new();
+    if stages.has_cycle_control {
+        controls.push("cycle");
+    }
+    if stages.has_shift_control {
+        controls.push("shift");
+    }
+    if !controls.is_empty() {
+        out.push_str(&format!(" | controls: {}", controls.join(", ")));
+    }
+    out
+}
+
 fn format_profile_mode(mode: ProfileMode) -> String {
     match mode {
         ProfileMode::Onboard => "Onboard".to_string(),
         ProfileMode::Host => "Host".to_string(),
         ProfileMode::Unknown(code) => format!("Unknown ({code})"),
     }
+}
+
+fn format_lighting_effect(effect: LightingEffect) -> &'static str {
+    match effect {
+        LightingEffect::Off => "Off",
+        LightingEffect::Static => "Static",
+        LightingEffect::Breathing => "Breathing",
+        LightingEffect::Wave => "Wave",
+        LightingEffect::Spectrum => "Spectrum",
+        LightingEffect::Reactive => "Reactive",
+    }
+}
+
+fn format_lighting_zone_details(state: &LightingZoneState) -> String {
+    let mut parts = vec![
+        if state.enabled { "on" } else { "off" }.to_string(),
+        format_lighting_effect(state.effect).to_string(),
+    ];
+    if let Some(color) = state.primary_color {
+        parts.push(color.to_hex());
+    }
+    if let Some(color) = state.secondary_color {
+        parts.push(format!("secondary {}", color.to_hex()));
+    }
+    if let Some(brightness) = state.brightness {
+        parts.push(format!("{brightness}%"));
+    }
+    if let Some(speed) = state.speed {
+        parts.push(format!("speed {speed}%"));
+    }
+    parts.join(", ")
+}
+
+fn format_lighting_summary(lighting: &LightingTelemetry) -> String {
+    let mut parts = vec![if lighting.enabled { "On" } else { "Off" }.to_string()];
+    let zone_count = lighting.zones.len();
+    if zone_count > 0 {
+        parts.push(if zone_count == 1 {
+            "1 zone".to_string()
+        } else {
+            format!("{zone_count} zones")
+        });
+    }
+    if let Some(first) = lighting.states.first() {
+        parts.push(format_lighting_effect(first.effect).to_string());
+        if let Some(color) = first.primary_color {
+            parts.push(color.to_hex());
+        }
+        if let Some(brightness) = first.brightness {
+            parts.push(format!("{brightness}%"));
+        }
+        if let Some(speed) = first.speed {
+            parts.push(format!("speed {speed}%"));
+        }
+    }
+    let sleep_str = if lighting.sleep_on_idle_supported {
+        match lighting.sleep_on_idle_enabled {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        }
+    } else {
+        "unsupported"
+    };
+    parts.push(format!("sleep-on-idle: {sleep_str}"));
+    parts.push(format!(
+        "onboard: {}",
+        if lighting.onboard_supported {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
+    parts.join(", ")
+}
+
+/// Formats device lighting state and capabilities as aligned English text.
+pub fn format_lighting_report(device_id: &str, lighting: &LightingTelemetry) -> String {
+    let mut out = format!("Lighting for {device_id}:\n");
+    push_kv_width(
+        &mut out,
+        "  ",
+        15,
+        "Enabled:",
+        if lighting.enabled { "yes" } else { "no" },
+    );
+    let sleep_str = if lighting.sleep_on_idle_supported {
+        match lighting.sleep_on_idle_enabled {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        }
+    } else {
+        "unsupported"
+    };
+    push_kv_width(&mut out, "  ", 15, "Sleep on idle:", sleep_str);
+    push_kv_width(
+        &mut out,
+        "  ",
+        15,
+        "Onboard:",
+        if lighting.onboard_supported {
+            "supported"
+        } else {
+            "unsupported"
+        },
+    );
+    if !lighting.zones.is_empty() {
+        out.push_str("  Zones:\n");
+        for zone in &lighting.zones {
+            let details = lighting
+                .states
+                .iter()
+                .find(|s| s.index == zone.index)
+                .map(format_lighting_zone_details)
+                .unwrap_or_else(|| "unknown".to_string());
+            out.push_str(&format!("    [{}] {} ({details})\n", zone.index, zone.name));
+        }
+    }
+    out
+}
+
+/// Formats device lighting state and capabilities as a pretty-printed JSON object.
+pub fn format_lighting_report_json(
+    device_id: &str,
+    lighting: &LightingTelemetry,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "device_id": device_id,
+        "lighting": lighting,
+    }))
 }
 
 fn format_profile_summary(profile: &ProfileSummary) -> Option<String> {
@@ -469,6 +641,9 @@ pub fn format_inspection(inspection: &DeviceInspection) -> String {
             None => dpi.current.to_string(),
         };
         telemetry_lines.push(("DPI:", formatted));
+        if let Some(stages) = &dpi.stages {
+            telemetry_lines.push(("DPI Stages:", format_dpi_stages(stages)));
+        }
     }
     if let Some(hz) = inspection.telemetry.polling_rate_hz {
         telemetry_lines.push(("Polling Rate:", format!("{hz} Hz")));
@@ -477,6 +652,9 @@ pub fn format_inspection(inspection: &DeviceInspection) -> String {
         && let Some(formatted) = format_profile_summary(profile)
     {
         telemetry_lines.push(("Profile:", formatted));
+    }
+    if let Some(lighting) = &inspection.telemetry.lighting {
+        telemetry_lines.push(("Lighting:", format_lighting_summary(lighting)));
     }
 
     if telemetry_lines.is_empty() {
@@ -524,6 +702,43 @@ fn format_config_change(change: &ConfigChange) -> String {
             target_cid,
         } => format!("Button 0x{source_cid:04x} -> 0x{target_cid:04x}"),
         ConfigChange::ResetButton { source_cid } => format!("Button 0x{source_cid:04x} -> default"),
+        ConfigChange::SetLighting {
+            zone_index,
+            enabled,
+            effect,
+            primary_color,
+            secondary_color,
+            brightness,
+            speed,
+        } => {
+            let target = match zone_index {
+                Some(idx) => format!("Lighting [zone {idx}]"),
+                None => "Lighting".to_string(),
+            };
+            if !enabled {
+                return format!("{target} -> Off");
+            }
+            let mut parts = vec![format_lighting_effect(*effect).to_string()];
+            if let Some(color) = primary_color {
+                parts.push(color.to_hex());
+            }
+            if let Some(color) = secondary_color {
+                parts.push(format!("secondary {}", color.to_hex()));
+            }
+            if let Some(b) = brightness {
+                parts.push(format!("{b}%"));
+            }
+            if let Some(s) = speed {
+                parts.push(format!("speed {s}%"));
+            }
+            format!("{target} -> {}", parts.join(" "))
+        }
+        ConfigChange::SetLightingSleepOnIdle { enabled } => {
+            format!(
+                "Lighting Sleep on Idle -> {}",
+                if *enabled { "on" } else { "off" }
+            )
+        }
     }
 }
 
@@ -562,6 +777,25 @@ pub fn format_restore_report(report: &RestoreReport) -> String {
 /// Formats a configuration restore report as a pretty-printed JSON object.
 pub fn format_restore_report_json(report: &RestoreReport) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(report)
+}
+
+/// Formats an onboard profile save outcome as aligned English text.
+pub fn format_onboard_saved(outcome: &OnboardSavedOutcome) -> String {
+    let mut out = format!(
+        "Saved onboard Profile {} on {}\n",
+        outcome.slot, outcome.device_id
+    );
+    for note in &outcome.notes {
+        push_kv_width(&mut out, "  ", 8, "Note:", note);
+    }
+    out
+}
+
+/// Formats an onboard profile save outcome as a pretty-printed JSON object.
+pub fn format_onboard_saved_json(
+    outcome: &OnboardSavedOutcome,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(outcome)
 }
 
 fn format_remapped_target(remapped_to: Option<u16>, buttons: &[ButtonInfo]) -> String {

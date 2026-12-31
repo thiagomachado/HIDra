@@ -3,7 +3,7 @@ pub mod logitech;
 
 use crate::backend::HidBackend;
 use crate::backup::DeviceSnapshot;
-use crate::capabilities::InspectionDetails;
+use crate::capabilities::{DeviceEvent, DpiStageConfig, InspectionDetails};
 use crate::model::{HidDevice, NonHidDevice, PhysicalDeviceGroup, UsbNonHidInfo};
 use crate::session::{ButtonInfo, ConfigChange, SessionError};
 
@@ -13,6 +13,26 @@ pub struct VendorSessionSnapshot {
     pub details: InspectionDetails,
     pub snapshot: DeviceSnapshot,
     pub buttons: Vec<ButtonInfo>,
+}
+
+/// Read-only event listener bound to an independently opened device transport.
+pub trait DeviceEventStream {
+    /// Waits up to `timeout_ms` for the next device event.
+    /// Returns `Ok(None)` on timeout or when an unrelated HID report was ignored.
+    fn next_event(&mut self, timeout_ms: i32) -> Result<Option<DeviceEvent>, SessionError>;
+}
+
+/// Active event subscription returned by [`crate::session::open_device_event_stream_with`].
+pub struct EventSubscription {
+    pub device_id: String,
+    pub stream: Box<dyn DeviceEventStream>,
+}
+
+/// Result returned by [`VendorDriver::save_onboard_profile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorOnboardSave {
+    pub slot: u8,
+    pub notes: Vec<String>,
 }
 
 /// Vendor-specific protocol driver that can enrich a physical HID device group.
@@ -98,6 +118,34 @@ pub trait VendorDriver: Send + Sync {
         _snapshot: &DeviceSnapshot,
         _backend: &dyn HidBackend,
     ) -> Result<Vec<String>, SessionError> {
+        Err(SessionError::UnsupportedDevice {
+            id: device.id.clone(),
+        })
+    }
+
+    /// Saves the active runtime configuration of `device` into its onboard memory.
+    /// When `slot` is `None`, the device's currently active onboard profile slot is used.
+    /// When `dpi_stages` is `Some`, the DPI stage configuration is written alongside the profile.
+    fn save_onboard_profile(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _slot: Option<u8>,
+        _dpi_stages: Option<&DpiStageConfig>,
+        _backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
+        Err(SessionError::UnsupportedDevice {
+            id: device.id.clone(),
+        })
+    }
+
+    /// Opens an independent read-only event stream for unsolicited device notifications.
+    fn open_event_stream(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Result<Box<dyn DeviceEventStream>, SessionError> {
         Err(SessionError::UnsupportedDevice {
             id: device.id.clone(),
         })
@@ -239,6 +287,49 @@ impl VendorRegistry {
         for driver in &self.drivers {
             if driver.supports(group) {
                 match driver.restore_snapshot(device, group, snapshot, backend) {
+                    Err(SessionError::UnsupportedDevice { .. }) => continue,
+                    other => return other,
+                }
+            }
+        }
+        Err(SessionError::UnsupportedDevice {
+            id: device.id.clone(),
+        })
+    }
+
+    /// Saves the active runtime configuration of `device` to onboard memory using the first
+    /// supporting driver that handles it.
+    pub fn save_onboard_profile(
+        &self,
+        device: &HidDevice,
+        group: &PhysicalDeviceGroup,
+        slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
+        backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
+        for driver in &self.drivers {
+            if driver.supports(group) {
+                match driver.save_onboard_profile(device, group, slot, dpi_stages, backend) {
+                    Err(SessionError::UnsupportedDevice { .. }) => continue,
+                    other => return other,
+                }
+            }
+        }
+        Err(SessionError::UnsupportedDevice {
+            id: device.id.clone(),
+        })
+    }
+
+    /// Opens an independent read-only event stream using the first supporting driver.
+    pub fn open_event_stream(
+        &self,
+        device: &HidDevice,
+        group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Result<Box<dyn DeviceEventStream>, SessionError> {
+        for driver in &self.drivers {
+            if driver.supports(group) {
+                match driver.open_event_stream(device, group, backend) {
                     Err(SessionError::UnsupportedDevice { .. }) => continue,
                     other => return other,
                 }

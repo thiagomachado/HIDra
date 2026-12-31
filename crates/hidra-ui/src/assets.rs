@@ -10,6 +10,9 @@ const BRAND_MARK_COLOR_LIGHT: &[u8] = include_bytes!("../assets/brand/hidra-mark
 const BRAND_MARK_MONO_DARK: &[u8] = include_bytes!("../assets/brand/hidra-mark-mono-dark.svg");
 const BRAND_MARK_MONO_LIGHT: &[u8] = include_bytes!("../assets/brand/hidra-mark-mono-light.svg");
 
+const ICON_SUN_SVG: &[u8] = include_bytes!("../assets/icons/sun.svg");
+const ICON_MOON_SVG: &[u8] = include_bytes!("../assets/icons/moon.svg");
+
 const HW_MOUSE_PNG: &[u8] = include_bytes!("../assets/hardware/hidra-hw-mouse.png");
 const HW_KEYBOARD_PNG: &[u8] = include_bytes!("../assets/hardware/hidra-hw-keyboard-75.png");
 const HW_GAMEPAD_PNG: &[u8] = include_bytes!("../assets/hardware/hidra-hw-gamepad.png");
@@ -84,6 +87,14 @@ pub fn brand_mark_mono(dark: bool) -> svg::Handle {
     svg::Handle::from_memory(brand_mark_mono_bytes(dark))
 }
 
+pub fn icon_sun() -> svg::Handle {
+    svg::Handle::from_memory(ICON_SUN_SVG)
+}
+
+pub fn icon_moon() -> svg::Handle {
+    svg::Handle::from_memory(ICON_MOON_SVG)
+}
+
 pub fn hardware_image(kind: HardwarePhoto) -> image::Handle {
     match kind {
         HardwarePhoto::Mouse => HW_MOUSE_HANDLE.clone(),
@@ -129,6 +140,8 @@ mod tests {
             ("color-light", BRAND_MARK_COLOR_LIGHT),
             ("mono-dark", BRAND_MARK_MONO_DARK),
             ("mono-light", BRAND_MARK_MONO_LIGHT),
+            ("icon-sun", ICON_SUN_SVG),
+            ("icon-moon", ICON_MOON_SVG),
         ] {
             let text = std::str::from_utf8(bytes)
                 .unwrap_or_else(|e| panic!("brand SVG {name} is not valid UTF-8: {e}"));

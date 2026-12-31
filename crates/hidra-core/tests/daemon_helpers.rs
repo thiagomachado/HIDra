@@ -88,6 +88,7 @@ impl VendorDriver for MockLogitechMouseDriver {
                 dpi: Some(DpiTelemetry {
                     current: 800,
                     default: Some(800),
+                    stages: None,
                 }),
                 ..DeviceTelemetry::default()
             },
@@ -107,6 +108,7 @@ impl VendorDriver for MockLogitechMouseDriver {
                 active_profile_slot: Some(0),
                 profile_mode: Some(ProfileMode::Onboard),
                 buttons: vec![],
+                lighting: None,
             },
             vendor_blob: None,
         };
@@ -237,6 +239,7 @@ fn test_discovery_and_inspection_json_round_trip() {
             dpi: Some(DpiTelemetry {
                 current: 1600,
                 default: Some(800),
+                stages: None,
             }),
             polling_rate_hz: Some(1000),
             profile: Some(ProfileSummary {
@@ -244,6 +247,7 @@ fn test_discovery_and_inspection_json_round_trip() {
                 name: Some("Default".to_string()),
                 mode: Some(ProfileMode::Onboard),
             }),
+            lighting: None,
         },
         warnings: vec![ProbeWarning::ProbeTimeout],
     };
@@ -362,6 +366,8 @@ fn test_memory_device_config_store_tracks_dirty_writes() {
             category_override: None,
             last_model: Some("PRO X SUPERLIGHT".to_string()),
             last_manufacturer: Some("Logitech".to_string()),
+            last_lighting: None,
+            last_buttons: None,
             last_seen_at: "2026-12-21T12:00:00.000Z".to_string(),
         },
     );

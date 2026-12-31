@@ -3,15 +3,16 @@
 use std::sync::Mutex;
 
 use hidra_core::backend::{HidBackend, HidapiBackend, NonHidBackend, default_non_hid_backend};
-use hidra_core::vendor::VendorRegistry;
+use hidra_core::vendor::{EventSubscription, VendorRegistry};
 use hidra_core::{
     MemoryBackupStore, MemoryDeviceConfigStore, capture_device_snapshot_with,
     discover_devices_with_config, inspect_device_with, list_device_buttons_with,
-    restore_device_snapshot_with, run_device_changes_with,
+    open_device_event_stream_with, restore_device_snapshot_with, run_device_changes_with,
+    save_device_onboard_profile_with,
 };
 use hidra_ipc::{
-    ApplyChangesOutcome, IpcError, IpcRequest, IpcResponse, PROTOCOL_VERSION, RequestPayload,
-    ResponsePayload, RestoreSnapshotOutcome,
+    ApplyChangesOutcome, IpcError, IpcRequest, IpcResponse, OnboardSavedOutcome, PROTOCOL_VERSION,
+    RequestPayload, ResponsePayload, RestoreSnapshotOutcome,
 };
 
 use crate::auth::{Authorizer, PeerCredentials, PolkitAction};
@@ -25,10 +26,11 @@ pub fn required_action(payload: &RequestPayload) -> Option<PolkitAction> {
         RequestPayload::Discover { .. }
         | RequestPayload::Inspect { .. }
         | RequestPayload::ListButtons { .. }
-        | RequestPayload::CaptureSnapshot { .. } => Some(PolkitAction::Read),
-        RequestPayload::ApplyChanges { .. } | RequestPayload::RestoreSnapshot { .. } => {
-            Some(PolkitAction::Configure)
-        }
+        | RequestPayload::CaptureSnapshot { .. }
+        | RequestPayload::SubscribeEvents { .. } => Some(PolkitAction::Read),
+        RequestPayload::ApplyChanges { .. }
+        | RequestPayload::RestoreSnapshot { .. }
+        | RequestPayload::SaveToOnboard { .. } => Some(PolkitAction::Configure),
     }
 }
 
@@ -213,7 +215,74 @@ impl<A: Authorizer> DaemonHandler<A> {
                     notes: result.notes,
                 }))
             }
+            RequestPayload::SaveToOnboard {
+                target,
+                slot,
+                dpi_stages,
+            } => {
+                let backup_store = MemoryBackupStore::new();
+                let report = save_device_onboard_profile_with(
+                    &target,
+                    slot,
+                    dpi_stages.as_ref(),
+                    hid,
+                    non_hid,
+                    registry,
+                    &backup_store,
+                )?;
+                Ok(ResponsePayload::OnboardSaved(OnboardSavedOutcome {
+                    device_id: report.device_id,
+                    slot: report.slot,
+                    notes: report.notes,
+                }))
+            }
+            RequestPayload::SubscribeEvents { .. } => Err(IpcError::Internal(
+                "SubscribeEvents must be handled in streaming mode".to_string(),
+            )),
         })
+    }
+
+    /// Validates, authorizes, and opens a standalone event stream without holding the
+    /// hardware mutex across subsequent event reads.
+    pub fn open_event_stream(
+        &self,
+        peer: &PeerCredentials,
+        request: IpcRequest,
+    ) -> Result<EventSubscription, Box<IpcResponse>> {
+        let err_response = |err: IpcError| {
+            Box::new(IpcResponse {
+                protocol_version: PROTOCOL_VERSION,
+                result: Err(err),
+            })
+        };
+        if request.protocol_version != PROTOCOL_VERSION {
+            return Err(err_response(IpcError::IncompatibleProtocol {
+                server_version: PROTOCOL_VERSION,
+                client_version: request.protocol_version,
+            }));
+        }
+        let target = match &request.payload {
+            RequestPayload::SubscribeEvents { target } => target.clone(),
+            _ => {
+                return Err(err_response(IpcError::Internal(
+                    "expected SubscribeEvents payload".to_string(),
+                )));
+            }
+        };
+        if let Err(err) = self.authorizer.authorize(peer, PolkitAction::Read) {
+            return Err(err_response(err.into()));
+        }
+        let state = self
+            .hardware
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .with_backends(|hid, non_hid, registry| {
+                Ok(open_device_event_stream_with(
+                    &target, hid, non_hid, registry,
+                )?)
+            })
+            .map_err(err_response)
     }
 }
 
@@ -272,6 +341,14 @@ mod tests {
                     structured: StructuredSnapshot::default(),
                     vendor_blob: None,
                 }
+            }),
+            Some(PolkitAction::Configure)
+        );
+        assert_eq!(
+            required_action(&RequestPayload::SaveToOnboard {
+                target: "dev".to_string(),
+                slot: None,
+                dpi_stages: None,
             }),
             Some(PolkitAction::Configure)
         );

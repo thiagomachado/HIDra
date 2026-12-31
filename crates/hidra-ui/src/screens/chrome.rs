@@ -3,7 +3,7 @@ use iced::widget::{Space, button, column, container, row, rule, svg, text};
 use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::app::{AppState, Message};
-use crate::assets::brand_mark_color;
+use crate::assets::{brand_mark_color, icon_moon, icon_sun};
 use crate::theme::{
     Palette, breadcrumb_button_style, font_display, font_ui, header_container_style,
     secondary_button_style,
@@ -105,12 +105,16 @@ pub fn header_bar<'a>(
         .style(secondary_button_style(palette))
         .on_press_maybe(refresh_msg);
 
+    let theme_icon = if dark { icon_sun() } else { icon_moon() };
     let theme_btn = button(
-        text(state.theme.toggle_label())
-            .font(font_ui(Weight::Medium))
-            .size(13),
+        svg(theme_icon)
+            .width(16)
+            .height(16)
+            .style(move |_theme, _status| svg::Style {
+                color: Some(palette.text_primary),
+            }),
     )
-    .padding(Padding::from([7, 14]))
+    .padding(Padding::from([7, 9]))
     .style(secondary_button_style(palette))
     .on_press(Message::ToggleTheme);
 

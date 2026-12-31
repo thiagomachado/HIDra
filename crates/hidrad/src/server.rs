@@ -2,7 +2,7 @@
 //! idle timeout, and per-connection I/O timeouts.
 
 #[cfg(target_os = "linux")]
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(target_os = "linux")]
@@ -14,7 +14,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
-use hidra_ipc::{IpcRequest, read_frame, write_frame};
+use hidra_ipc::{
+    IpcEvent, IpcRequest, IpcResponse, PROTOCOL_VERSION, RequestPayload, ResponsePayload,
+    read_frame, write_frame,
+};
 
 #[cfg(target_os = "linux")]
 use crate::auth::{Authorizer, peer_credentials_from_stream};
@@ -205,11 +208,96 @@ fn handle_connection<A: Authorizer>(
         }
     };
 
+    if matches!(request.payload, RequestPayload::SubscribeEvents { .. }) {
+        handle_event_subscription(&mut stream, handler, &peer, request);
+        return;
+    }
+
     let response = handler.handle_request(&peer, request);
     if let Err(err) = write_frame(&mut stream, &response) {
         eprintln!(
             "hidrad: failed to write response frame to pid {}: {err}",
             peer.pid
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+const EVENT_POLL_TIMEOUT_MS: i32 = 500;
+
+#[cfg(target_os = "linux")]
+fn is_peer_disconnected(stream: &mut UnixStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut byte = [0u8; 1];
+    let disconnected = match stream.read(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+        Err(err) if err.kind() == ErrorKind::Interrupted => false,
+        Err(_) => true,
+    };
+    let _ = stream.set_nonblocking(false);
+    disconnected
+}
+
+#[cfg(target_os = "linux")]
+fn handle_event_subscription<A: Authorizer>(
+    stream: &mut UnixStream,
+    handler: &DaemonHandler<A>,
+    peer: &crate::auth::PeerCredentials,
+    request: IpcRequest,
+) {
+    let mut subscription = match handler.open_event_stream(peer, request) {
+        Ok(sub) => sub,
+        Err(response) => {
+            if let Err(err) = write_frame(stream, response.as_ref()) {
+                eprintln!(
+                    "hidrad: failed to write SubscribeEvents error frame to pid {}: {err}",
+                    peer.pid
+                );
+            }
+            return;
+        }
+    };
+
+    let ack = IpcResponse {
+        protocol_version: PROTOCOL_VERSION,
+        result: Ok(ResponsePayload::Subscribed {
+            device_id: subscription.device_id.clone(),
+        }),
+    };
+    if let Err(err) = write_frame(stream, &ack) {
+        eprintln!(
+            "hidrad: failed to write Subscribed ack frame to pid {}: {err}",
+            peer.pid
+        );
+        return;
+    }
+
+    loop {
+        if is_peer_disconnected(stream) {
+            break;
+        }
+        match subscription.stream.next_event(EVENT_POLL_TIMEOUT_MS) {
+            Ok(Some(event)) => {
+                let envelope = IpcEvent {
+                    protocol_version: PROTOCOL_VERSION,
+                    event,
+                };
+                if write_frame(stream, &envelope).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => continue,
+            Err(err) => {
+                eprintln!(
+                    "hidrad: event stream ended for '{}' (pid {}): {err}",
+                    subscription.device_id, peer.pid
+                );
+                break;
+            }
+        }
     }
 }

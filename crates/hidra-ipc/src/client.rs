@@ -7,16 +7,16 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use hidra_core::{
-    ButtonListReport, CapturedDeviceSnapshot, ConfigChange, DeviceConfigFile, DeviceInspection,
-    DeviceSnapshot,
+    ButtonListReport, CapturedDeviceSnapshot, ConfigChange, DeviceConfigFile, DeviceEvent,
+    DeviceInspection, DeviceSnapshot, DpiStageConfig,
 };
 
 use crate::protocol::IpcError;
 #[cfg(unix)]
 use crate::protocol::{
-    ApplyChangesOutcome, DEFAULT_SOCKET_PATH, FrameError, IpcRequest, IpcResponse,
-    PROTOCOL_VERSION, RequestPayload, ResponsePayload, RestoreSnapshotOutcome, read_frame,
-    write_frame,
+    ApplyChangesOutcome, DEFAULT_SOCKET_PATH, FrameError, IpcEvent, IpcRequest, IpcResponse,
+    OnboardSavedOutcome, PROTOCOL_VERSION, RequestPayload, ResponsePayload, RestoreSnapshotOutcome,
+    read_frame, write_frame,
 };
 #[cfg(unix)]
 use crate::service::{DiscoverOutcome, PongInfo};
@@ -60,6 +60,57 @@ impl UnixSocketClient {
         &self.socket_path
     }
 
+    /// Subscribes to unsolicited device events pushed by `hidrad`.
+    pub fn subscribe_events(&self, target: &str) -> Result<UnixEventStream, IpcError> {
+        let mut stream =
+            UnixStream::connect(&self.socket_path).map_err(|err| IpcError::ConnectionFailed {
+                socket_path: self.socket_path.display().to_string(),
+                message: err.to_string(),
+            })?;
+
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|err| IpcError::Transport(err.to_string()))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|err| IpcError::Transport(err.to_string()))?;
+
+        let request = IpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            payload: RequestPayload::SubscribeEvents {
+                target: target.to_string(),
+            },
+        };
+        write_frame(&mut stream, &request).map_err(map_frame_error)?;
+        let response: IpcResponse = read_frame(&mut stream).map_err(map_frame_error)?;
+
+        if let Err(err @ IpcError::IncompatibleProtocol { .. }) = response.result {
+            return Err(err);
+        }
+        if response.protocol_version != PROTOCOL_VERSION {
+            return Err(IpcError::IncompatibleProtocol {
+                server_version: response.protocol_version,
+                client_version: PROTOCOL_VERSION,
+            });
+        }
+
+        let device_id = match response.result? {
+            ResponsePayload::Subscribed { device_id } => device_id,
+            other => {
+                return Err(IpcError::Protocol(format!(
+                    "unexpected response payload for SubscribeEvents: {other:?}"
+                )));
+            }
+        };
+
+        // Block indefinitely on event frames so idle subscriptions consume no CPU.
+        stream
+            .set_read_timeout(None)
+            .map_err(|err| IpcError::Transport(err.to_string()))?;
+
+        Ok(UnixEventStream { device_id, stream })
+    }
+
     fn send_request(&self, payload: RequestPayload) -> Result<ResponsePayload, IpcError> {
         let mut stream =
             UnixStream::connect(&self.socket_path).map_err(|err| IpcError::ConnectionFailed {
@@ -92,6 +143,67 @@ impl UnixSocketClient {
         }
 
         response.result
+    }
+}
+
+/// Active read-only event stream connected to `hidrad`.
+#[cfg(unix)]
+pub struct UnixEventStream {
+    device_id: String,
+    stream: UnixStream,
+}
+
+#[cfg(unix)]
+impl UnixEventStream {
+    /// Returns the resolved device ID for this subscription.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Blocks until the next pushed [`DeviceEvent`] arrives or the connection closes.
+    pub fn read_event(&mut self) -> Result<DeviceEvent, IpcError> {
+        self.stream
+            .set_read_timeout(None)
+            .map_err(|err| IpcError::Transport(err.to_string()))?;
+        let envelope: IpcEvent = read_frame(&mut self.stream).map_err(map_frame_error)?;
+        if envelope.protocol_version != PROTOCOL_VERSION {
+            return Err(IpcError::IncompatibleProtocol {
+                server_version: envelope.protocol_version,
+                client_version: PROTOCOL_VERSION,
+            });
+        }
+        Ok(envelope.event)
+    }
+
+    /// Waits up to `timeout` for the next pushed [`DeviceEvent`].
+    /// Returns `Ok(None)` when the timeout elapses without incoming data.
+    pub fn read_event_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<DeviceEvent>, IpcError> {
+        self.stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| IpcError::Transport(err.to_string()))?;
+        match read_frame::<_, IpcEvent>(&mut self.stream) {
+            Ok(envelope) => {
+                if envelope.protocol_version != PROTOCOL_VERSION {
+                    return Err(IpcError::IncompatibleProtocol {
+                        server_version: envelope.protocol_version,
+                        client_version: PROTOCOL_VERSION,
+                    });
+                }
+                Ok(Some(envelope.event))
+            }
+            Err(FrameError::Io(ref err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(map_frame_error(err)),
+        }
     }
 }
 
@@ -212,6 +324,24 @@ impl HidraService for UnixSocketClient {
             ResponsePayload::RestoreSnapshot(outcome) => Ok(outcome),
             other => Err(IpcError::Protocol(format!(
                 "unexpected response payload for RestoreSnapshot: {other:?}"
+            ))),
+        }
+    }
+
+    fn save_to_onboard(
+        &self,
+        target: &str,
+        slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
+    ) -> Result<OnboardSavedOutcome, IpcError> {
+        match self.send_request(RequestPayload::SaveToOnboard {
+            target: target.to_string(),
+            slot,
+            dpi_stages: dpi_stages.cloned(),
+        })? {
+            ResponsePayload::OnboardSaved(outcome) => Ok(outcome),
+            other => Err(IpcError::Protocol(format!(
+                "unexpected response payload for SaveToOnboard: {other:?}"
             ))),
         }
     }

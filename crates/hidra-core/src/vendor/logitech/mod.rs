@@ -1,15 +1,17 @@
 pub mod hidpp;
 pub mod inspect;
+pub(crate) mod lighting;
+pub mod onboard;
 pub mod write;
 
 use crate::backend::{HidBackend, TransportError};
 use crate::backup::DeviceSnapshot;
-use crate::capabilities::InspectionDetails;
+use crate::capabilities::{DpiStageConfig, InspectionDetails};
 use crate::model::{
     DeviceProtocol, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, ProbeWarning,
 };
 use crate::session::{ButtonInfo, ConfigChange, SessionError};
-use crate::vendor::{VendorDriver, VendorSessionSnapshot};
+use crate::vendor::{DeviceEventStream, VendorDriver, VendorOnboardSave, VendorSessionSnapshot};
 
 /// USB Vendor ID for Logitech devices.
 pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
@@ -224,5 +226,42 @@ impl VendorDriver for LogitechDriver {
         let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
         let mut transport = backend.open(&device.path)?;
         write::restore_hidpp_snapshot(transport.as_mut(), device_index, snapshot)
+    }
+
+    fn save_onboard_profile(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        slot: Option<u8>,
+        dpi_stages: Option<&DpiStageConfig>,
+        backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let mut transport = backend.open(&device.path)?;
+        let saved = onboard::save_hidpp_onboard_profile(
+            transport.as_mut(),
+            device_index,
+            slot,
+            dpi_stages,
+        )?;
+        Ok(VendorOnboardSave {
+            slot: saved.slot,
+            notes: saved.notes,
+        })
+    }
+
+    fn open_event_stream(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        backend: &dyn HidBackend,
+    ) -> Result<Box<dyn DeviceEventStream>, SessionError> {
+        let device_index = device.slot.unwrap_or(hidpp::DIRECT_DEVICE_INDEX);
+        let transport = backend.open(&device.path)?;
+        Ok(Box::new(onboard::HidppEventStream::open(
+            transport,
+            device_index,
+            &device.id,
+        )?))
     }
 }

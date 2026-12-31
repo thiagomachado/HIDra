@@ -4,17 +4,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::TransportError;
 use crate::backup::{BackupEntry, BackupError};
-use crate::capabilities::{InspectError, ProfileMode};
+use crate::capabilities::{InspectError, LightingEffect, ProfileMode, RgbColor};
 
 /// Typed configuration mutation queued on a `ConfigSession`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigChange {
-    SetDpi { dpi: u16 },
-    SetPollingRate { hz: u16 },
-    SwitchProfileSlot { slot: u8 },
-    SetProfileMode { mode: ProfileMode },
-    RemapButton { source_cid: u16, target_cid: u16 },
-    ResetButton { source_cid: u16 },
+    SetDpi {
+        dpi: u16,
+    },
+    SetPollingRate {
+        hz: u16,
+    },
+    SwitchProfileSlot {
+        slot: u8,
+    },
+    SetProfileMode {
+        mode: ProfileMode,
+    },
+    RemapButton {
+        source_cid: u16,
+        target_cid: u16,
+    },
+    ResetButton {
+        source_cid: u16,
+    },
+    SetLighting {
+        zone_index: Option<u8>,
+        enabled: bool,
+        effect: LightingEffect,
+        primary_color: Option<RgbColor>,
+        secondary_color: Option<RgbColor>,
+        brightness: Option<u8>,
+        speed: Option<u8>,
+    },
+    SetLightingSleepOnIdle {
+        enabled: bool,
+    },
 }
 
 /// Read-only descriptor of a device control/button reported by a vendor driver.
@@ -108,6 +133,15 @@ pub struct RestoreReport {
     pub device_id: String,
     pub restored_from: PathBuf,
     pub safety_backup_path: PathBuf,
+    pub notes: Vec<String>,
+}
+
+/// Summary produced after saving the active runtime profile to device onboard memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardSaveReport {
+    pub device_id: String,
+    pub slot: u8,
+    pub backup_path: PathBuf,
     pub notes: Vec<String>,
 }
 
