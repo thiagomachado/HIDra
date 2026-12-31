@@ -2254,7 +2254,12 @@ fn right_inspector<'a>(
             if edit.active_tab == DetailTab::Mapping && model.has_button_mapping =>
         {
             col = col.push(horizontal_rule(palette.border));
-            col = col.push(mapping_inspector_section(edit, is_busy, palette));
+            col = col.push(mapping_inspector_section(
+                model.profile.as_ref(),
+                edit,
+                is_busy,
+                palette,
+            ));
             col = col.push(horizontal_rule(palette.border));
             col = col.push(inspector_device_info(model, palette));
         }
@@ -2922,7 +2927,7 @@ fn mapping_section<'a>(
             }
 
             let persistence_note = if profile.is_some_and(|p| p.supports_onboard_save) {
-                "Remaps are saved locally (devices.json) and re-applied automatically when HIDra opens. Onboard profile button writes are not yet supported for this layout."
+                "Remaps are saved locally (devices.json) and can be persisted to onboard memory from the right panel."
             } else {
                 "Remaps are saved locally (devices.json) and re-applied automatically when HIDra opens."
             };
@@ -2945,6 +2950,7 @@ fn mapping_section<'a>(
 }
 
 fn mapping_inspector_section<'a>(
+    profile: Option<&ProfileView>,
     edit: &'a DetailEditState,
     is_busy: bool,
     palette: Palette,
@@ -3090,6 +3096,32 @@ fn mapping_inspector_section<'a>(
             source_cid: selected.cid,
         })),
     );
+
+    if let Some(prof) = profile
+        && prof.supports_onboard_save
+    {
+        col = col.push(horizontal_rule(palette.border));
+        let mut onboard_col = column![inspector_section_title("ONBOARD MEMORY", palette)]
+            .spacing(8)
+            .width(Length::Fill);
+
+        let mode_note = match prof.current_mode {
+            Some(ProfileMode::Host) => {
+                "Host mode is active. Save to onboard memory so remaps persist when HIDra is closed."
+            }
+            _ => {
+                "Button remaps are saved locally and applied on launch. Save to onboard memory to persist directly on the mouse."
+            }
+        };
+        onboard_col = onboard_col.push(
+            text(mode_note)
+                .font(font_ui(Weight::Normal))
+                .size(11)
+                .color(palette.text_secondary),
+        );
+        onboard_col = onboard_col.push(onboard_save_control(prof, edit, is_busy, palette));
+        col = col.push(onboard_col);
+    }
 
     col = col.push(
         text("Macros and Shift layer are planned for a future release.")
