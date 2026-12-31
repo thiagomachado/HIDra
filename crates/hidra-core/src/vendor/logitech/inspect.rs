@@ -448,10 +448,20 @@ fn inspect_onboard_profiles(session: &mut QuerySession<'_>, features: &HashMap<u
     }
 
     let slot_count = desc_reply.and_then(|reply| (reply[7] > 0).then_some(reply[7]));
+    let supports_onboard_buttons = desc_reply
+        .as_ref()
+        .map(|reply| crate::vendor::logitech::onboard::descriptor_supports_button_mapping(reply))
+        .unwrap_or(false);
     session
         .details
         .capabilities
         .push(DeviceCapability::OnboardProfiles { slot_count });
+    if supports_onboard_buttons && !features.contains_key(&FEATURE_ID_SPECIAL_KEYS_MSE_BUTTONS) {
+        session
+            .details
+            .capabilities
+            .push(DeviceCapability::ButtonMapping);
+    }
 
     let mode = mode_reply.map(|reply| match reply[4] {
         1 => ProfileMode::Onboard,
