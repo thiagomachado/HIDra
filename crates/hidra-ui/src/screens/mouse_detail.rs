@@ -2793,10 +2793,12 @@ fn mapping_section<'a>(
             .font(font_display(Weight::Semibold))
             .size(15)
             .color(palette.text_primary),
-        text("Select a control on the diagram or from the extra buttons list to inspect or remap it.")
-            .font(font_ui(Weight::Normal))
-            .size(12)
-            .color(palette.text_secondary),
+        text(
+            "Select a control on the diagram or from the extra buttons list to inspect or remap it."
+        )
+        .font(font_ui(Weight::Normal))
+        .size(12)
+        .color(palette.text_secondary),
     ]
     .spacing(3);
 
@@ -2991,14 +2993,17 @@ fn mapping_inspector_section<'a>(
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),
-            text(format!("Current: {}", button_target_summary(selected, buttons)))
-                .font(font_mono(Weight::Normal))
-                .size(11)
-                .color(if selected.remapped_to.is_some() {
-                    palette.accent
-                } else {
-                    palette.text_secondary
-                }),
+            text(format!(
+                "Current: {}",
+                button_target_summary(selected, buttons)
+            ))
+            .font(font_mono(Weight::Normal))
+            .size(11)
+            .color(if selected.remapped_to.is_some() {
+                palette.accent
+            } else {
+                palette.text_secondary
+            }),
         ]
         .spacing(3),
     );
