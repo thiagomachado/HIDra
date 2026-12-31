@@ -8,7 +8,7 @@ use hidra_core::capabilities::{
 };
 use hidra_core::device_config::{DeviceConfigStore, FsDeviceConfigStore};
 use hidra_core::model::DiscoveryResult;
-use hidra_core::session::{ButtonInfo, ConfigChange, ONBOARD_RUNTIME_NOTE};
+use hidra_core::session::{ButtonInfo, ConfigChange, ONBOARD_BUTTON_NOTE, ONBOARD_RUNTIME_NOTE};
 use hidra_ipc::{HidraService, OnboardSavedOutcome};
 
 pub const INITIAL_WINDOW_WIDTH: f32 = 1280.0;
@@ -1380,7 +1380,9 @@ impl AppState {
                             apply_result
                                 .notes
                                 .into_iter()
-                                .filter(|note| note != ONBOARD_RUNTIME_NOTE)
+                                .filter(|note| {
+                                    note != ONBOARD_RUNTIME_NOTE && note != ONBOARD_BUTTON_NOTE
+                                })
                                 .collect()
                         } else {
                             apply_result.notes
@@ -1450,11 +1452,10 @@ impl AppState {
                         );
                         edit.has_unsaved_onboard_changes = true;
                         let mut messages = vec![message];
-                        messages.extend(
-                            notes.into_iter().filter(|note| {
-                                !has_onboard_profiles || note != ONBOARD_RUNTIME_NOTE
-                            }),
-                        );
+                        messages.extend(notes.into_iter().filter(|note| {
+                            !has_onboard_profiles
+                                || (note != ONBOARD_RUNTIME_NOTE && note != ONBOARD_BUTTON_NOTE)
+                        }));
                         edit.feedback = Some(ActionFeedback {
                             kind: ActionFeedbackKind::Info,
                             messages,
