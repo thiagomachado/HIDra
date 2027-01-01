@@ -225,7 +225,9 @@ pub fn device_rail<'a>(
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let mut rail_col = column![list_scroll].width(Length::Fill).height(Length::Fill);
+    let mut rail_col = column![list_scroll]
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     if let Some(info) = footer_info {
         let mut id_row = row![

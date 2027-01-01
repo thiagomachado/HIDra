@@ -174,11 +174,7 @@ impl VendorRegistry {
     }
 
     /// Returns `true` if any supporting driver reports that `device` is configurable.
-    pub fn supports_configuration(
-        &self,
-        device: &HidDevice,
-        group: &PhysicalDeviceGroup,
-    ) -> bool {
+    pub fn supports_configuration(&self, device: &HidDevice, group: &PhysicalDeviceGroup) -> bool {
         self.drivers
             .iter()
             .any(|driver| driver.supports(group) && driver.supports_configuration(device))
