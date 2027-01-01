@@ -43,9 +43,14 @@ impl DeviceCardModel {
         self.device_type == Some(DeviceType::Mouse)
     }
 
+    /// Returns `true` when this device has an interactive configuration view in the current UI.
+    pub fn is_editable(&self) -> bool {
+        self.configurable && self.is_mouse()
+    }
+
     /// Classifies this device card into one of the three Home Dashboard sections.
     pub fn section(&self) -> DeviceSection {
-        if self.configurable {
+        if self.is_editable() {
             DeviceSection::Editable
         } else if is_concrete_category(self.device_type) {
             DeviceSection::ReadOnly
@@ -516,6 +521,7 @@ mod tests {
 
     #[rstest]
     #[case(true, Some(DeviceType::Mouse), DeviceSection::Editable)]
+    #[case(true, Some(DeviceType::Keyboard), DeviceSection::ReadOnly)]
     #[case(false, Some(DeviceType::Mouse), DeviceSection::ReadOnly)]
     #[case(false, Some(DeviceType::Keyboard), DeviceSection::ReadOnly)]
     #[case(false, Some(DeviceType::Gamepad), DeviceSection::ReadOnly)]

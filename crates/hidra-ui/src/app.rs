@@ -405,10 +405,6 @@ impl AppState {
             }
             Message::ToggleTheme => {
                 self.theme = self.theme.toggle();
-                let _ = save_default_preferences(&UiPreferences {
-                    schema_version: UI_PREFERENCES_SCHEMA_VERSION,
-                    theme: self.theme,
-                });
                 (true, None)
             }
             Message::ToggleUnsupportedSection => {
@@ -426,7 +422,7 @@ impl AppState {
                 let Some(card) = self.find_device(&id) else {
                     return (false, None);
                 };
-                if card.configurable && card.is_mouse() {
+                if card.is_editable() {
                     if let ActiveScreen::MouseDetail {
                         device_id,
                         inspection,
@@ -1798,9 +1794,16 @@ impl AppState {
             &message,
             Message::SaveToOnboardFinished { result: Ok(_), .. }
         );
+        let is_theme_toggle = matches!(message, Message::ToggleTheme);
         let (applied, pending_task) = self.apply_message_inner(message);
         if !applied {
             return iced::Task::none();
+        }
+        if is_theme_toggle {
+            let _ = save_default_preferences(&UiPreferences {
+                schema_version: UI_PREFERENCES_SCHEMA_VERSION,
+                theme: self.theme,
+            });
         }
         if let Some(task) = pending_task {
             return match task {
@@ -2820,8 +2823,9 @@ mod tests {
         let _ignored_refresh = state.update(Message::RefreshRequested);
         assert!(state.is_refreshing);
 
-        let _toggle_task = state.update(Message::ToggleTheme);
-        assert_eq!(state.theme, ThemeMode::Light);
+        let initial_theme = state.theme;
+        assert!(state.apply_message(Message::ToggleTheme));
+        assert_eq!(state.theme, initial_theme.toggle());
 
         let _finish_task = state.update(Message::DiscoveryFinished(Ok(DiscoveryResult {
             hid: vec![],
