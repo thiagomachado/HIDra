@@ -8,11 +8,14 @@ use iced::{Alignment, Border, ContentFit, Element, Length, Padding};
 
 use crate::app::{AppState, DiscoveryState, Message};
 use crate::assets::{brand_mark_color, brand_mark_mono, hardware_image};
-use crate::model::{DeviceCardModel, DeviceMediaKind, columns_for_width, connected_devices_label};
+use crate::model::{
+    DeviceCardModel, DeviceMediaKind, DeviceSection, columns_for_width, connected_devices_label,
+    partition_cards,
+};
 use crate::screens::chrome::{header_bar, horizontal_rule};
 use crate::theme::{
     Palette, card_button_style, font_display, font_mono, font_ui, media_slot_style,
-    permission_banner_style, primary_button_style,
+    permission_banner_style, primary_button_style, secondary_button_style, section_card_style,
 };
 
 const CONTENT_MAX_WIDTH: f32 = 1040.0;
@@ -23,6 +26,11 @@ const CARD_INNER_RADIUS: f32 = 11.0;
 /// Returns the number of empty spacer slots needed to pad a partial grid row.
 pub(crate) fn trailing_spacers(row_len: usize, cols: usize) -> usize {
     cols.saturating_sub(row_len)
+}
+
+/// Returns the chevron glyph for the collapsible unsupported devices section.
+pub(crate) fn unsupported_chevron(expanded: bool) -> &'static str {
+    if expanded { "▾" } else { "▸" }
 }
 
 /// Renders Screen 01 (Home Dashboard).
@@ -54,7 +62,32 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     palette,
                 ));
             } else {
-                body = body.push(device_grid(devices, state.window_width, dark, palette));
+                let sections = partition_cards(devices);
+
+                body = body.push(device_section_block(
+                    "Editáveis",
+                    "Nenhum dispositivo editável conectado.",
+                    &sections.editable,
+                    state.window_width,
+                    dark,
+                    palette,
+                ));
+                body = body.push(device_section_block(
+                    "Somente leitura",
+                    "Nenhum dispositivo somente leitura conectado.",
+                    &sections.read_only,
+                    state.window_width,
+                    dark,
+                    palette,
+                ));
+
+                if !sections.unsupported.is_empty() {
+                    body = body.push(unsupported_section(
+                        &sections.unsupported,
+                        state.unsupported_expanded,
+                        palette,
+                    ));
+                }
             }
         }
         DiscoveryState::Error(msg) => {
@@ -183,8 +216,58 @@ fn permission_banner<'a>(palette: Palette) -> Element<'a, Message> {
         .into()
 }
 
+fn section_header<'a>(title: &'a str, count: usize, palette: Palette) -> Element<'a, Message> {
+    row![
+        text(title)
+            .font(font_display(Weight::Semibold))
+            .size(16)
+            .color(palette.text_primary),
+        text(format!("({count})"))
+            .font(font_mono(Weight::Medium))
+            .size(13)
+            .color(palette.text_secondary),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn section_empty_state<'a>(message: &'a str, palette: Palette) -> Element<'a, Message> {
+    container(
+        text(message)
+            .font(font_ui(Weight::Normal))
+            .size(13)
+            .color(palette.text_secondary),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([20, 20]))
+    .center_x(Length::Fill)
+    .style(section_card_style(palette, false))
+    .into()
+}
+
+fn device_section_block<'a>(
+    title: &'a str,
+    empty_message: &'a str,
+    devices: &[&'a DeviceCardModel],
+    window_width: f32,
+    dark: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let body: Element<'a, Message> = if devices.is_empty() {
+        section_empty_state(empty_message, palette)
+    } else {
+        device_grid(devices, window_width, dark, palette)
+    };
+
+    column![section_header(title, devices.len(), palette), body]
+        .spacing(12)
+        .width(Length::Fill)
+        .into()
+}
+
 fn device_grid<'a>(
-    devices: &'a [DeviceCardModel],
+    devices: &[&'a DeviceCardModel],
     window_width: f32,
     dark: bool,
     palette: Palette,
@@ -204,6 +287,77 @@ fn device_grid<'a>(
     }
 
     grid.into()
+}
+
+fn unsupported_section<'a>(
+    devices: &[&'a DeviceCardModel],
+    expanded: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let header_content = row![
+        text(unsupported_chevron(expanded))
+            .font(font_mono(Weight::Medium))
+            .size(13)
+            .color(palette.text_secondary),
+        text("Dispositivos não suportados")
+            .font(font_display(Weight::Semibold))
+            .size(15)
+            .color(palette.text_primary),
+        text(format!("({})", devices.len()))
+            .font(font_mono(Weight::Medium))
+            .size(13)
+            .color(palette.text_secondary),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let toggle = button(header_content)
+        .width(Length::Fill)
+        .padding(Padding::from([12, 16]))
+        .style(secondary_button_style(palette))
+        .on_press(Message::ToggleUnsupportedSection);
+
+    let mut section = column![toggle].spacing(8).width(Length::Fill);
+
+    if expanded {
+        let mut list = column![].spacing(6).width(Length::Fill);
+        for card in devices {
+            let row_content = row![
+                text(&card.name)
+                    .font(font_ui(Weight::Medium))
+                    .size(13)
+                    .color(palette.text_primary)
+                    .wrapping(Wrapping::None)
+                    .width(Length::Fill),
+                text(card.vid_pid_label())
+                    .font(font_mono(Weight::Normal))
+                    .size(12)
+                    .color(palette.text_secondary),
+                text(card.short_protocol_label())
+                    .font(font_ui(Weight::Normal))
+                    .size(12)
+                    .color(palette.text_muted),
+                text("→")
+                    .font(font_ui(Weight::Medium))
+                    .size(13)
+                    .color(palette.text_secondary),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center);
+
+            let item = button(row_content)
+                .width(Length::Fill)
+                .padding(Padding::from([10, 16]))
+                .style(secondary_button_style(palette))
+                .on_press(Message::SelectDevice(card.id.clone()));
+
+            list = list.push(item);
+        }
+        section = section.push(list);
+    }
+
+    section.into()
 }
 
 fn device_card(card: &DeviceCardModel, dark: bool, palette: Palette) -> Element<'_, Message> {
@@ -243,6 +397,13 @@ fn device_card(card: &DeviceCardModel, dark: bool, palette: Palette) -> Element<
             }
         });
 
+    let (badge_label, badge_color) = match card.section() {
+        DeviceSection::Editable => ("Editável", palette.accent),
+        DeviceSection::ReadOnly | DeviceSection::Unsupported => {
+            ("Somente leitura", palette.text_secondary)
+        }
+    };
+
     let footer = container(
         row![
             text(&card.name)
@@ -250,6 +411,10 @@ fn device_card(card: &DeviceCardModel, dark: bool, palette: Palette) -> Element<
                 .size(14)
                 .wrapping(Wrapping::None)
                 .width(Length::Fill),
+            text(badge_label)
+                .font(font_ui(Weight::Medium))
+                .size(11)
+                .color(badge_color),
             text("→")
                 .font(font_ui(Weight::Medium))
                 .size(14)
@@ -426,5 +591,57 @@ mod tests {
         for state in [&loading, &empty, &loaded, &err] {
             let _element = view(state);
         }
+    }
+
+    #[rstest]
+    #[case(ThemeMode::Dark, false)]
+    #[case(ThemeMode::Dark, true)]
+    #[case(ThemeMode::Light, false)]
+    #[case(ThemeMode::Light, true)]
+    fn test_home_renders_three_sections_collapsed_and_expanded(
+        #[case] theme: ThemeMode,
+        #[case] expanded: bool,
+    ) {
+        assert_eq!(unsupported_chevron(false), "▸");
+        assert_eq!(unsupported_chevron(true), "▾");
+
+        let mut state = AppState::initial_state();
+        state.theme = theme;
+        state.unsupported_expanded = expanded;
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_devices(),
+            has_permission_denied: false,
+        };
+        let _element = view(&state);
+    }
+
+    #[test]
+    fn test_home_renders_empty_states_for_editable_and_read_only() {
+        let mut state = AppState::initial_state();
+        state.is_refreshing = false;
+        state.unsupported_expanded = true;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_devices()
+                .into_iter()
+                .filter(|d| d.section() == DeviceSection::Unsupported)
+                .collect(),
+            has_permission_denied: false,
+        };
+        let _element = view(&state);
+    }
+
+    #[test]
+    fn test_home_omits_unsupported_when_zero() {
+        let mut state = AppState::initial_state();
+        state.is_refreshing = false;
+        state.discovery = DiscoveryState::Loaded {
+            devices: sample_devices()
+                .into_iter()
+                .filter(|d| d.section() == DeviceSection::Editable)
+                .collect(),
+            has_permission_denied: false,
+        };
+        let _element = view(&state);
     }
 }
