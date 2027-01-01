@@ -12,25 +12,23 @@ use crate::app::{
     InspectionState, Message,
 };
 use crate::assets::{HardwarePhoto, hardware_image};
-use crate::model::{DeviceCardModel, partition_cards};
 use crate::mouse_detail_model::{
     BatterySeverity, DetailTab, DpiSectionView, DpiStagesView, LightingPreset, LightingSectionView,
     LightingZoneView, MixedLightingFields, MouseDetailModel, MouseHotspot, PollingSectionView,
     ProfileView, button_display_label, button_target_summary, classify_buttons,
     compatible_remap_targets, has_mixed_fields,
 };
-use crate::screens::chrome::{header_bar, horizontal_rule, vertical_rule};
-use crate::screens::home::unsupported_chevron;
+use crate::screens::chrome::{
+    DeviceRailFooter, device_rail, header_bar, horizontal_rule, vertical_rule,
+};
 use crate::theme::{
     Palette, dpi_fill_style, dpi_slider_style, dpi_track_style, error_banner_style, font_display,
     font_mono, font_ui, inspector_container_style, lighting_preview_container_style,
     lighting_zone_badge_style, media_slot_style, option_tile_button_style, permission_banner_style,
-    primary_button_style, rail_container_style, rail_item_style, read_only_tile_style,
-    secondary_button_style, section_card_style, segmented_bar_style, segmented_tab_style,
-    swatch_button_style,
+    primary_button_style, read_only_tile_style, secondary_button_style, section_card_style,
+    segmented_bar_style, segmented_tab_style, swatch_button_style,
 };
 
-const RAIL_WIDTH: f32 = 240.0;
 const INSPECTOR_WIDTH: f32 = 300.0;
 const THUMB_SIZE: f32 = 48.0;
 const CURATED_SWATCHES: [RgbColor; 8] = [
@@ -105,7 +103,15 @@ pub fn view<'a>(
     let top_bar = header_bar(state, model.name.clone(), is_busy, status_label, true);
 
     let body = row![
-        left_rail(state, device_id, &model, palette),
+        device_rail(
+            state,
+            device_id,
+            model.battery.as_ref().map(|b| b.short_label.clone()),
+            Some(DeviceRailFooter {
+                vid_pid: model.device_info.vid_pid.clone(),
+                firmware: model.firmware_footer.clone(),
+            }),
+        ),
         vertical_rule(palette.border),
         center_stage(&model, inspection, edit, is_busy, palette),
         vertical_rule(palette.border),
@@ -170,194 +176,6 @@ fn battery_color(severity: BatterySeverity, palette: Palette) -> Color {
         BatterySeverity::Warn => palette.status_warn,
         BatterySeverity::Err => palette.status_err,
     }
-}
-
-fn left_rail<'a>(
-    state: &'a AppState,
-    active_device_id: &'a str,
-    model: &MouseDetailModel,
-    palette: Palette,
-) -> Element<'a, Message> {
-    let sections = partition_cards(state.discovered_devices());
-    let mut device_list = column![].spacing(6).width(Length::Fill);
-
-    if !sections.editable.is_empty() {
-        device_list = device_list.push(rail_section_label("EDITABLE", palette));
-        for device in &sections.editable {
-            let is_active = device.id == active_device_id;
-            let active_battery = is_active
-                .then(|| model.battery.as_ref().map(|b| b.short_label.clone()))
-                .flatten();
-            device_list =
-                device_list.push(rail_device_item(device, is_active, active_battery, palette));
-        }
-    }
-
-    if !sections.read_only.is_empty() {
-        if !sections.editable.is_empty() {
-            device_list = device_list.push(Space::new().height(8));
-        }
-        device_list = device_list.push(rail_section_label("READ-ONLY", palette));
-        for device in &sections.read_only {
-            let is_active = device.id == active_device_id;
-            let active_battery = is_active
-                .then(|| model.battery.as_ref().map(|b| b.short_label.clone()))
-                .flatten();
-            device_list =
-                device_list.push(rail_device_item(device, is_active, active_battery, palette));
-        }
-    }
-
-    if !sections.unsupported.is_empty() {
-        if !sections.editable.is_empty() || !sections.read_only.is_empty() {
-            device_list = device_list.push(Space::new().height(8));
-        }
-        let header = row![
-            text(unsupported_chevron(state.unsupported_expanded))
-                .font(font_mono(Weight::Medium))
-                .size(10)
-                .color(palette.text_muted),
-            text(format!("UNSUPPORTED ({})", sections.unsupported.len()))
-                .font(font_ui(Weight::Semibold))
-                .size(11)
-                .color(palette.text_muted),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-        device_list = device_list.push(
-            button(header)
-                .width(Length::Fill)
-                .padding(Padding::from([4, 6]))
-                .style(rail_item_style(palette, false))
-                .on_press(Message::ToggleUnsupportedSection),
-        );
-
-        if state.unsupported_expanded {
-            for device in sections.unsupported {
-                let is_active = device.id == active_device_id;
-                let active_battery = is_active
-                    .then(|| model.battery.as_ref().map(|b| b.short_label.clone()))
-                    .flatten();
-                device_list = device_list.push(rail_device_item(
-                    device,
-                    is_active,
-                    active_battery,
-                    palette,
-                ));
-            }
-        }
-    }
-
-    let list_scroll = scrollable(
-        container(device_list)
-            .width(Length::Fill)
-            .padding(Padding::from([12, 12])),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    let mut footer_col = column![].spacing(6).width(Length::Fill);
-
-    let mut id_row = row![
-        text(format!("HID {}", model.device_info.vid_pid))
-            .font(font_mono(Weight::Normal))
-            .size(11)
-            .color(palette.text_muted),
-        Space::new().width(Length::Fill),
-    ]
-    .align_y(Alignment::Center);
-
-    if let Some(fw) = &model.firmware_footer {
-        id_row = id_row.push(
-            text(format!("FW {fw}"))
-                .font(font_mono(Weight::Normal))
-                .size(11)
-                .color(palette.text_muted),
-        );
-    }
-    footer_col = footer_col.push(id_row);
-
-    let footer = container(footer_col)
-        .width(Length::Fill)
-        .padding(Padding::from([12, 14]));
-
-    container(
-        column![list_scroll, horizontal_rule(palette.border), footer]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fixed(RAIL_WIDTH))
-    .height(Length::Fill)
-    .style(rail_container_style(palette))
-    .into()
-}
-
-fn rail_section_label<'a>(label: &'a str, palette: Palette) -> Element<'a, Message> {
-    text(label)
-        .font(font_ui(Weight::Semibold))
-        .size(11)
-        .color(palette.text_muted)
-        .into()
-}
-
-fn rail_device_item<'a>(
-    device: &'a DeviceCardModel,
-    is_active: bool,
-    active_battery: Option<String>,
-    palette: Palette,
-) -> Element<'a, Message> {
-    let meta = match active_battery {
-        Some(bat) => format!("{} · {bat}", device.short_protocol_label()),
-        None => device.short_protocol_label(),
-    };
-
-    let dot_color = if is_active {
-        palette.accent
-    } else if device.is_editable() {
-        palette.text_secondary
-    } else {
-        palette.text_muted
-    };
-
-    let title_color = if is_active {
-        palette.text_primary
-    } else if device.is_editable() {
-        palette.text_secondary
-    } else {
-        palette.text_muted
-    };
-
-    let item_body = row![
-        text("●")
-            .font(font_ui(Weight::Normal))
-            .size(8)
-            .color(dot_color),
-        column![
-            text(device.name.clone())
-                .font(font_ui(Weight::Medium))
-                .size(13)
-                .color(title_color)
-                .wrapping(Wrapping::None),
-            text(meta)
-                .font(font_mono(Weight::Normal))
-                .size(11)
-                .color(palette.text_muted)
-                .wrapping(Wrapping::None),
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    button(item_body)
-        .width(Length::Fill)
-        .padding(Padding::from([8, 10]))
-        .clip(true)
-        .style(rail_item_style(palette, is_active))
-        .on_press(Message::SelectDevice(device.id.clone()))
-        .into()
 }
 
 fn center_stage<'a>(

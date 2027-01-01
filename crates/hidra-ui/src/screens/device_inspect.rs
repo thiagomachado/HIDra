@@ -9,7 +9,7 @@ use hidra_core::capabilities::{
 use hidra_core::model::{DeviceProtocol, DeviceType, ProbeWarning};
 
 use crate::app::{AppState, InspectionState, Message};
-use crate::screens::chrome::header_bar;
+use crate::screens::chrome::{DeviceRailFooter, device_rail, header_bar, vertical_rule};
 use crate::theme::{
     Palette, font_display, font_mono, font_ui, permission_banner_style, primary_button_style,
     section_card_style,
@@ -85,9 +85,49 @@ pub fn view<'a>(
     .width(Length::Fill)
     .height(Length::Fill);
 
+    let (active_battery, footer_info) = match inspection {
+        InspectionState::Loaded(data) => {
+            let bat = data
+                .telemetry
+                .battery
+                .as_ref()
+                .and_then(|b| b.percentage.map(|p| format!("{p}%")));
+            let (vid, pid) = match &data.device {
+                InspectedDevice::Hid(dev) => (dev.vendor_id, dev.product_id),
+                InspectedDevice::NonHid(dev) => (dev.vendor_id, dev.product_id),
+            };
+            let firmware = data
+                .telemetry
+                .firmware
+                .as_ref()
+                .and_then(|fw| fw.components.first())
+                .map(|c| c.version.clone());
+            (
+                bat,
+                Some(DeviceRailFooter {
+                    vid_pid: format!("0x{vid:04x}:0x{pid:04x}"),
+                    firmware,
+                }),
+            )
+        }
+        _ => (
+            None,
+            state.find_device(device_id).map(|card| DeviceRailFooter {
+                vid_pid: card.vid_pid_label(),
+                firmware: None,
+            }),
+        ),
+    };
+
+    let rail = device_rail(state, device_id, active_battery, footer_info);
+
+    let main_row = row![rail, vertical_rule(palette.border), scroll]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
     column![
         header_bar(state, title, is_loading, "Inspecting…", true),
-        scroll
+        main_row
     ]
     .width(Length::Fill)
     .height(Length::Fill)
