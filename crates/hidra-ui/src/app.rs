@@ -1879,7 +1879,11 @@ impl AppState {
                 edit,
                 ..
             } => crate::screens::mouse_detail::view(self, device_id, inspection, edit),
-            ActiveScreen::DeviceInspect { .. } => crate::screens::home::view(self),
+            ActiveScreen::DeviceInspect {
+                device_id,
+                inspection,
+                ..
+            } => crate::screens::device_inspect::view(self, device_id, inspection),
         }
     }
 
