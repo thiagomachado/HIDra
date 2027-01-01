@@ -12,7 +12,7 @@ use crate::app::{
     InspectionState, Message,
 };
 use crate::assets::{HardwarePhoto, hardware_image};
-use crate::model::DeviceCardModel;
+use crate::model::{DeviceCardModel, partition_cards};
 use crate::mouse_detail_model::{
     BatterySeverity, DetailTab, DpiSectionView, DpiStagesView, LightingPreset, LightingSectionView,
     LightingZoneView, MixedLightingFields, MouseDetailModel, MouseHotspot, PollingSectionView,
@@ -20,6 +20,7 @@ use crate::mouse_detail_model::{
     compatible_remap_targets, has_mixed_fields,
 };
 use crate::screens::chrome::{header_bar, horizontal_rule, vertical_rule};
+use crate::screens::home::unsupported_chevron;
 use crate::theme::{
     Palette, dpi_fill_style, dpi_slider_style, dpi_track_style, error_banner_style, font_display,
     font_mono, font_ui, inspector_container_style, lighting_preview_container_style,
@@ -177,24 +178,75 @@ fn left_rail<'a>(
     model: &MouseDetailModel,
     palette: Palette,
 ) -> Element<'a, Message> {
-    let mut device_list = column![
-        text("CONNECTED DEVICES")
-            .font(font_ui(Weight::Semibold))
-            .size(11)
-            .color(palette.text_muted),
-    ]
-    .spacing(6)
-    .width(Length::Fill);
+    let sections = partition_cards(state.discovered_devices());
+    let mut device_list = column![].spacing(6).width(Length::Fill);
 
-    for device in state.discovered_devices() {
-        let is_active = device.id == active_device_id;
-        let active_battery = if is_active {
-            model.battery.as_ref().map(|b| b.short_label.clone())
-        } else {
-            None
-        };
-        device_list =
-            device_list.push(rail_device_item(device, is_active, active_battery, palette));
+    if !sections.editable.is_empty() {
+        device_list = device_list.push(rail_section_label("EDITABLE", palette));
+        for device in &sections.editable {
+            let is_active = device.id == active_device_id;
+            let active_battery = is_active
+                .then(|| model.battery.as_ref().map(|b| b.short_label.clone()))
+                .flatten();
+            device_list =
+                device_list.push(rail_device_item(device, is_active, active_battery, palette));
+        }
+    }
+
+    if !sections.read_only.is_empty() {
+        if !sections.editable.is_empty() {
+            device_list = device_list.push(Space::new().height(8));
+        }
+        device_list = device_list.push(rail_section_label("READ-ONLY", palette));
+        for device in &sections.read_only {
+            let is_active = device.id == active_device_id;
+            let active_battery = is_active
+                .then(|| model.battery.as_ref().map(|b| b.short_label.clone()))
+                .flatten();
+            device_list =
+                device_list.push(rail_device_item(device, is_active, active_battery, palette));
+        }
+    }
+
+    if !sections.unsupported.is_empty() {
+        if !sections.editable.is_empty() || !sections.read_only.is_empty() {
+            device_list = device_list.push(Space::new().height(8));
+        }
+        let header = row![
+            text(unsupported_chevron(state.unsupported_expanded))
+                .font(font_mono(Weight::Medium))
+                .size(10)
+                .color(palette.text_muted),
+            text(format!("UNSUPPORTED ({})", sections.unsupported.len()))
+                .font(font_ui(Weight::Semibold))
+                .size(11)
+                .color(palette.text_muted),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        device_list = device_list.push(
+            button(header)
+                .width(Length::Fill)
+                .padding(Padding::from([4, 6]))
+                .style(rail_item_style(palette, false))
+                .on_press(Message::ToggleUnsupportedSection),
+        );
+
+        if state.unsupported_expanded {
+            for device in sections.unsupported {
+                let is_active = device.id == active_device_id;
+                let active_battery = is_active
+                    .then(|| model.battery.as_ref().map(|b| b.short_label.clone()))
+                    .flatten();
+                device_list = device_list.push(rail_device_item(
+                    device,
+                    is_active,
+                    active_battery,
+                    palette,
+                ));
+            }
+        }
     }
 
     let list_scroll = scrollable(
@@ -241,6 +293,14 @@ fn left_rail<'a>(
     .into()
 }
 
+fn rail_section_label<'a>(label: &'a str, palette: Palette) -> Element<'a, Message> {
+    text(label)
+        .font(font_ui(Weight::Semibold))
+        .size(11)
+        .color(palette.text_muted)
+        .into()
+}
+
 fn rail_device_item<'a>(
     device: &'a DeviceCardModel,
     is_active: bool,
@@ -254,7 +314,7 @@ fn rail_device_item<'a>(
 
     let dot_color = if is_active {
         palette.accent
-    } else if device.is_mouse() {
+    } else if device.is_editable() {
         palette.text_secondary
     } else {
         palette.text_muted
@@ -262,7 +322,7 @@ fn rail_device_item<'a>(
 
     let title_color = if is_active {
         palette.text_primary
-    } else if device.is_mouse() {
+    } else if device.is_editable() {
         palette.text_secondary
     } else {
         palette.text_muted
@@ -291,15 +351,12 @@ fn rail_device_item<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let on_press =
-        (device.is_mouse() || is_active).then(|| Message::SelectDevice(device.id.clone()));
-
     button(item_body)
         .width(Length::Fill)
         .padding(Padding::from([8, 10]))
         .clip(true)
         .style(rail_item_style(palette, is_active))
-        .on_press_maybe(on_press)
+        .on_press(Message::SelectDevice(device.id.clone()))
         .into()
 }
 
