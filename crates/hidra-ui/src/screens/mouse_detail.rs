@@ -3237,6 +3237,7 @@ mod tests {
                 slot: Some(1),
                 path: "/dev/hidraw0".to_owned(),
                 warning: None,
+                configurable: false,
             }),
             capabilities: vec![
                 DeviceCapability::Battery,
@@ -3305,6 +3306,7 @@ mod tests {
                 slot: None,
                 path: "/dev/hidraw1".to_owned(),
                 warning: None,
+                configurable: false,
             }),
             capabilities: vec![],
             telemetry: DeviceTelemetry::default(),

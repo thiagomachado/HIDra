@@ -333,6 +333,7 @@ fn supports_custom_vendor_driver_and_falls_back_when_probe_returns_none() {
                 slot: Some(1),
                 path: group.interfaces[0].path.clone(),
                 warning: None,
+                configurable: false,
             }])
         }
     }

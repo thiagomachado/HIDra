@@ -222,6 +222,7 @@ fn inspect_maps_open_permission_denied_to_warning_without_failing() {
         slot: Some(1),
         path: "/dev/hidraw2".into(),
         warning: None,
+        configurable: false,
     };
     let backend = StubHidBackend {
         interfaces: Vec::new(),
@@ -265,6 +266,7 @@ fn inspect_opens_device_path_and_forwards_slot_or_direct_index() {
         slot: None,
         path: "/dev/hidraw7".into(),
         warning: None,
+        configurable: false,
     };
 
     let backend = RecordingBackend::ok(vec![
@@ -341,6 +343,7 @@ fn write_hooks_open_device_path_once_forward_slot_and_propagate_open_errors() {
         slot: None,
         path: "/dev/hidraw9".into(),
         warning: None,
+        configurable: false,
     };
     let snapshot = DeviceSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,

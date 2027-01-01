@@ -324,6 +324,7 @@ mod tests {
             slot: None,
             path: "/dev/hidraw0".to_string(),
             warning: None,
+            configurable: false,
         }
     }
 

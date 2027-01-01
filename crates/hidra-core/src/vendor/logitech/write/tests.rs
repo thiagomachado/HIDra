@@ -36,6 +36,7 @@ fn sample_device() -> HidDevice {
         slot: Some(1),
         path: "/dev/hidraw2".into(),
         warning: None,
+        configurable: false,
     }
 }
 

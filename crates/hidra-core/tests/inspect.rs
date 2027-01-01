@@ -251,6 +251,7 @@ fn serializes_device_inspection_with_expected_json_shape() {
             slot: Some(1),
             path: "/dev/hidraw2".into(),
             warning: None,
+            configurable: false,
         }),
         capabilities: vec![
             DeviceCapability::Battery,
@@ -617,6 +618,7 @@ fn handles_declining_vendor_driver_whitespace_bcd_and_discovery_errors() {
                 slot: None,
                 path: "/dev/hidraw9".into(),
                 warning: Some(ProbeWarning::ProbeTimeout),
+                configurable: false,
             }])
         }
     }

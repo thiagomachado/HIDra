@@ -31,6 +31,7 @@ fn permission_denied_hid_device() -> HidDevice {
         slot: None,
         path: "/dev/hidraw4".into(),
         warning: Some(ProbeWarning::PermissionDenied),
+        configurable: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn vendor_without_version_hid_device() -> HidDevice {
         slot: None,
         path: "/dev/hidraw7".into(),
         warning: None,
+        configurable: false,
     }
 }
 
@@ -257,6 +259,7 @@ fn formats_full_hid_inspection_text_and_json() {
             slot: Some(1),
             path: "/dev/hidraw2".into(),
             warning: None,
+            configurable: false,
         }),
         capabilities: vec![
             DeviceCapability::Battery,
@@ -353,6 +356,7 @@ fn formats_empty_capabilities_preset_dpi_non_hid_and_permission_denied_warning()
             slot: Some(0xFF),
             path: "/dev/hidraw10".into(),
             warning: Some(ProbeWarning::PermissionDenied),
+            configurable: false,
         }),
         capabilities: vec![],
         telemetry: DeviceTelemetry::default(),
@@ -383,6 +387,7 @@ fn formats_empty_capabilities_preset_dpi_non_hid_and_permission_denied_warning()
             slot: Some(1),
             path: "/dev/hidraw1".into(),
             warning: None,
+            configurable: false,
         }),
         capabilities: vec![DeviceCapability::Dpi {
             min: Some(400),

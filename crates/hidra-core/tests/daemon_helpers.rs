@@ -68,6 +68,7 @@ impl VendorDriver for MockLogitechMouseDriver {
             slot: None,
             path: "/dev/hidraw0".to_string(),
             warning: None,
+            configurable: false,
         }])
     }
 
@@ -181,6 +182,7 @@ fn test_discovery_and_inspection_json_round_trip() {
         slot: Some(1),
         path: "/dev/hidraw0".to_string(),
         warning: Some(ProbeWarning::ProtocolError("minor".to_string())),
+        configurable: false,
     };
     let non_hid_device = NonHidDevice {
         id: "045e:028e@usb-2".to_string(),

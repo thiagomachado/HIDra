@@ -40,6 +40,11 @@ pub trait VendorDriver: Send + Sync {
     /// Returns `true` if this driver can handle the given physical device group.
     fn supports(&self, group: &PhysicalDeviceGroup) -> bool;
 
+    /// Returns `true` if this driver supports writing configuration changes to `device`.
+    fn supports_configuration(&self, _device: &HidDevice) -> bool {
+        false
+    }
+
     /// Returns a canonical vendor name for a known USB Vendor ID, if recognized by this driver.
     fn vendor_name(&self, _vendor_id: u16) -> Option<&'static str> {
         None
@@ -166,6 +171,17 @@ impl VendorRegistry {
     /// Appends a vendor driver to the registry.
     pub fn register(&mut self, driver: Box<dyn VendorDriver>) {
         self.drivers.push(driver);
+    }
+
+    /// Returns `true` if any supporting driver reports that `device` is configurable.
+    pub fn supports_configuration(
+        &self,
+        device: &HidDevice,
+        group: &PhysicalDeviceGroup,
+    ) -> bool {
+        self.drivers
+            .iter()
+            .any(|driver| driver.supports(group) && driver.supports_configuration(device))
     }
 
     /// Resolves a canonical vendor name from registered drivers for the given USB Vendor ID.

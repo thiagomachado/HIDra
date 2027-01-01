@@ -141,6 +141,7 @@ fn restore_hid_from_entry(
             slot: entry.slot,
             path: template.device.path.clone(),
             warning,
+            configurable: false,
         },
         group: template.group.clone(),
     }
@@ -473,6 +474,7 @@ mod tests {
                 slot,
                 path: "/dev/hidraw0".to_string(),
                 warning,
+                configurable: false,
             },
             group: group(physical_key, vid, pid),
         }

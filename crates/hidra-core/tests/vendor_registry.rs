@@ -138,6 +138,7 @@ fn registry_inspect_delegates_to_first_supporting_driver_returning_some() {
         slot: None,
         path: "/dev/hidraw0".into(),
         warning: None,
+        configurable: false,
     };
 
     assert!(
@@ -286,6 +287,7 @@ fn registry_write_hooks_return_unsupported_by_default_and_delegate_to_supporting
         slot: None,
         path: "/dev/hidraw0".into(),
         warning: None,
+        configurable: false,
     };
     let sample_snapshot = DeviceSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,

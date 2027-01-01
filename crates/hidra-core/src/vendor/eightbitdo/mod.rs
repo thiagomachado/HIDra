@@ -74,6 +74,7 @@ fn fallback_device(
         slot: None,
         path,
         warning: Some(warning),
+        configurable: false,
     }
 }
 
@@ -152,6 +153,7 @@ impl VendorDriver for EightBitDoDriver {
                     slot: None,
                     path,
                     warning: None,
+                    configurable: false,
                 }])
             }
             Ok(None) => Some(vec![fallback_device(

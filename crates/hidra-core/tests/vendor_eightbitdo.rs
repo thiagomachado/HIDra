@@ -589,6 +589,7 @@ fn inspect_seeds_firmware_from_protocol_and_reports_open_permission_denied() {
         slot: None,
         path: "/dev/hidraw1".into(),
         warning: None,
+        configurable: false,
     };
 
     let details = driver
