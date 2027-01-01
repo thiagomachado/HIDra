@@ -20,7 +20,8 @@ const fn make_font(name: &'static str, weight: Weight) -> Font {
 }
 
 /// Active theme variant for the Minimalismo Abissal visual system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     #[default]
     Dark,
