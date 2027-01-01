@@ -63,8 +63,13 @@ pub fn load_preferences(path: &Path) -> UiPreferences {
 
 /// Writes UI preferences atomically to `path`, creating missing parent directories.
 pub fn save_preferences(path: &Path, prefs: &UiPreferences) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
 
     let payload = serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)?;
     let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -209,5 +214,27 @@ mod tests {
         assert!(!entries.iter().any(|name| name.starts_with(".tmp-")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_preferences_handles_bare_filename_parent() {
+        let dir = temp_dir("bare-filename");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let original_cwd = std::env::current_dir().expect("get cwd");
+        let result = std::panic::catch_unwind(|| {
+            std::env::set_current_dir(&dir).expect("set cwd");
+            save_preferences(
+                Path::new("ui-preferences.json"),
+                &UiPreferences {
+                    schema_version: UI_PREFERENCES_SCHEMA_VERSION,
+                    theme: ThemeMode::Light,
+                },
+            )
+            .expect("save bare filename");
+            assert_eq!(load_preferences(Path::new("ui-preferences.json")).theme, ThemeMode::Light);
+        });
+        let _ = std::env::set_current_dir(original_cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+        result.expect("bare filename test panicked");
     }
 }

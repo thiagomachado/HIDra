@@ -65,16 +65,16 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 let sections = partition_cards(devices);
 
                 body = body.push(device_section_block(
-                    "Editáveis",
-                    "Nenhum dispositivo editável conectado.",
+                    "Editable",
+                    "No editable devices connected.",
                     &sections.editable,
                     state.window_width,
                     dark,
                     palette,
                 ));
                 body = body.push(device_section_block(
-                    "Somente leitura",
-                    "Nenhum dispositivo somente leitura conectado.",
+                    "Read-only",
+                    "No read-only devices connected.",
                     &sections.read_only,
                     state.window_width,
                     dark,
@@ -299,7 +299,7 @@ fn unsupported_section<'a>(
             .font(font_mono(Weight::Medium))
             .size(13)
             .color(palette.text_secondary),
-        text("Dispositivos não suportados")
+        text("Unsupported devices")
             .font(font_display(Weight::Semibold))
             .size(15)
             .color(palette.text_primary),
@@ -398,9 +398,9 @@ fn device_card(card: &DeviceCardModel, dark: bool, palette: Palette) -> Element<
         });
 
     let (badge_label, badge_color) = match card.section() {
-        DeviceSection::Editable => ("Editável", palette.accent),
+        DeviceSection::Editable => ("Editable", palette.accent),
         DeviceSection::ReadOnly | DeviceSection::Unsupported => {
-            ("Somente leitura", palette.text_secondary)
+            ("Read-only", palette.text_secondary)
         }
     };
 

@@ -270,6 +270,9 @@ impl AppState {
             ActiveScreen::MouseDetail {
                 inspection: InspectionState::Loading,
                 ..
+            } | ActiveScreen::DeviceInspect {
+                inspection: InspectionState::Loading,
+                ..
             }
         )
     }
@@ -1841,7 +1844,7 @@ impl AppState {
             } = &self.screen
         {
             return iced::Task::perform(
-                run_inspection(device_id.clone(), *request_id),
+                run_inspection(device_id.clone(), *request_id, true),
                 std::convert::identity,
             );
         }
@@ -1855,14 +1858,19 @@ impl AppState {
                     request_id,
                     inspection: InspectionState::Loading,
                     ..
+                } => {
+                    return iced::Task::perform(
+                        run_inspection(device_id.clone(), *request_id, true),
+                        std::convert::identity,
+                    );
                 }
-                | ActiveScreen::DeviceInspect {
+                ActiveScreen::DeviceInspect {
                     device_id,
                     request_id,
                     inspection: InspectionState::Loading,
                 } => {
                     return iced::Task::perform(
-                        run_inspection(device_id.clone(), *request_id),
+                        run_inspection(device_id.clone(), *request_id, false),
                         std::convert::identity,
                     );
                 }
@@ -2339,12 +2347,14 @@ fn restore_saved_lighting_once(
     }
 }
 
-async fn run_inspection(device_id: String, request_id: u64) -> Message {
+async fn run_inspection(device_id: String, request_id: u64, restore_lighting: bool) -> Message {
     let target = device_id.clone();
     let result = match tokio::task::spawn_blocking(move || {
         let service = hidra_ipc::resolve_service(false).map_err(|err| err.to_string())?;
         let mut inspection = inspect_via_service(service.as_ref(), &target)?;
-        restore_saved_lighting_once(service.as_ref(), &target, &mut inspection);
+        if restore_lighting {
+            restore_saved_lighting_once(service.as_ref(), &target, &mut inspection);
+        }
         Ok(Box::new(inspection))
     })
     .await
@@ -2741,6 +2751,7 @@ mod tests {
         })));
 
         assert!(state.apply_message(Message::SelectDevice("k1".to_owned())));
+        assert!(state.is_inspecting());
         let ActiveScreen::DeviceInspect { request_id, .. } = state.screen else {
             panic!("expected DeviceInspect");
         };
@@ -2787,6 +2798,7 @@ mod tests {
             non_hid: vec![],
         })));
         assert!(state.apply_message(Message::SelectDevice("k1".to_owned())));
+        assert!(state.is_inspecting());
         let ActiveScreen::DeviceInspect {
             request_id: req1, ..
         } = state.screen

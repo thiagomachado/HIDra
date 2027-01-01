@@ -3,8 +3,8 @@ use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use hidra_core::capabilities::{
-    BatteryChargeState, DeviceCapability, DeviceInspection, FirmwareEntityType, InspectedDevice,
-    ProfileMode,
+    BatteryChargeState, BatteryLevel, DeviceCapability, DeviceInspection, FirmwareEntityType,
+    InspectedDevice, ProfileMode,
 };
 use hidra_core::model::{DeviceProtocol, DeviceType, ProbeWarning};
 
@@ -138,31 +138,31 @@ fn identification_card<'a>(device: &'a InspectedDevice, palette: Palette) -> Ele
 
     let mut rows = column![
         row![
-            text("Identificação")
+            text("Identification")
                 .font(font_display(Weight::Semibold))
                 .size(16)
                 .color(palette.text_primary)
                 .width(Length::Fill),
-            text("Somente leitura")
+            text("Read-only")
                 .font(font_ui(Weight::Medium))
                 .size(11)
                 .color(palette.text_secondary),
         ]
         .align_y(Alignment::Center),
-        detail_row("Modelo", model.to_owned(), false, palette),
-        detail_row("Fabricante", manufacturer.to_owned(), false, palette),
-        detail_row("Categoria", format_device_type(device_type), false, palette),
+        detail_row("Model", model.to_owned(), false, palette),
+        detail_row("Manufacturer", manufacturer.to_owned(), false, palette),
+        detail_row("Category", format_device_type(device_type), false, palette),
         detail_row("VID:PID", format!("0x{vid:04x}:0x{pid:04x}"), true, palette),
-        detail_row("Protocolo", format_protocol(protocol), false, palette),
+        detail_row("Protocol", format_protocol(protocol), false, palette),
     ]
     .spacing(10)
     .width(Length::Fill);
 
-    if let Some(slot) = slot {
+    if let Some(slot) = slot.filter(|&s| s != 0xFF) {
         rows = rows.push(detail_row("Slot", slot.to_string(), true, palette));
     }
 
-    rows = rows.push(detail_row("Caminho", path.to_owned(), true, palette));
+    rows = rows.push(detail_row("Path", path.to_owned(), true, palette));
 
     container(rows)
         .width(Length::Fill)
@@ -186,7 +186,7 @@ fn capabilities_card<'a>(
 
     if capabilities.is_empty() {
         rows = rows.push(
-            text("Nenhuma capability reportada")
+            text("No capabilities reported")
                 .font(font_ui(Weight::Normal))
                 .size(13)
                 .color(palette.text_secondary),
@@ -195,8 +195,8 @@ fn capabilities_card<'a>(
         for cap in capabilities {
             rows = rows.push(
                 text(format_capability(cap))
-                    .font(font_mono(Weight::Normal))
-                    .size(12)
+                    .font(font_ui(Weight::Normal))
+                    .size(13)
                     .color(palette.text_primary),
             );
         }
@@ -212,7 +212,7 @@ fn capabilities_card<'a>(
 fn has_any_telemetry(data: &DeviceInspection) -> bool {
     let t = &data.telemetry;
     t.battery.is_some()
-        || t.firmware.is_some()
+        || t.firmware.as_ref().is_some_and(|fw| !fw.components.is_empty())
         || t.dpi.is_some()
         || t.polling_rate_hz.is_some()
         || t.profile.is_some()
@@ -221,7 +221,7 @@ fn has_any_telemetry(data: &DeviceInspection) -> bool {
 fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'a, Message> {
     let t = &data.telemetry;
     let mut rows = column![
-        text("Telemetria")
+        text("Telemetry")
             .font(font_display(Weight::Semibold))
             .size(16)
             .color(palette.text_primary),
@@ -230,15 +230,25 @@ fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'
     .width(Length::Fill);
 
     if let Some(battery) = &t.battery {
-        let pct = battery
-            .percentage
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "N/A".to_owned());
-        let state = format_charge_state(battery.charging_state);
-        rows = rows.push(detail_row("Bateria", format!("{pct} ({state})"), true, palette));
+        let mut parts = Vec::new();
+        if let Some(pct) = battery.percentage {
+            parts.push(format!("{pct}%"));
+        }
+        if let Some(level) = battery.level {
+            parts.push(format_battery_level(level).to_owned());
+        }
+        let charge = format_charge_state(battery.charging_state);
+        let value = if parts.is_empty() {
+            charge.to_owned()
+        } else {
+            format!("{} ({charge})", parts.join(" · "))
+        };
+        rows = rows.push(detail_row("Battery", value, false, palette));
     }
 
-    if let Some(fw) = &t.firmware {
+    if let Some(fw) = &t.firmware
+        && !fw.components.is_empty()
+    {
         let summary = fw
             .components
             .iter()
@@ -256,10 +266,10 @@ fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'
 
     if let Some(dpi) = &t.dpi {
         let value = match dpi.default {
-            Some(default) => format!("{} DPI (padrão: {default})", dpi.current),
+            Some(default) => format!("{} DPI (default: {default})", dpi.current),
             None => format!("{} DPI", dpi.current),
         };
-        rows = rows.push(detail_row("DPI", value, true, palette));
+        rows = rows.push(detail_row("DPI", value, false, palette));
     }
 
     if let Some(hz) = t.polling_rate_hz {
@@ -270,13 +280,17 @@ fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'
         let mode = match profile.mode {
             Some(ProfileMode::Onboard) => "Onboard",
             Some(ProfileMode::Host) => "Host",
-            Some(ProfileMode::Unknown(_)) | None => "Desconhecido",
+            Some(ProfileMode::Unknown(_)) | None => "Unknown",
         };
         let slot = profile
             .active_slot
             .map(|s| format!("slot {s}"))
-            .unwrap_or_else(|| "sem slot".to_owned());
-        rows = rows.push(detail_row("Perfil", format!("{mode} ({slot})"), false, palette));
+            .unwrap_or_else(|| "no slot".to_owned());
+        let value = match profile.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(name) => format!("{name} — {mode} ({slot})"),
+            None => format!("{mode} ({slot})"),
+        };
+        rows = rows.push(detail_row("Profile", value, false, palette));
     }
 
     container(rows)
@@ -288,7 +302,7 @@ fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'
 
 fn warnings_card<'a>(warnings: &'a [ProbeWarning], palette: Palette) -> Element<'a, Message> {
     let mut rows = column![
-        text("Avisos")
+        text("Warnings")
             .font(font_display(Weight::Semibold))
             .size(16)
             .color(palette.status_warn),
@@ -358,8 +372,28 @@ fn device_display_name(device: &InspectedDevice) -> String {
 
 fn format_device_type(device_type: Option<DeviceType>) -> String {
     match device_type {
-        Some(dt) => format!("{dt:?}"),
-        None => "Sem categoria".to_owned(),
+        Some(DeviceType::Keyboard) => "Keyboard".to_owned(),
+        Some(DeviceType::RemoteControl) => "Remote Control".to_owned(),
+        Some(DeviceType::Numpad) => "Numpad".to_owned(),
+        Some(DeviceType::Mouse) => "Mouse".to_owned(),
+        Some(DeviceType::Touchpad) => "Touchpad".to_owned(),
+        Some(DeviceType::Trackball) => "Trackball".to_owned(),
+        Some(DeviceType::Presenter) => "Presenter".to_owned(),
+        Some(DeviceType::Receiver) => "Receiver".to_owned(),
+        Some(DeviceType::Headset) => "Headset".to_owned(),
+        Some(DeviceType::Webcam) => "Webcam".to_owned(),
+        Some(DeviceType::SteeringWheel) => "Steering Wheel".to_owned(),
+        Some(DeviceType::Joystick) => "Joystick".to_owned(),
+        Some(DeviceType::Gamepad) => "Gamepad".to_owned(),
+        Some(DeviceType::Dock) => "Dock".to_owned(),
+        Some(DeviceType::Speaker) => "Speaker".to_owned(),
+        Some(DeviceType::Microphone) => "Microphone".to_owned(),
+        Some(DeviceType::IlluminationLight) => "Illumination Light".to_owned(),
+        Some(DeviceType::ProgrammableController) => "Programmable Controller".to_owned(),
+        Some(DeviceType::CarSimPedals) => "Car Sim Pedals".to_owned(),
+        Some(DeviceType::Adapter) => "Adapter".to_owned(),
+        Some(DeviceType::Unknown(code)) => format!("Unknown (0x{code:02X})"),
+        None => "Uncategorized".to_owned(),
     }
 }
 
@@ -381,27 +415,55 @@ fn format_protocol(protocol: &DeviceProtocol) -> String {
 
 fn format_capability(cap: &DeviceCapability) -> String {
     match cap {
+        DeviceCapability::Battery => "Battery".to_owned(),
+        DeviceCapability::Firmware => "Firmware".to_owned(),
+        DeviceCapability::Dpi {
+            min, max, step, ..
+        } => match (min, max, step) {
+            (Some(lo), Some(hi), Some(st)) => format!("DPI ({lo}–{hi}, step {st})"),
+            (Some(lo), Some(hi), None) => format!("DPI ({lo}–{hi})"),
+            _ => "DPI".to_owned(),
+        },
         DeviceCapability::PollingRate { supported_hz } => {
             let hz = supported_hz
                 .iter()
                 .map(|h| format!("{h} Hz"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("PollingRate [{hz}]")
+            format!("Polling Rate ({hz})")
         }
-        other => format!("{other:?}"),
+        DeviceCapability::OnboardProfiles {
+            slot_count: Some(count),
+        } => format!("Onboard Profiles ({count} slots)"),
+        DeviceCapability::OnboardProfiles { slot_count: None } => "Onboard Profiles".to_owned(),
+        DeviceCapability::ButtonMapping => "Button Mapping".to_owned(),
+        DeviceCapability::Lighting => "Lighting".to_owned(),
+        DeviceCapability::StickConfig => "Stick Configuration".to_owned(),
+        DeviceCapability::TriggerConfig => "Trigger Configuration".to_owned(),
+        DeviceCapability::RumbleConfig => "Rumble Configuration".to_owned(),
+        DeviceCapability::GyroConfig => "Gyro Configuration".to_owned(),
+        DeviceCapability::Macros => "Macros".to_owned(),
+    }
+}
+
+fn format_battery_level(level: BatteryLevel) -> &'static str {
+    match level {
+        BatteryLevel::Critical => "critical",
+        BatteryLevel::Low => "low",
+        BatteryLevel::Good => "good",
+        BatteryLevel::Full => "full",
     }
 }
 
 fn format_charge_state(state: BatteryChargeState) -> &'static str {
     match state {
-        BatteryChargeState::Discharging => "descarregando",
-        BatteryChargeState::Charging => "carregando",
-        BatteryChargeState::SlowCharging => "carga lenta",
-        BatteryChargeState::Full => "cheia",
-        BatteryChargeState::AlmostFull => "quase cheia",
-        BatteryChargeState::Error => "erro",
-        BatteryChargeState::Unknown(_) => "desconhecido",
+        BatteryChargeState::Discharging => "discharging",
+        BatteryChargeState::Charging => "charging",
+        BatteryChargeState::SlowCharging => "slow charging",
+        BatteryChargeState::Full => "full",
+        BatteryChargeState::AlmostFull => "almost full",
+        BatteryChargeState::Error => "error",
+        BatteryChargeState::Unknown(_) => "unknown",
     }
 }
 
@@ -411,19 +473,19 @@ fn format_firmware_entity(entity: FirmwareEntityType) -> &'static str {
         FirmwareEntityType::Bootloader => "Bootloader",
         FirmwareEntityType::Hardware => "Hardware",
         FirmwareEntityType::Touchpad => "Touchpad",
-        FirmwareEntityType::OpticalSensor => "OpticalSensor",
+        FirmwareEntityType::OpticalSensor => "Optical Sensor",
         FirmwareEntityType::SoftDevice => "SoftDevice",
-        FirmwareEntityType::RfCompanion => "RfCompanion",
+        FirmwareEntityType::RfCompanion => "RF Companion",
         FirmwareEntityType::Other(_) => "Other",
     }
 }
 
 fn format_warning(warning: &ProbeWarning) -> String {
     match warning {
-        ProbeWarning::PermissionDenied => "Permissão negada ao acessar o dispositivo.".to_owned(),
-        ProbeWarning::NoRespondingDevices => "Nenhum dispositivo respondeu ao probe.".to_owned(),
-        ProbeWarning::ProbeTimeout => "Tempo limite excedido durante o probe.".to_owned(),
-        ProbeWarning::ProtocolError(msg) => format!("Erro de protocolo: {msg}"),
+        ProbeWarning::PermissionDenied => "Permission denied accessing the device.".to_owned(),
+        ProbeWarning::NoRespondingDevices => "No responding devices during probe.".to_owned(),
+        ProbeWarning::ProbeTimeout => "Timed out during probe.".to_owned(),
+        ProbeWarning::ProtocolError(msg) => format!("Protocol error: {msg}"),
     }
 }
 
