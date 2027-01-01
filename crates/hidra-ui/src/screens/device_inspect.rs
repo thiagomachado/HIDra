@@ -252,7 +252,9 @@ fn capabilities_card<'a>(
 fn has_any_telemetry(data: &DeviceInspection) -> bool {
     let t = &data.telemetry;
     t.battery.is_some()
-        || t.firmware.as_ref().is_some_and(|fw| !fw.components.is_empty())
+        || t.firmware
+            .as_ref()
+            .is_some_and(|fw| !fw.components.is_empty())
         || t.dpi.is_some()
         || t.polling_rate_hz.is_some()
         || t.profile.is_some()
@@ -313,7 +315,12 @@ fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'
     }
 
     if let Some(hz) = t.polling_rate_hz {
-        rows = rows.push(detail_row("Polling Rate", format!("{hz} Hz"), true, palette));
+        rows = rows.push(detail_row(
+            "Polling Rate",
+            format!("{hz} Hz"),
+            true,
+            palette,
+        ));
     }
 
     if let Some(profile) = &t.profile {
@@ -326,7 +333,12 @@ fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'
             .active_slot
             .map(|s| format!("slot {s}"))
             .unwrap_or_else(|| "no slot".to_owned());
-        let value = match profile.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        let value = match profile
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
             Some(name) => format!("{name} — {mode} ({slot})"),
             None => format!("{mode} ({slot})"),
         };
@@ -457,9 +469,7 @@ fn format_capability(cap: &DeviceCapability) -> String {
     match cap {
         DeviceCapability::Battery => "Battery".to_owned(),
         DeviceCapability::Firmware => "Firmware".to_owned(),
-        DeviceCapability::Dpi {
-            min, max, step, ..
-        } => match (min, max, step) {
+        DeviceCapability::Dpi { min, max, step, .. } => match (min, max, step) {
             (Some(lo), Some(hi), Some(st)) => format!("DPI ({lo}–{hi}, step {st})"),
             (Some(lo), Some(hi), None) => format!("DPI ({lo}–{hi})"),
             _ => "DPI".to_owned(),

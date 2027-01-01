@@ -183,11 +183,15 @@ mod tests {
         );
         assert_eq!(
             resolve_preferences_path(Some(OsStr::new("")), Some(OsStr::new("/home/user"))),
-            Some(PathBuf::from("/home/user/.config/hidra/ui-preferences.json"))
+            Some(PathBuf::from(
+                "/home/user/.config/hidra/ui-preferences.json"
+            ))
         );
         assert_eq!(
             resolve_preferences_path(None, Some(OsStr::new("/home/user"))),
-            Some(PathBuf::from("/home/user/.config/hidra/ui-preferences.json"))
+            Some(PathBuf::from(
+                "/home/user/.config/hidra/ui-preferences.json"
+            ))
         );
         assert_eq!(resolve_preferences_path(None, None), None);
     }
@@ -231,7 +235,10 @@ mod tests {
                 },
             )
             .expect("save bare filename");
-            assert_eq!(load_preferences(Path::new("ui-preferences.json")).theme, ThemeMode::Light);
+            assert_eq!(
+                load_preferences(Path::new("ui-preferences.json")).theme,
+                ThemeMode::Light
+            );
         });
         let _ = std::env::set_current_dir(original_cwd);
         let _ = std::fs::remove_dir_all(&dir);
