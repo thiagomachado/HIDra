@@ -3,6 +3,7 @@ mod assets;
 mod desktop;
 mod model;
 mod mouse_detail_model;
+mod preferences;
 mod screens;
 mod theme;
 

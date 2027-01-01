@@ -1587,6 +1587,8 @@ dependencies = [
  "hidra-ipc",
  "iced",
  "rstest",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
