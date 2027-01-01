@@ -72,6 +72,7 @@ fn fallback_device(
         slot: None,
         path,
         warning: Some(warning),
+        configurable: false,
     }
 }
 
@@ -81,6 +82,11 @@ pub struct LogitechDriver;
 impl VendorDriver for LogitechDriver {
     fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
         select_hidpp_interface(group.vendor_id, &group.interfaces).is_some()
+    }
+
+    fn supports_configuration(&self, device: &HidDevice) -> bool {
+        matches!(device.protocol, DeviceProtocol::Vendor { .. })
+            && device.device_type == Some(crate::model::DeviceType::Mouse)
     }
 
     fn vendor_name(&self, vendor_id: u16) -> Option<&'static str> {
@@ -141,6 +147,7 @@ impl VendorDriver for LogitechDriver {
                             slot: Some(info.slot),
                             path: hidpp_path.clone(),
                             warning: None,
+                            configurable: false,
                         }
                     })
                     .collect();
@@ -263,5 +270,67 @@ impl VendorDriver for LogitechDriver {
             device_index,
             &device.id,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::DeviceType;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case(
+        DeviceProtocol::Vendor {
+            name: "HID++".to_owned(),
+            version: Some("HID++ 4.5".to_owned()),
+        },
+        Some(DeviceType::Mouse),
+        true
+    )]
+    #[case(
+        DeviceProtocol::Vendor {
+            name: "HID++".to_owned(),
+            version: Some("HID++ 4.5".to_owned()),
+        },
+        Some(DeviceType::Keyboard),
+        false
+    )]
+    #[case(
+        DeviceProtocol::Vendor {
+            name: "HID++".to_owned(),
+            version: None,
+        },
+        Some(DeviceType::Receiver),
+        false
+    )]
+    #[case(
+        DeviceProtocol::Vendor {
+            name: "HID++".to_owned(),
+            version: None,
+        },
+        None,
+        false
+    )]
+    #[case(DeviceProtocol::UsbHid, Some(DeviceType::Mouse), false)]
+    fn test_logitech_supports_configuration(
+        #[case] protocol: DeviceProtocol,
+        #[case] device_type: Option<DeviceType>,
+        #[case] expected: bool,
+    ) {
+        let device = HidDevice {
+            id: "046d:c547@3-2:1".to_owned(),
+            manufacturer: "Logitech".to_owned(),
+            model: "Test Device".to_owned(),
+            vendor_id: LOGITECH_VENDOR_ID,
+            product_id: 0xc547,
+            protocol,
+            device_type,
+            slot: Some(1),
+            path: "/dev/hidraw0".to_owned(),
+            warning: None,
+            configurable: false,
+        };
+        assert_eq!(LogitechDriver.supports_configuration(&device), expected);
     }
 }

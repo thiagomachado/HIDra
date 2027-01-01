@@ -132,3 +132,80 @@ fn disambiguates_duplicate_canonical_ids_across_hid_and_non_hid() {
     assert_eq!(result.hid[1].id, "1234:5678@tok#2");
     assert_eq!(result.non_hid[0].id, "1234:5678@tok#3");
 }
+
+struct ConfigurableMouseDriver;
+
+impl crate::vendor::VendorDriver for ConfigurableMouseDriver {
+    fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+        group.vendor_id == 0x046d
+    }
+
+    fn probe(
+        &self,
+        group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Option<Vec<HidDevice>> {
+        Some(vec![HidDevice {
+            id: String::new(),
+            manufacturer: "Logitech".to_owned(),
+            model: "Mouse".to_owned(),
+            vendor_id: group.vendor_id,
+            product_id: group.product_id,
+            protocol: DeviceProtocol::Vendor {
+                name: "HID++".to_owned(),
+                version: Some("HID++ 4.5".to_owned()),
+            },
+            device_type: Some(crate::model::DeviceType::Mouse),
+            slot: None,
+            path: group.interfaces[0].path.clone(),
+            warning: None,
+            configurable: false,
+        }])
+    }
+
+    fn supports_configuration(&self, device: &HidDevice) -> bool {
+        device.device_type == Some(crate::model::DeviceType::Mouse)
+    }
+}
+
+#[test]
+fn test_discover_devices_sets_configurable_from_driver_without_extra_io() {
+    let hid_backend = StubHidBackend {
+        interfaces: vec![
+            HidInterfaceInfo {
+                path: "/dev/hidraw0".into(),
+                vendor_id: 0x046d,
+                product_id: 0xc08b,
+                serial_number: None,
+                manufacturer: Some("Logitech".into()),
+                product: Some("Mouse".into()),
+                usage_page: 0xff00,
+                usage: 0x0001,
+                interface_number: 1,
+            },
+            HidInterfaceInfo {
+                path: "/dev/hidraw1".into(),
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                serial_number: None,
+                manufacturer: Some("Acme".into()),
+                product: Some("Fallback".into()),
+                usage_page: 0x0001,
+                usage: 0x0006,
+                interface_number: 0,
+            },
+        ],
+        keys: HashMap::from([
+            ("/dev/hidraw0".into(), "/sys/devices/logi".into()),
+            ("/dev/hidraw1".into(), "/sys/devices/acme".into()),
+        ]),
+    };
+
+    let non_hid_backend = StubNonHidBackend(Ok(vec![]));
+    let registry = VendorRegistry::new(vec![Box::new(ConfigurableMouseDriver)]);
+    let result = discover_devices_with(&hid_backend, &non_hid_backend, &registry).unwrap();
+
+    assert_eq!(result.hid.len(), 2);
+    assert!(result.hid[0].configurable);
+    assert!(!result.hid[1].configurable);
+}

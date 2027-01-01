@@ -77,6 +77,8 @@ pub struct HidDevice {
     pub slot: Option<u8>,
     pub path: String,
     pub warning: Option<ProbeWarning>,
+    #[serde(default)]
+    pub configurable: bool,
 }
 
 /// Multiple OS HID interfaces belonging to the same physical hardware device.
@@ -125,4 +127,51 @@ pub struct NonHidDevice {
 pub struct DiscoveryResult {
     pub hid: Vec<HidDevice>,
     pub non_hid: Vec<NonHidDevice>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hid_device_configurable_defaults_false_for_legacy_json() {
+        let json = r#"{
+            "id": "046d:c08b@hidraw0",
+            "manufacturer": "Logitech",
+            "model": "G502",
+            "vendor_id": 1133,
+            "product_id": 49291,
+            "protocol": { "Vendor": { "name": "HID++", "version": "HID++ 4.2" } },
+            "device_type": "Mouse",
+            "slot": null,
+            "path": "/dev/hidraw0",
+            "warning": null
+        }"#;
+        let device: HidDevice = serde_json::from_str(json).expect("deserialize legacy HidDevice");
+        assert!(!device.configurable);
+    }
+
+    #[test]
+    fn test_hid_device_configurable_round_trip() {
+        let device = HidDevice {
+            id: "046d:c08b@hidraw0".to_owned(),
+            manufacturer: "Logitech".to_owned(),
+            model: "G502".to_owned(),
+            vendor_id: 0x046d,
+            product_id: 0xc08b,
+            protocol: DeviceProtocol::Vendor {
+                name: "HID++".to_owned(),
+                version: Some("HID++ 4.2".to_owned()),
+            },
+            device_type: Some(DeviceType::Mouse),
+            slot: None,
+            path: "/dev/hidraw0".to_owned(),
+            warning: None,
+            configurable: true,
+        };
+        let json = serde_json::to_string(&device).expect("serialize HidDevice");
+        let decoded: HidDevice = serde_json::from_str(&json).expect("deserialize HidDevice");
+        assert!(decoded.configurable);
+        assert_eq!(decoded, device);
+    }
 }

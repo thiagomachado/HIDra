@@ -1084,6 +1084,7 @@ mod tests {
             slot,
             path: "/dev/hidraw2".to_owned(),
             warning: None,
+            configurable: false,
         }
     }
 

@@ -2553,6 +2553,7 @@ mod tests {
             slot: None,
             path: format!("/dev/hidraw-{id}"),
             warning,
+            configurable: false,
         }
     }
 

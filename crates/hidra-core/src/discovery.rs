@@ -47,6 +47,7 @@ fn fallback_device(group: &PhysicalDeviceGroup, registry: &VendorRegistry) -> Hi
         slot: None,
         path,
         warning: None,
+        configurable: false,
     }
 }
 
@@ -172,6 +173,7 @@ pub(crate) fn discover_devices_with_groups(
                 device.slot,
             );
             device.id = assign_unique_id(&mut seen_ids, base_id);
+            device.configurable = registry.supports_configuration(&device, &group);
             hid.push(DiscoveredHidEntry {
                 device,
                 group: group.clone(),

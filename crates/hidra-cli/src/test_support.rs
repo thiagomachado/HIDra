@@ -425,6 +425,7 @@ pub(crate) fn sample_hid_devices() -> Vec<HidDevice> {
             slot: Some(1),
             path: "/dev/hidraw4".into(),
             warning: None,
+            configurable: false,
         },
         HidDevice {
             id: "046d:0ab1@3-2.4".into(),
@@ -437,6 +438,7 @@ pub(crate) fn sample_hid_devices() -> Vec<HidDevice> {
             slot: None,
             path: "/dev/hidraw10".into(),
             warning: None,
+            configurable: false,
         },
     ]
 }

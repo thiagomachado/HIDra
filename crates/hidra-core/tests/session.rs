@@ -466,6 +466,7 @@ mod session_orchestration {
                 slot: None,
                 path: "/dev/hidraw0".to_string(),
                 warning: None,
+                configurable: false,
             }])
         }
 
@@ -1216,6 +1217,7 @@ mod session_orchestration {
                     slot: None,
                     path: "/dev/hidraw0".to_string(),
                     warning: Some(ProbeWarning::PermissionDenied),
+                    configurable: false,
                 }])
             }
         }
@@ -1274,6 +1276,7 @@ mod session_orchestration {
                         slot: Some(1),
                         path: "/dev/hidraw0".to_string(),
                         warning: None,
+                        configurable: false,
                     },
                     HidDevice {
                         id: String::new(),
@@ -1289,6 +1292,7 @@ mod session_orchestration {
                         slot: Some(2),
                         path: "/dev/hidraw0".to_string(),
                         warning: None,
+                        configurable: false,
                     },
                 ])
             }

@@ -1424,6 +1424,7 @@ impl HidraService for MockSaveService {
                 path: "/dev/hidraw0".to_string(),
                 slot: Some(1),
                 warning: None,
+                configurable: false,
             }),
             capabilities: vec![],
             telemetry: DeviceTelemetry {
@@ -1721,6 +1722,7 @@ fn test_inspect_formats_dpi_stages_in_text_and_json() {
             path: "/dev/hidraw0".to_string(),
             slot: Some(1),
             warning: None,
+            configurable: false,
         }),
         capabilities: vec![],
         telemetry: DeviceTelemetry {
@@ -2011,6 +2013,7 @@ impl HidraService for MockLightingService {
                 path: "/dev/hidraw0".to_string(),
                 slot: None,
                 warning: None,
+                configurable: false,
             }),
             capabilities: self.capabilities.clone(),
             telemetry: DeviceTelemetry {
