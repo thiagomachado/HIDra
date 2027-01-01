@@ -9,8 +9,7 @@ use iced::{Alignment, Border, ContentFit, Element, Length, Padding};
 use crate::app::{AppState, DiscoveryState, Message};
 use crate::assets::{brand_mark_color, brand_mark_mono, hardware_image};
 use crate::model::{
-    DeviceCardModel, DeviceMediaKind, DeviceSection, columns_for_width, connected_devices_label,
-    partition_cards,
+    DeviceCardModel, DeviceMediaKind, columns_for_width, connected_devices_label, partition_cards,
 };
 use crate::screens::chrome::{header_bar, horizontal_rule};
 use crate::theme::{
@@ -397,13 +396,6 @@ fn device_card(card: &DeviceCardModel, dark: bool, palette: Palette) -> Element<
             }
         });
 
-    let (badge_label, badge_color) = match card.section() {
-        DeviceSection::Editable => ("Editable", palette.accent),
-        DeviceSection::ReadOnly | DeviceSection::Unsupported => {
-            ("Read-only", palette.text_secondary)
-        }
-    };
-
     let footer = container(
         row![
             text(&card.name)
@@ -411,10 +403,6 @@ fn device_card(card: &DeviceCardModel, dark: bool, palette: Palette) -> Element<
                 .size(14)
                 .wrapping(Wrapping::None)
                 .width(Length::Fill),
-            text(badge_label)
-                .font(font_ui(Weight::Medium))
-                .size(11)
-                .color(badge_color),
             text("→")
                 .font(font_ui(Weight::Medium))
                 .size(14)
@@ -484,6 +472,7 @@ fn centered_status_block<'a>(
 mod tests {
     use super::*;
     use crate::assets::HardwarePhoto;
+    use crate::model::DeviceSection;
     use crate::theme::ThemeMode;
     use rstest::rstest;
 
