@@ -1412,6 +1412,7 @@ mod tests {
             slot: None,
             path: "/dev/hidraw0".to_owned(),
             media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
+            configurable: false,
         };
 
         let model = MouseDetailModel::from_summary(&card);

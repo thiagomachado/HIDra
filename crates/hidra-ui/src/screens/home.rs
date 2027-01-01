@@ -351,6 +351,7 @@ mod tests {
                 slot: None,
                 path: "/dev/hidraw0".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
+                configurable: true,
             },
             DeviceCardModel {
                 id: "dev:2".to_owned(),
@@ -363,6 +364,7 @@ mod tests {
                 slot: None,
                 path: "/dev/hidraw1".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Keyboard),
+                configurable: false,
             },
             DeviceCardModel {
                 id: "dev:3".to_owned(),
@@ -375,6 +377,7 @@ mod tests {
                 slot: None,
                 path: "/dev/hidraw2".to_owned(),
                 media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mic),
+                configurable: false,
             },
             DeviceCardModel {
                 id: "dev:4".to_owned(),
@@ -387,6 +390,7 @@ mod tests {
                 slot: None,
                 path: "/dev/hidraw3".to_owned(),
                 media_kind: DeviceMediaKind::GenericMark,
+                configurable: false,
             },
         ]
     }

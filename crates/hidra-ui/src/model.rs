@@ -1,5 +1,20 @@
 use crate::assets::HardwarePhoto;
+use hidra_core::device_config::is_concrete_category;
 use hidra_core::model::{DeviceProtocol, DeviceType, DiscoveryResult, ProbeWarning};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSection {
+    Editable,
+    ReadOnly,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeSections<'a> {
+    pub editable: Vec<&'a DeviceCardModel>,
+    pub read_only: Vec<&'a DeviceCardModel>,
+    pub unsupported: Vec<&'a DeviceCardModel>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMediaKind {
@@ -19,12 +34,24 @@ pub struct DeviceCardModel {
     pub slot: Option<u8>,
     pub path: String,
     pub media_kind: DeviceMediaKind,
+    pub configurable: bool,
 }
 
 impl DeviceCardModel {
     /// Returns `true` when this device is categorized as a mouse.
     pub fn is_mouse(&self) -> bool {
         self.device_type == Some(DeviceType::Mouse)
+    }
+
+    /// Classifies this device card into one of the three Home Dashboard sections.
+    pub fn section(&self) -> DeviceSection {
+        if self.configurable {
+            DeviceSection::Editable
+        } else if is_concrete_category(self.device_type) {
+            DeviceSection::ReadOnly
+        } else {
+            DeviceSection::Unsupported
+        }
     }
 
     /// Formats the device protocol as a concise UI label.
@@ -111,6 +138,7 @@ pub fn cards_from_discovery(result: &DiscoveryResult) -> Vec<DeviceCardModel> {
         slot: dev.slot,
         path: dev.path.clone(),
         media_kind: media_kind_for(dev.device_type),
+        configurable: dev.configurable,
     });
     let non_hid_cards = result.non_hid.iter().map(|dev| DeviceCardModel {
         id: dev.id.clone(),
@@ -123,10 +151,33 @@ pub fn cards_from_discovery(result: &DiscoveryResult) -> Vec<DeviceCardModel> {
         slot: None,
         path: dev.path.clone(),
         media_kind: media_kind_for(dev.device_type),
+        configurable: false,
     });
     let mut cards: Vec<DeviceCardModel> = hid_cards.chain(non_hid_cards).collect();
     cards.sort_by_key(|card| matches!(card.media_kind, DeviceMediaKind::GenericMark));
     cards
+}
+
+/// Partitions discovered device cards into the three Home Dashboard sections while preserving
+/// their relative order inside each section.
+pub fn partition_cards(devices: &[DeviceCardModel]) -> HomeSections<'_> {
+    let mut editable = Vec::new();
+    let mut read_only = Vec::new();
+    let mut unsupported = Vec::new();
+
+    for card in devices {
+        match card.section() {
+            DeviceSection::Editable => editable.push(card),
+            DeviceSection::ReadOnly => read_only.push(card),
+            DeviceSection::Unsupported => unsupported.push(card),
+        }
+    }
+
+    HomeSections {
+        editable,
+        read_only,
+        unsupported,
+    }
 }
 
 /// Returns `true` when any discovered HID device failed probing due to permission errors.
@@ -461,5 +512,73 @@ mod tests {
         assert_eq!(cards[1].short_protocol_label(), "USB/HID");
         assert_eq!(cards[2].short_protocol_label(), "XInput");
         assert_eq!(cards[3].short_protocol_label(), "USB/Video");
+    }
+
+    #[rstest]
+    #[case(true, Some(DeviceType::Mouse), DeviceSection::Editable)]
+    #[case(false, Some(DeviceType::Mouse), DeviceSection::ReadOnly)]
+    #[case(false, Some(DeviceType::Keyboard), DeviceSection::ReadOnly)]
+    #[case(false, Some(DeviceType::Gamepad), DeviceSection::ReadOnly)]
+    #[case(false, Some(DeviceType::Webcam), DeviceSection::ReadOnly)]
+    #[case(false, Some(DeviceType::Receiver), DeviceSection::Unsupported)]
+    #[case(false, Some(DeviceType::Unknown(0x99)), DeviceSection::Unsupported)]
+    #[case(false, None, DeviceSection::Unsupported)]
+    fn test_device_card_section_classification(
+        #[case] configurable: bool,
+        #[case] device_type: Option<DeviceType>,
+        #[case] expected: DeviceSection,
+    ) {
+        let mut dev = sample_hid("h1", "Acme", "Device", device_type, None);
+        dev.configurable = configurable;
+        let result = DiscoveryResult {
+            hid: vec![dev],
+            non_hid: vec![],
+        };
+        let card = &cards_from_discovery(&result)[0];
+        assert_eq!(card.section(), expected);
+    }
+
+    #[test]
+    fn test_partition_cards_groups_and_preserves_relative_order() {
+        let mut editable_1 = sample_hid("e1", "Acme", "Mouse 1", Some(DeviceType::Mouse), None);
+        editable_1.configurable = true;
+        let mut editable_2 = sample_hid("e2", "Acme", "Mouse 2", Some(DeviceType::Mouse), None);
+        editable_2.configurable = true;
+        let ro_kb = sample_hid("r1", "Acme", "KB", Some(DeviceType::Keyboard), None);
+        let ro_pad = sample_non_hid("r2", "Acme", "Pad", Some(DeviceType::Gamepad));
+        let u_recv = sample_hid("u1", "Acme", "Recv", Some(DeviceType::Receiver), None);
+        let u_none = sample_hid("u2", "Acme", "Unknown", None, None);
+
+        let result = DiscoveryResult {
+            hid: vec![editable_1, ro_kb, u_recv, editable_2, u_none],
+            non_hid: vec![ro_pad],
+        };
+        let cards = cards_from_discovery(&result);
+        let sections = partition_cards(&cards);
+
+        assert_eq!(
+            sections
+                .editable
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["e1", "e2"]
+        );
+        assert_eq!(
+            sections
+                .read_only
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r1", "r2"]
+        );
+        assert_eq!(
+            sections
+                .unsupported
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "u2"]
+        );
     }
 }

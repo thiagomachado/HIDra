@@ -1,5 +1,9 @@
 use crate::model::{DeviceCardModel, cards_from_discovery, has_permission_denied};
 use crate::mouse_detail_model::{DetailTab, LightingPreset, can_disable_dpi_slot};
+use crate::preferences::{
+    UI_PREFERENCES_SCHEMA_VERSION, UiPreferences, load_default_preferences,
+    save_default_preferences,
+};
 use crate::theme::ThemeMode;
 use hidra_core::backup::{BackupStore, ButtonMappingState, FsBackupStore};
 use hidra_core::capabilities::{
@@ -121,6 +125,11 @@ pub enum ActiveScreen {
         inspection: InspectionState,
         edit: DetailEditState,
     },
+    DeviceInspect {
+        device_id: String,
+        request_id: u64,
+        inspection: InspectionState,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +137,7 @@ pub enum Message {
     RefreshRequested,
     DiscoveryFinished(Result<DiscoveryResult, String>),
     ToggleTheme,
+    ToggleUnsupportedSection,
     WindowResized(f32),
     SelectDevice(String),
     NavigateHome,
@@ -201,6 +211,7 @@ pub struct AppState {
     pub window_width: f32,
     pub discovery: DiscoveryState,
     pub is_refreshing: bool,
+    pub unsupported_expanded: bool,
     pub screen: ActiveScreen,
     next_inspection_request_id: u64,
 }
@@ -213,6 +224,7 @@ impl AppState {
             window_width: INITIAL_WINDOW_WIDTH,
             discovery: DiscoveryState::Loading,
             is_refreshing: true,
+            unsupported_expanded: false,
             screen: ActiveScreen::Home,
             next_inspection_request_id: 0,
         }
@@ -220,8 +232,10 @@ impl AppState {
 
     /// Initializes the application state alongside the startup device discovery task.
     pub fn new() -> (Self, iced::Task<Message>) {
+        let mut state = Self::initial_state();
+        state.theme = load_default_preferences().theme;
         (
-            Self::initial_state(),
+            state,
             iced::Task::perform(run_discovery(), Message::DiscoveryFinished),
         )
     }
@@ -290,6 +304,17 @@ impl AppState {
         request_id
     }
 
+    fn start_device_inspection(&mut self, device_id: String) -> u64 {
+        self.next_inspection_request_id = self.next_inspection_request_id.wrapping_add(1);
+        let request_id = self.next_inspection_request_id;
+        self.screen = ActiveScreen::DeviceInspect {
+            device_id,
+            request_id,
+            inspection: InspectionState::Loading,
+        };
+        request_id
+    }
+
     fn begin_apply_change(&mut self, change: ConfigChange) -> Option<PendingTask> {
         let ActiveScreen::MouseDetail {
             device_id,
@@ -352,6 +377,18 @@ impl AppState {
                     self.start_mouse_inspection(id);
                     (true, None)
                 }
+                ActiveScreen::DeviceInspect {
+                    device_id,
+                    inspection,
+                    ..
+                } => {
+                    if matches!(inspection, InspectionState::Loading) {
+                        return (false, None);
+                    }
+                    let id = device_id.clone();
+                    self.start_device_inspection(id);
+                    (true, None)
+                }
             },
             Message::DiscoveryFinished(Ok(result)) => {
                 self.is_refreshing = false;
@@ -368,6 +405,14 @@ impl AppState {
             }
             Message::ToggleTheme => {
                 self.theme = self.theme.toggle();
+                let _ = save_default_preferences(&UiPreferences {
+                    schema_version: UI_PREFERENCES_SCHEMA_VERSION,
+                    theme: self.theme,
+                });
+                (true, None)
+            }
+            Message::ToggleUnsupportedSection => {
+                self.unsupported_expanded = !self.unsupported_expanded;
                 (true, None)
             }
             Message::WindowResized(width) => {
@@ -378,21 +423,36 @@ impl AppState {
                 (true, None)
             }
             Message::SelectDevice(id) => {
-                if !self.find_device(&id).is_some_and(DeviceCardModel::is_mouse) {
+                let Some(card) = self.find_device(&id) else {
                     return (false, None);
+                };
+                if card.configurable && card.is_mouse() {
+                    if let ActiveScreen::MouseDetail {
+                        device_id,
+                        inspection,
+                        ..
+                    } = &self.screen
+                        && device_id == &id
+                        && !matches!(inspection, InspectionState::Error(_))
+                    {
+                        return (false, None);
+                    }
+                    self.start_mouse_inspection(id);
+                    (true, None)
+                } else {
+                    if let ActiveScreen::DeviceInspect {
+                        device_id,
+                        inspection,
+                        ..
+                    } = &self.screen
+                        && device_id == &id
+                        && !matches!(inspection, InspectionState::Error(_))
+                    {
+                        return (false, None);
+                    }
+                    self.start_device_inspection(id);
+                    (true, None)
                 }
-                if let ActiveScreen::MouseDetail {
-                    device_id,
-                    inspection,
-                    ..
-                } = &self.screen
-                    && device_id == &id
-                    && !matches!(inspection, InspectionState::Error(_))
-                {
-                    return (false, None);
-                }
-                self.start_mouse_inspection(id);
-                (true, None)
             }
             Message::NavigateHome => {
                 if matches!(self.screen, ActiveScreen::Home) {
@@ -406,6 +466,21 @@ impl AppState {
                 request_id,
                 result,
             } => {
+                if let ActiveScreen::DeviceInspect {
+                    device_id: active_id,
+                    request_id: active_req_id,
+                    inspection,
+                } = &mut self.screen
+                {
+                    if *active_id != device_id || *active_req_id != request_id {
+                        return (false, None);
+                    }
+                    *inspection = match result {
+                        Ok(data) => InspectionState::Loaded(data),
+                        Err(err) => InspectionState::Error(err),
+                    };
+                    return (true, None);
+                }
                 let ActiveScreen::MouseDetail {
                     device_id: active_id,
                     request_id: active_req_id,
@@ -1770,18 +1845,26 @@ impl AppState {
         if is_home_refresh {
             return iced::Task::perform(run_discovery(), Message::DiscoveryFinished);
         }
-        if may_start_inspect
-            && let ActiveScreen::MouseDetail {
-                device_id,
-                request_id,
-                inspection: InspectionState::Loading,
-                ..
-            } = &self.screen
-        {
-            return iced::Task::perform(
-                run_inspection(device_id.clone(), *request_id),
-                std::convert::identity,
-            );
+        if may_start_inspect {
+            match &self.screen {
+                ActiveScreen::MouseDetail {
+                    device_id,
+                    request_id,
+                    inspection: InspectionState::Loading,
+                    ..
+                }
+                | ActiveScreen::DeviceInspect {
+                    device_id,
+                    request_id,
+                    inspection: InspectionState::Loading,
+                } => {
+                    return iced::Task::perform(
+                        run_inspection(device_id.clone(), *request_id),
+                        std::convert::identity,
+                    );
+                }
+                _ => {}
+            }
         }
         iced::Task::none()
     }
@@ -1796,6 +1879,7 @@ impl AppState {
                 edit,
                 ..
             } => crate::screens::mouse_detail::view(self, device_id, inspection, edit),
+            ActiveScreen::DeviceInspect { .. } => crate::screens::home::view(self),
         }
     }
 
@@ -2553,7 +2637,7 @@ mod tests {
             slot: None,
             path: format!("/dev/hidraw-{id}"),
             warning,
-            configurable: false,
+            configurable: device_type == Some(DeviceType::Mouse),
         }
     }
 
@@ -2583,6 +2667,7 @@ mod tests {
         let state = AppState::initial_state();
         assert_eq!(state.theme, ThemeMode::Dark);
         assert_eq!(state.window_width, INITIAL_WINDOW_WIDTH);
+        assert!(!state.unsupported_expanded);
         assert_eq!(state.window_width, 1280.0);
         assert_eq!(INITIAL_WINDOW_HEIGHT, 760.0);
         assert_eq!(MIN_WINDOW_WIDTH, 1080.0);
@@ -2594,6 +2679,133 @@ mod tests {
             state.iced_theme().palette().background,
             ThemeMode::Dark.palette().bg
         );
+    }
+
+    #[test]
+    fn test_toggle_unsupported_section() {
+        let mut state = AppState::initial_state();
+        assert!(!state.unsupported_expanded);
+        assert!(state.apply_message(Message::ToggleUnsupportedSection));
+        assert!(state.unsupported_expanded);
+        assert!(state.apply_message(Message::ToggleUnsupportedSection));
+        assert!(!state.unsupported_expanded);
+    }
+
+    #[test]
+    fn test_select_device_routes_editable_mouse_to_detail_and_others_to_inspect() {
+        let mut mouse = sample_hid("m1", "Logi", "Mouse", Some(DeviceType::Mouse), None);
+        mouse.configurable = true;
+        let kb = sample_hid("k1", "Acme", "KB", Some(DeviceType::Keyboard), None);
+        let recv = sample_hid("u1", "Acme", "Recv", Some(DeviceType::Receiver), None);
+        let pad = sample_non_hid("p1", "Acme", "Pad", Some(DeviceType::Gamepad));
+
+        let mut state = AppState::initial_state();
+        state.apply_message(Message::DiscoveryFinished(Ok(DiscoveryResult {
+            hid: vec![mouse, kb, recv],
+            non_hid: vec![pad],
+        })));
+
+        assert!(state.apply_message(Message::SelectDevice("m1".to_owned())));
+        assert!(matches!(
+            &state.screen,
+            ActiveScreen::MouseDetail { device_id, .. } if device_id == "m1"
+        ));
+
+        for id in ["k1", "p1", "u1"] {
+            assert!(state.apply_message(Message::SelectDevice(id.to_owned())));
+            assert!(matches!(
+                &state.screen,
+                ActiveScreen::DeviceInspect {
+                    device_id,
+                    inspection: InspectionState::Loading,
+                    ..
+                } if device_id == id
+            ));
+        }
+    }
+
+    #[test]
+    fn test_device_inspect_ignores_stale_inspection_response() {
+        let kb = sample_hid("k1", "Acme", "KB", Some(DeviceType::Keyboard), None);
+        let mut state = AppState::initial_state();
+        state.apply_message(Message::DiscoveryFinished(Ok(DiscoveryResult {
+            hid: vec![kb.clone()],
+            non_hid: vec![],
+        })));
+
+        assert!(state.apply_message(Message::SelectDevice("k1".to_owned())));
+        let ActiveScreen::DeviceInspect { request_id, .. } = state.screen else {
+            panic!("expected DeviceInspect");
+        };
+
+        let sample_inspection = || {
+            Box::new(DeviceInspection {
+                device: hidra_core::capabilities::InspectedDevice::Hid(kb.clone()),
+                capabilities: vec![],
+                telemetry: hidra_core::capabilities::DeviceTelemetry::default(),
+                warnings: vec![],
+            })
+        };
+
+        assert!(!state.apply_message(Message::InspectionFinished {
+            device_id: "other".to_owned(),
+            request_id,
+            result: Ok(sample_inspection()),
+        }));
+        assert!(!state.apply_message(Message::InspectionFinished {
+            device_id: "k1".to_owned(),
+            request_id: request_id + 1,
+            result: Ok(sample_inspection()),
+        }));
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "k1".to_owned(),
+            request_id,
+            result: Ok(sample_inspection()),
+        }));
+        assert!(matches!(
+            &state.screen,
+            ActiveScreen::DeviceInspect {
+                inspection: InspectionState::Loaded(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_device_inspect_refresh_restarts_inspection() {
+        let kb = sample_hid("k1", "Acme", "KB", Some(DeviceType::Keyboard), None);
+        let mut state = AppState::initial_state();
+        state.apply_message(Message::DiscoveryFinished(Ok(DiscoveryResult {
+            hid: vec![kb.clone()],
+            non_hid: vec![],
+        })));
+        assert!(state.apply_message(Message::SelectDevice("k1".to_owned())));
+        let ActiveScreen::DeviceInspect {
+            request_id: req1, ..
+        } = state.screen
+        else {
+            panic!("expected DeviceInspect");
+        };
+        assert!(state.apply_message(Message::InspectionFinished {
+            device_id: "k1".to_owned(),
+            request_id: req1,
+            result: Ok(Box::new(DeviceInspection {
+                device: hidra_core::capabilities::InspectedDevice::Hid(kb),
+                capabilities: vec![],
+                telemetry: hidra_core::capabilities::DeviceTelemetry::default(),
+                warnings: vec![],
+            })),
+        }));
+
+        assert!(state.apply_message(Message::RefreshRequested));
+        assert!(matches!(
+            &state.screen,
+            ActiveScreen::DeviceInspect {
+                device_id,
+                request_id,
+                inspection: InspectionState::Loading,
+            } if device_id == "k1" && *request_id > req1
+        ));
     }
 
     #[test]
@@ -2667,6 +2879,7 @@ mod tests {
                         slot: None,
                         path: "/dev/hidraw-hid:1".to_owned(),
                         media_kind: DeviceMediaKind::Photo(HardwarePhoto::Mouse),
+                        configurable: true,
                     },
                     DeviceCardModel {
                         id: "usb:1".to_owned(),
@@ -2679,6 +2892,7 @@ mod tests {
                         slot: None,
                         path: "/dev/usb-usb:1".to_owned(),
                         media_kind: DeviceMediaKind::Photo(HardwarePhoto::Gamepad),
+                        configurable: false,
                     },
                 ],
                 has_permission_denied: true,
@@ -2807,12 +3021,22 @@ mod tests {
     }
 
     #[test]
-    fn test_select_non_mouse_or_unknown_device_is_noop() {
+    fn test_select_unknown_device_is_noop_and_non_mouse_opens_inspect() {
         let mut state = loaded_state_with_mice();
 
-        for target in ["kbd:1", "pad:1", "raw:1", "unknown:99"] {
-            assert!(!state.apply_message(Message::SelectDevice(target.into())));
-            assert_eq!(state.screen, ActiveScreen::Home);
+        assert!(!state.apply_message(Message::SelectDevice("unknown:99".into())));
+        assert_eq!(state.screen, ActiveScreen::Home);
+
+        for target in ["kbd:1", "pad:1", "raw:1"] {
+            assert!(state.apply_message(Message::SelectDevice(target.into())));
+            assert!(matches!(
+                &state.screen,
+                ActiveScreen::DeviceInspect {
+                    device_id,
+                    inspection: InspectionState::Loading,
+                    ..
+                } if device_id == target
+            ));
         }
     }
 
