@@ -17,4 +17,5 @@ serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
+hidra-ipc = { path = "../hidra-ipc", features = ["test-util"] }
 rstest = { workspace = true }

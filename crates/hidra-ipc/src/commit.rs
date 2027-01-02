@@ -33,20 +33,21 @@ pub fn commit_device_changes(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
-    use hidra_core::DeviceConfigFile;
     use hidra_core::backup::{
         BackupEntry, BackupError, BackupStore, DeviceSnapshot, MemoryBackupStore,
         SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
     };
-    use hidra_core::capabilities::DeviceInspection;
-    use hidra_core::session::{ButtonListReport, CapturedDeviceSnapshot, ConfigChange};
+    use hidra_core::session::{CapturedDeviceSnapshot, ConfigChange};
 
     use super::*;
-    use crate::protocol::{ApplyChangesOutcome, RestoreSnapshotOutcome};
-    use crate::service::{DiscoverOutcome, PongInfo};
+    use crate::protocol::ApplyChangesOutcome;
+    use crate::test_support::FakeHidraService;
+
+    type CaptureCalls = Arc<Mutex<Vec<(String, Option<Vec<ConfigChange>>)>>>;
+    type ApplyCalls = Arc<Mutex<Vec<(String, Vec<ConfigChange>)>>>;
 
     fn sample_snapshot(device_id: &str) -> DeviceSnapshot {
         DeviceSnapshot {
@@ -62,53 +63,32 @@ mod tests {
         }
     }
 
-    struct MockCommitService {
+    fn make_mock_commit_service(
         capture_result: Result<CapturedDeviceSnapshot, IpcError>,
         apply_result: Result<ApplyChangesOutcome, IpcError>,
-        captured_targets: RefCell<Vec<(String, Option<Vec<ConfigChange>>)>>,
-        applied_calls: RefCell<Vec<(String, Vec<ConfigChange>)>>,
-    }
+    ) -> (FakeHidraService, CaptureCalls, ApplyCalls) {
+        let captured_targets = Arc::new(Mutex::new(Vec::new()));
+        let applied_calls = Arc::new(Mutex::new(Vec::new()));
+        let capture_log = Arc::clone(&captured_targets);
+        let apply_log = Arc::clone(&applied_calls);
 
-    impl HidraService for MockCommitService {
-        fn ping(&self) -> Result<PongInfo, IpcError> {
-            unimplemented!()
-        }
-        fn discover(&self, _cfg: Option<DeviceConfigFile>) -> Result<DiscoverOutcome, IpcError> {
-            unimplemented!()
-        }
-        fn inspect(&self, _target: &str) -> Result<DeviceInspection, IpcError> {
-            unimplemented!()
-        }
-        fn list_buttons(&self, _target: &str) -> Result<ButtonListReport, IpcError> {
-            unimplemented!()
-        }
-        fn capture_snapshot(
-            &self,
-            target: &str,
-            validate_changes: Option<&[ConfigChange]>,
-        ) -> Result<CapturedDeviceSnapshot, IpcError> {
-            self.captured_targets
-                .borrow_mut()
-                .push((target.to_owned(), validate_changes.map(|c| c.to_vec())));
-            self.capture_result.clone()
-        }
-        fn apply_changes(
-            &self,
-            target: &str,
-            changes: &[ConfigChange],
-        ) -> Result<ApplyChangesOutcome, IpcError> {
-            self.applied_calls
-                .borrow_mut()
-                .push((target.to_owned(), changes.to_vec()));
-            self.apply_result.clone()
-        }
-        fn restore_snapshot(
-            &self,
-            _target: &str,
-            _snapshot: &DeviceSnapshot,
-        ) -> Result<RestoreSnapshotOutcome, IpcError> {
-            unimplemented!()
-        }
+        let service = FakeHidraService::default()
+            .with_capture_snapshot(move |target, validate_changes| {
+                capture_log
+                    .lock()
+                    .unwrap()
+                    .push((target.to_owned(), validate_changes.map(|c| c.to_vec())));
+                capture_result.clone()
+            })
+            .with_apply_changes(move |target, changes| {
+                apply_log
+                    .lock()
+                    .unwrap()
+                    .push((target.to_owned(), changes.to_vec()));
+                apply_result.clone()
+            });
+
+        (service, captured_targets, applied_calls)
     }
 
     struct FailingBackupStore;
@@ -120,47 +100,57 @@ mod tests {
                 message: "disk full".to_owned(),
             })
         }
-        fn load(&self, _path: &Path) -> Result<DeviceSnapshot, BackupError> {
-            unimplemented!()
+        fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError> {
+            Err(BackupError::Io {
+                path: path.to_path_buf(),
+                message: "FailingBackupStore: unconfigured call to load".to_owned(),
+            })
         }
         fn list(&self, _device_id: &str) -> Result<Vec<BackupEntry>, BackupError> {
-            unimplemented!()
+            Err(BackupError::Io {
+                path: PathBuf::from("/tmp/backup.json"),
+                message: "FailingBackupStore: unconfigured call to list".to_owned(),
+            })
         }
         fn baseline(&self, _device_id: &str) -> Result<BackupEntry, BackupError> {
-            unimplemented!()
+            Err(BackupError::Io {
+                path: PathBuf::from("/tmp/backup.json"),
+                message: "FailingBackupStore: unconfigured call to baseline".to_owned(),
+            })
         }
         fn latest(&self, _device_id: &str) -> Result<BackupEntry, BackupError> {
-            unimplemented!()
+            Err(BackupError::Io {
+                path: PathBuf::from("/tmp/backup.json"),
+                message: "FailingBackupStore: unconfigured call to latest".to_owned(),
+            })
         }
     }
 
     #[test]
     fn test_commit_device_changes_captures_saves_backup_and_applies() {
         let changes = vec![ConfigChange::SetDpi { dpi: 1600 }];
-        let service = MockCommitService {
-            capture_result: Ok(CapturedDeviceSnapshot {
+        let (service, captured_targets, applied_calls) = make_mock_commit_service(
+            Ok(CapturedDeviceSnapshot {
                 device_id: "canon:mouse-1".to_owned(),
                 snapshot: sample_snapshot("canon:mouse-1"),
             }),
-            apply_result: Ok(ApplyChangesOutcome {
+            Ok(ApplyChangesOutcome {
                 device_id: "canon:mouse-1".to_owned(),
                 applied_changes: changes.clone(),
                 notes: vec!["onboard volatile note".to_owned()],
             }),
-            captured_targets: RefCell::new(vec![]),
-            applied_calls: RefCell::new(vec![]),
-        };
+        );
         let store = MemoryBackupStore::new();
 
         let report = commit_device_changes(&service, &store, "mouse-alias", &changes)
             .expect("commit should succeed");
 
         assert_eq!(
-            *service.captured_targets.borrow(),
+            *captured_targets.lock().unwrap(),
             vec![("mouse-alias".to_owned(), Some(changes.clone()))]
         );
         assert_eq!(
-            *service.applied_calls.borrow(),
+            *applied_calls.lock().unwrap(),
             vec![("canon:mouse-1".to_owned(), changes.clone())]
         );
         let backups = store.list("canon:mouse-1").expect("list backups");
@@ -174,18 +164,16 @@ mod tests {
     #[test]
     fn test_commit_device_changes_stops_if_capture_fails() {
         let changes = vec![ConfigChange::SetPollingRate { hz: 500 }];
-        let service = MockCommitService {
-            capture_result: Err(IpcError::NotFound {
+        let (service, _captured_targets, applied_calls) = make_mock_commit_service(
+            Err(IpcError::NotFound {
                 target: "missing".to_owned(),
             }),
-            apply_result: Ok(ApplyChangesOutcome {
+            Ok(ApplyChangesOutcome {
                 device_id: "unused".to_owned(),
                 applied_changes: vec![],
                 notes: vec![],
             }),
-            captured_targets: RefCell::new(vec![]),
-            applied_calls: RefCell::new(vec![]),
-        };
+        );
         let store = MemoryBackupStore::new();
 
         let err = commit_device_changes(&service, &store, "missing", &changes)
@@ -193,46 +181,42 @@ mod tests {
 
         assert!(matches!(err, CommitError::Ipc(IpcError::NotFound { .. })));
         assert!(store.list("unused").unwrap().is_empty());
-        assert!(service.applied_calls.borrow().is_empty());
+        assert!(applied_calls.lock().unwrap().is_empty());
     }
 
     #[test]
     fn test_commit_device_changes_stops_if_backup_save_fails() {
         let changes = vec![ConfigChange::SetDpi { dpi: 800 }];
-        let service = MockCommitService {
-            capture_result: Ok(CapturedDeviceSnapshot {
+        let (service, _captured_targets, applied_calls) = make_mock_commit_service(
+            Ok(CapturedDeviceSnapshot {
                 device_id: "canon:mouse-1".to_owned(),
                 snapshot: sample_snapshot("canon:mouse-1"),
             }),
-            apply_result: Ok(ApplyChangesOutcome {
+            Ok(ApplyChangesOutcome {
                 device_id: "canon:mouse-1".to_owned(),
                 applied_changes: changes.clone(),
                 notes: vec![],
             }),
-            captured_targets: RefCell::new(vec![]),
-            applied_calls: RefCell::new(vec![]),
-        };
+        );
         let store = FailingBackupStore;
 
         let err = commit_device_changes(&service, &store, "canon:mouse-1", &changes)
             .expect_err("commit should fail on backup save");
 
         assert!(matches!(err, CommitError::Backup(_)));
-        assert!(service.applied_calls.borrow().is_empty());
+        assert!(applied_calls.lock().unwrap().is_empty());
     }
 
     #[test]
     fn test_commit_device_changes_propagates_apply_error() {
         let changes = vec![ConfigChange::SetDpi { dpi: 3200 }];
-        let service = MockCommitService {
-            capture_result: Ok(CapturedDeviceSnapshot {
+        let (service, _captured_targets, _applied_calls) = make_mock_commit_service(
+            Ok(CapturedDeviceSnapshot {
                 device_id: "canon:mouse-1".to_owned(),
                 snapshot: sample_snapshot("canon:mouse-1"),
             }),
-            apply_result: Err(IpcError::Protocol("device busy".to_owned())),
-            captured_targets: RefCell::new(vec![]),
-            applied_calls: RefCell::new(vec![]),
-        };
+            Err(IpcError::Protocol("device busy".to_owned())),
+        );
         let store = MemoryBackupStore::new();
 
         let err = commit_device_changes(&service, &store, "canon:mouse-1", &changes)

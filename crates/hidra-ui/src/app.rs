@@ -3182,68 +3182,23 @@ mod tests {
 
     #[test]
     fn test_inspect_via_service_returns_inspection_or_formatted_error() {
-        use hidra_ipc::{DiscoverOutcome, HidraService, IpcError, PongInfo};
-
-        struct InspectMockService {
-            result: Result<hidra_core::DeviceInspection, IpcError>,
-        }
-
-        impl HidraService for InspectMockService {
-            fn ping(&self) -> Result<PongInfo, IpcError> {
-                unimplemented!()
-            }
-            fn discover(
-                &self,
-                _device_config: Option<hidra_core::DeviceConfigFile>,
-            ) -> Result<DiscoverOutcome, IpcError> {
-                unimplemented!()
-            }
-            fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
-                self.result.clone()
-            }
-            fn list_buttons(
-                &self,
-                _target: &str,
-            ) -> Result<hidra_core::ButtonListReport, IpcError> {
-                unimplemented!()
-            }
-            fn capture_snapshot(
-                &self,
-                _target: &str,
-                _validate_changes: Option<&[hidra_core::ConfigChange]>,
-            ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
-                unimplemented!()
-            }
-            fn apply_changes(
-                &self,
-                _target: &str,
-                _changes: &[hidra_core::ConfigChange],
-            ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
-                unimplemented!()
-            }
-            fn restore_snapshot(
-                &self,
-                _target: &str,
-                _snapshot: &hidra_core::DeviceSnapshot,
-            ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
-                unimplemented!()
-            }
-        }
+        use hidra_ipc::IpcError;
+        use hidra_ipc::test_support::FakeHidraService;
 
         let expected = sample_inspection("mouse:1");
-        let ok_service = InspectMockService {
-            result: Ok(expected.clone()),
-        };
+        let expected_clone = expected.clone();
+        let ok_service =
+            FakeHidraService::default().with_inspect(move |_| Ok(expected_clone.clone()));
         assert_eq!(
             inspect_via_service(&ok_service, "mouse:1").unwrap(),
             expected
         );
 
-        let err_service = InspectMockService {
-            result: Err(IpcError::NotFound {
+        let err_service = FakeHidraService::default().with_inspect(|_| {
+            Err(IpcError::NotFound {
                 target: "mouse:1".to_owned(),
-            }),
-        };
+            })
+        });
         let err = inspect_via_service(&err_service, "mouse:1").unwrap_err();
         assert!(err.contains("mouse:1"), "unexpected error: {err}");
     }
@@ -3254,60 +3209,9 @@ mod tests {
             DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigFile, DeviceConfigStore,
             MemoryDeviceConfigStore,
         };
-        use hidra_ipc::{DiscoverOutcome, HidraService, IpcError, PongInfo};
+        use hidra_ipc::test_support::FakeHidraService;
+        use hidra_ipc::{DiscoverOutcome, IpcError};
         use std::collections::BTreeMap;
-
-        struct MockUiService {
-            outcome: Result<DiscoverOutcome, IpcError>,
-        }
-
-        impl HidraService for MockUiService {
-            fn ping(&self) -> Result<PongInfo, IpcError> {
-                unimplemented!()
-            }
-
-            fn discover(
-                &self,
-                _device_config: Option<DeviceConfigFile>,
-            ) -> Result<DiscoverOutcome, IpcError> {
-                self.outcome.clone()
-            }
-
-            fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
-                unimplemented!()
-            }
-
-            fn list_buttons(
-                &self,
-                _target: &str,
-            ) -> Result<hidra_core::ButtonListReport, IpcError> {
-                unimplemented!()
-            }
-
-            fn capture_snapshot(
-                &self,
-                _target: &str,
-                _validate_changes: Option<&[hidra_core::ConfigChange]>,
-            ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
-                unimplemented!()
-            }
-
-            fn apply_changes(
-                &self,
-                _target: &str,
-                _changes: &[hidra_core::ConfigChange],
-            ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
-                unimplemented!()
-            }
-
-            fn restore_snapshot(
-                &self,
-                _target: &str,
-                _snapshot: &hidra_core::DeviceSnapshot,
-            ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
-                unimplemented!()
-            }
-        }
 
         let mut devices = BTreeMap::new();
         devices.insert(
@@ -3341,23 +3245,22 @@ mod tests {
             non_hid: vec![],
         };
 
-        let ok_service = MockUiService {
-            outcome: Ok(DiscoverOutcome {
-                result: expected_result.clone(),
-                updated_config: Some(updated_cfg.clone()),
-            }),
-        };
+        let ok_outcome = Ok(DiscoverOutcome {
+            result: expected_result.clone(),
+            updated_config: Some(updated_cfg.clone()),
+        });
+        let ok_service = FakeHidraService::default().with_discover(move |_| ok_outcome.clone());
         let config_store = MemoryDeviceConfigStore::new(None);
         let actual = discover_via_service(&ok_service, Some(&config_store)).unwrap();
         assert_eq!(actual, expected_result);
         assert_eq!(config_store.load().unwrap(), Some(updated_cfg));
 
-        let err_service = MockUiService {
-            outcome: Err(IpcError::ConnectionFailed {
+        let err_service = FakeHidraService::default().with_discover(|_| {
+            Err(IpcError::ConnectionFailed {
                 socket_path: "/run/hidrad/hidrad.sock".to_string(),
                 message: "No such file or directory".to_string(),
-            }),
-        };
+            })
+        });
         let err = discover_via_service(&err_service, None).unwrap_err();
         assert!(err.contains("hidrad.socket"), "unexpected error: {err}");
         assert!(err.contains("--direct"), "unexpected error: {err}");
@@ -3621,76 +3524,42 @@ mod tests {
         use hidra_core::backup::{
             DeviceSnapshot, MemoryBackupStore, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
         };
-        use hidra_ipc::{ApplyChangesOutcome, DiscoverOutcome, HidraService, IpcError, PongInfo};
+        use hidra_ipc::test_support::FakeHidraService;
+        use hidra_ipc::{ApplyChangesOutcome, IpcError};
 
-        struct ApplyMockService {
+        fn make_apply_mock_service(
             inspect_result: Result<hidra_core::DeviceInspection, IpcError>,
-        }
-
-        impl HidraService for ApplyMockService {
-            fn ping(&self) -> Result<PongInfo, IpcError> {
-                unimplemented!()
-            }
-            fn discover(
-                &self,
-                _device_config: Option<hidra_core::DeviceConfigFile>,
-            ) -> Result<DiscoverOutcome, IpcError> {
-                unimplemented!()
-            }
-            fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
-                self.inspect_result.clone()
-            }
-            fn list_buttons(
-                &self,
-                _target: &str,
-            ) -> Result<hidra_core::ButtonListReport, IpcError> {
-                unimplemented!()
-            }
-            fn capture_snapshot(
-                &self,
-                target: &str,
-                _validate_changes: Option<&[ConfigChange]>,
-            ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
-                Ok(hidra_core::CapturedDeviceSnapshot {
-                    device_id: target.to_owned(),
-                    snapshot: DeviceSnapshot {
-                        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        ) -> FakeHidraService {
+            FakeHidraService::default()
+                .with_inspect(move |_| inspect_result.clone())
+                .with_capture_snapshot(|target, _| {
+                    Ok(hidra_core::CapturedDeviceSnapshot {
                         device_id: target.to_owned(),
-                        vendor_id: 0x046d,
-                        product_id: 0xc547,
-                        manufacturer: "Logitech".to_owned(),
-                        model: "Test".to_owned(),
-                        captured_at: "2026-12-28T17:00:00.000Z".to_owned(),
-                        structured: StructuredSnapshot::default(),
-                        vendor_blob: None,
-                    },
+                        snapshot: DeviceSnapshot {
+                            schema_version: SNAPSHOT_SCHEMA_VERSION,
+                            device_id: target.to_owned(),
+                            vendor_id: 0x046d,
+                            product_id: 0xc547,
+                            manufacturer: "Logitech".to_owned(),
+                            model: "Test".to_owned(),
+                            captured_at: "2026-12-28T17:00:00.000Z".to_owned(),
+                            structured: StructuredSnapshot::default(),
+                            vendor_blob: None,
+                        },
+                    })
                 })
-            }
-            fn apply_changes(
-                &self,
-                target: &str,
-                changes: &[ConfigChange],
-            ) -> Result<ApplyChangesOutcome, IpcError> {
-                Ok(ApplyChangesOutcome {
-                    device_id: target.to_owned(),
-                    applied_changes: changes.to_vec(),
-                    notes: vec!["onboard note".to_owned()],
+                .with_apply_changes(|target, changes| {
+                    Ok(ApplyChangesOutcome {
+                        device_id: target.to_owned(),
+                        applied_changes: changes.to_vec(),
+                        notes: vec!["onboard note".to_owned()],
+                    })
                 })
-            }
-            fn restore_snapshot(
-                &self,
-                _target: &str,
-                _snapshot: &DeviceSnapshot,
-            ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
-                unimplemented!()
-            }
         }
 
         let store = MemoryBackupStore::new();
         let expected = sample_inspection("mouse:1");
-        let ok_service = ApplyMockService {
-            inspect_result: Ok(expected.clone()),
-        };
+        let ok_service = make_apply_mock_service(Ok(expected.clone()));
         let result = apply_change_via_service(
             &ok_service,
             &store,
@@ -3702,9 +3571,8 @@ mod tests {
         assert_eq!(result.notes, vec!["onboard note"]);
         assert_eq!(store.list("mouse:1").unwrap().len(), 1);
 
-        let inspect_err_service = ApplyMockService {
-            inspect_result: Err(IpcError::Protocol("inspect timeout".to_owned())),
-        };
+        let inspect_err_service =
+            make_apply_mock_service(Err(IpcError::Protocol("inspect timeout".to_owned())));
         let err = apply_change_via_service(
             &inspect_err_service,
             &store,
