@@ -3,6 +3,7 @@ pub mod backup;
 pub mod capabilities;
 pub mod device_config;
 pub mod discovery;
+pub mod fs_util;
 pub mod grouping;
 pub mod inspect;
 pub mod model;

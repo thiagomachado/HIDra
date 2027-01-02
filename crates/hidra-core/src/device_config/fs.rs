@@ -1,13 +1,9 @@
 use std::ffi::OsStr;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::backup::resolve_state_dir;
+use crate::fs_util::{resolve_state_dir, write_atomic};
 
 use super::{DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigError, DeviceConfigFile, DeviceConfigStore};
-
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const DEVICES_CONFIG_FILENAME: &str = "devices.json";
 
@@ -40,31 +36,6 @@ impl FsDeviceConfigStore {
     pub fn open_default() -> Result<Self, DeviceConfigError> {
         Ok(Self::new(Self::default_path()?))
     }
-}
-
-fn write_temp_file(parent_dir: &Path, payload: &[u8]) -> Result<PathBuf, DeviceConfigError> {
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent_dir.join(format!(".tmp-devices-{}-{seq}", std::process::id()));
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(DeviceConfigError::Io {
-            path: tmp_path,
-            message: err.to_string(),
-        });
-    }
-
-    Ok(tmp_path)
 }
 
 impl DeviceConfigStore for FsDeviceConfigStore {
@@ -100,30 +71,15 @@ impl DeviceConfigStore for FsDeviceConfigStore {
     }
 
     fn save(&self, config: &DeviceConfigFile) -> Result<PathBuf, DeviceConfigError> {
-        let parent_dir = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-
-        std::fs::create_dir_all(parent_dir).map_err(|err| DeviceConfigError::Io {
-            path: parent_dir.to_path_buf(),
-            message: err.to_string(),
-        })?;
-
         let payload = serde_json::to_vec_pretty(config).map_err(|err| DeviceConfigError::Io {
             path: self.path.clone(),
             message: err.to_string(),
         })?;
 
-        let tmp_path = write_temp_file(parent_dir, &payload)?;
-        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(DeviceConfigError::Io {
-                path: self.path.clone(),
-                message: err.to_string(),
-            });
-        }
+        write_atomic(&self.path, &payload, "devices").map_err(|err| DeviceConfigError::Io {
+            path: self.path.clone(),
+            message: err.to_string(),
+        })?;
 
         Ok(self.path.clone())
     }

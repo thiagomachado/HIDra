@@ -79,14 +79,7 @@ mod linux {
         xdg_data_home: Option<&std::ffi::OsStr>,
         home: Option<&std::ffi::OsStr>,
     ) -> Option<PathBuf> {
-        if let Some(dir) = xdg_data_home
-            && !dir.is_empty()
-        {
-            return Some(PathBuf::from(dir));
-        }
-
-        home.filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(dir).join(".local").join("share"))
+        hidra_core::fs_util::resolve_data_home(xdg_data_home, home)
     }
 
     pub(super) fn format_exec_path(exe_path: &Path) -> String {
