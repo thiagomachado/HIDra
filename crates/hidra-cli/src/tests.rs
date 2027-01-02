@@ -1050,63 +1050,9 @@ fn test_cli_list_persists_updated_device_config_in_client() {
         DEVICE_CONFIG_SCHEMA_VERSION, DeviceConfigEntry, DeviceConfigFile, FsDeviceConfigStore,
     };
     use hidra_core::model::{DeviceType, DiscoveryResult};
-    use hidra_ipc::{DiscoverOutcome, HidraService, IpcError, PongInfo};
+    use hidra_ipc::DiscoverOutcome;
+    use hidra_ipc::test_support::FakeHidraService;
     use std::collections::BTreeMap;
-
-    struct MockDiscoverService {
-        updated_config: DeviceConfigFile,
-    }
-
-    impl HidraService for MockDiscoverService {
-        fn ping(&self) -> Result<PongInfo, IpcError> {
-            unimplemented!()
-        }
-
-        fn discover(
-            &self,
-            _device_config: Option<DeviceConfigFile>,
-        ) -> Result<DiscoverOutcome, IpcError> {
-            Ok(DiscoverOutcome {
-                result: DiscoveryResult {
-                    hid: vec![],
-                    non_hid: vec![],
-                },
-                updated_config: Some(self.updated_config.clone()),
-            })
-        }
-
-        fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
-            unimplemented!()
-        }
-
-        fn list_buttons(&self, _target: &str) -> Result<hidra_core::ButtonListReport, IpcError> {
-            unimplemented!()
-        }
-
-        fn capture_snapshot(
-            &self,
-            _target: &str,
-            _validate_changes: Option<&[ConfigChange]>,
-        ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
-            unimplemented!()
-        }
-
-        fn apply_changes(
-            &self,
-            _target: &str,
-            _changes: &[ConfigChange],
-        ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
-            unimplemented!()
-        }
-
-        fn restore_snapshot(
-            &self,
-            _target: &str,
-            _snapshot: &hidra_core::DeviceSnapshot,
-        ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
-            unimplemented!()
-        }
-    }
 
     let mut devices = BTreeMap::new();
     devices.insert(
@@ -1130,9 +1076,16 @@ fn test_cli_list_persists_updated_device_config_in_client() {
         devices,
     };
 
-    let service = MockDiscoverService {
-        updated_config: expected_cfg.clone(),
-    };
+    let cfg_clone = expected_cfg.clone();
+    let service = FakeHidraService::default().with_discover(move |_| {
+        Ok(DiscoverOutcome {
+            result: DiscoveryResult {
+                hid: vec![],
+                non_hid: vec![],
+            },
+            updated_config: Some(cfg_clone.clone()),
+        })
+    });
     let temp_dir = TempTestDir::new("cli-client-config-persist");
     let config_store = FsDeviceConfigStore::new(temp_dir.path().join("devices.json"));
 
@@ -1151,70 +1104,26 @@ fn test_cli_list_persists_updated_device_config_in_client() {
 fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
     use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
     use hidra_core::session::{ButtonInfo, ButtonListReport};
-    use hidra_ipc::{
-        ApplyChangesOutcome, DiscoverOutcome, HidraService, IpcError, PongInfo,
-        RestoreSnapshotOutcome,
-    };
+    use hidra_ipc::test_support::FakeHidraService;
+    use hidra_ipc::{ApplyChangesOutcome, RestoreSnapshotOutcome};
+    use std::sync::Arc;
 
     const CANONICAL_ID: &str = "046d:c547@3-2.3:1";
     const ALIAS_TARGET: &str = "/dev/hidraw0";
 
-    struct RecordingService {
-        list_buttons_targets: Mutex<Vec<String>>,
-        capture_targets: Mutex<Vec<String>>,
-        apply_targets: Mutex<Vec<String>>,
-        restore_targets: Mutex<Vec<String>>,
-    }
+    let list_buttons_targets = Arc::new(Mutex::new(Vec::new()));
+    let capture_targets = Arc::new(Mutex::new(Vec::new()));
+    let apply_targets = Arc::new(Mutex::new(Vec::new()));
+    let restore_targets = Arc::new(Mutex::new(Vec::new()));
 
-    impl RecordingService {
-        fn new() -> Self {
-            Self {
-                list_buttons_targets: Mutex::new(Vec::new()),
-                capture_targets: Mutex::new(Vec::new()),
-                apply_targets: Mutex::new(Vec::new()),
-                restore_targets: Mutex::new(Vec::new()),
-            }
-        }
+    let lb_log = Arc::clone(&list_buttons_targets);
+    let cap_log = Arc::clone(&capture_targets);
+    let app_log = Arc::clone(&apply_targets);
+    let res_log = Arc::clone(&restore_targets);
 
-        fn sample_snapshot() -> DeviceSnapshot {
-            DeviceSnapshot {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                device_id: CANONICAL_ID.to_string(),
-                vendor_id: 0x046d,
-                product_id: 0xc547,
-                manufacturer: "Logitech".to_string(),
-                model: "PRO X SUPERLIGHT".to_string(),
-                captured_at: "2026-12-21T15:00:00.000Z".to_string(),
-                structured: StructuredSnapshot {
-                    dpi: Some(800),
-                    ..StructuredSnapshot::default()
-                },
-                vendor_blob: None,
-            }
-        }
-    }
-
-    impl HidraService for RecordingService {
-        fn ping(&self) -> Result<PongInfo, IpcError> {
-            unimplemented!()
-        }
-
-        fn discover(
-            &self,
-            _device_config: Option<hidra_core::DeviceConfigFile>,
-        ) -> Result<DiscoverOutcome, IpcError> {
-            unimplemented!()
-        }
-
-        fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
-            unimplemented!()
-        }
-
-        fn list_buttons(&self, target: &str) -> Result<ButtonListReport, IpcError> {
-            self.list_buttons_targets
-                .lock()
-                .unwrap()
-                .push(target.to_string());
+    let service = FakeHidraService::default()
+        .with_list_buttons(move |target| {
+            lb_log.lock().unwrap().push(target.to_string());
             Ok(ButtonListReport {
                 device_id: CANONICAL_ID.to_string(),
                 buttons: vec![
@@ -1240,53 +1149,43 @@ fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
                     },
                 ],
             })
-        }
-
-        fn capture_snapshot(
-            &self,
-            target: &str,
-            _validate_changes: Option<&[ConfigChange]>,
-        ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
-            self.capture_targets
-                .lock()
-                .unwrap()
-                .push(target.to_string());
+        })
+        .with_capture_snapshot(move |target, _| {
+            cap_log.lock().unwrap().push(target.to_string());
             Ok(hidra_core::CapturedDeviceSnapshot {
                 device_id: CANONICAL_ID.to_string(),
-                snapshot: Self::sample_snapshot(),
+                snapshot: DeviceSnapshot {
+                    schema_version: SNAPSHOT_SCHEMA_VERSION,
+                    device_id: CANONICAL_ID.to_string(),
+                    vendor_id: 0x046d,
+                    product_id: 0xc547,
+                    manufacturer: "Logitech".to_string(),
+                    model: "PRO X SUPERLIGHT".to_string(),
+                    captured_at: "2026-12-21T15:00:00.000Z".to_string(),
+                    structured: StructuredSnapshot {
+                        dpi: Some(800),
+                        ..StructuredSnapshot::default()
+                    },
+                    vendor_blob: None,
+                },
             })
-        }
-
-        fn apply_changes(
-            &self,
-            target: &str,
-            changes: &[ConfigChange],
-        ) -> Result<ApplyChangesOutcome, IpcError> {
-            self.apply_targets.lock().unwrap().push(target.to_string());
+        })
+        .with_apply_changes(move |target, changes| {
+            app_log.lock().unwrap().push(target.to_string());
             Ok(ApplyChangesOutcome {
                 device_id: target.to_string(),
                 applied_changes: changes.to_vec(),
                 notes: vec![],
             })
-        }
-
-        fn restore_snapshot(
-            &self,
-            target: &str,
-            _snapshot: &DeviceSnapshot,
-        ) -> Result<RestoreSnapshotOutcome, IpcError> {
-            self.restore_targets
-                .lock()
-                .unwrap()
-                .push(target.to_string());
+        })
+        .with_restore_snapshot(move |target, _| {
+            res_log.lock().unwrap().push(target.to_string());
             Ok(RestoreSnapshotOutcome {
                 device_id: target.to_string(),
                 notes: vec![],
             })
-        }
-    }
+        });
 
-    let service = RecordingService::new();
     let temp_dir = TempTestDir::new("canonical-device-id-pinning");
     let store = FsBackupStore::new(temp_dir.path().to_path_buf());
 
@@ -1299,8 +1198,8 @@ fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
     )
     .unwrap();
     assert!(dpi_out.contains(&format!("Updated {CANONICAL_ID}")));
-    assert_eq!(*service.capture_targets.lock().unwrap(), vec![ALIAS_TARGET]);
-    assert_eq!(*service.apply_targets.lock().unwrap(), vec![CANONICAL_ID]);
+    assert_eq!(*capture_targets.lock().unwrap(), vec![ALIAS_TARGET]);
+    assert_eq!(*apply_targets.lock().unwrap(), vec![CANONICAL_ID]);
 
     // 2. config restore with alias target pins canonical ID for restore_snapshot
     let restore_out = run_with_service(
@@ -1311,7 +1210,7 @@ fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
     )
     .unwrap();
     assert!(restore_out.contains(&format!("Restored {CANONICAL_ID}")));
-    assert_eq!(*service.restore_targets.lock().unwrap(), vec![CANONICAL_ID]);
+    assert_eq!(*restore_targets.lock().unwrap(), vec![CANONICAL_ID]);
 
     // 3. button map & reset with alias target pin canonical ID for capture_snapshot and apply_changes
     run_with_service(
@@ -1330,42 +1229,100 @@ fn test_cli_pins_canonical_device_id_across_multi_step_rpcs() {
     .unwrap();
 
     assert_eq!(
-        *service.list_buttons_targets.lock().unwrap(),
+        *list_buttons_targets.lock().unwrap(),
         vec![ALIAS_TARGET, ALIAS_TARGET]
     );
     assert_eq!(
-        *service.capture_targets.lock().unwrap(),
+        *capture_targets.lock().unwrap(),
         vec![ALIAS_TARGET, ALIAS_TARGET, CANONICAL_ID, CANONICAL_ID]
     );
     assert_eq!(
-        *service.apply_targets.lock().unwrap(),
+        *apply_targets.lock().unwrap(),
         vec![CANONICAL_ID, CANONICAL_ID, CANONICAL_ID]
     );
 }
 
 struct MockSaveService {
-    active_slot: Option<u8>,
-    profile_mode: Option<ProfileMode>,
-    dpi_telemetry: Option<hidra_core::capabilities::DpiTelemetry>,
-    notes: Vec<String>,
-    save_calls: Mutex<Vec<String>>,
-    saved_slots: Mutex<Vec<Option<u8>>>,
-    saved_dpi_stages: Mutex<Vec<Option<hidra_core::DpiStageConfig>>>,
-    inspect_calls: Mutex<Vec<String>>,
+    service: hidra_ipc::test_support::FakeHidraService,
+    save_calls: std::sync::Arc<Mutex<Vec<String>>>,
+    saved_dpi_stages: std::sync::Arc<Mutex<Vec<Option<hidra_core::DpiStageConfig>>>>,
+    inspect_calls: std::sync::Arc<Mutex<Vec<String>>>,
 }
 
 impl MockSaveService {
-    fn new(active_slot: Option<u8>, profile_mode: Option<ProfileMode>, notes: Vec<String>) -> Self {
+    fn build(
+        active_slot: Option<u8>,
+        profile_mode: Option<ProfileMode>,
+        dpi_telemetry: Option<hidra_core::capabilities::DpiTelemetry>,
+        notes: Vec<String>,
+    ) -> Self {
+        use hidra_core::capabilities::{
+            DeviceInspection, DeviceTelemetry, InspectedDevice, ProfileSummary,
+        };
+        use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+        use std::sync::Arc;
+
+        let save_calls = Arc::new(Mutex::new(Vec::new()));
+        let saved_dpi_stages = Arc::new(Mutex::new(Vec::new()));
+        let inspect_calls = Arc::new(Mutex::new(Vec::new()));
+
+        let inspect_log = Arc::clone(&inspect_calls);
+        let save_log = Arc::clone(&save_calls);
+        let dpi_log = Arc::clone(&saved_dpi_stages);
+
+        let service = hidra_ipc::test_support::FakeHidraService::default()
+            .with_inspect(move |target| {
+                inspect_log.lock().unwrap().push(target.to_string());
+                Ok(DeviceInspection {
+                    device: InspectedDevice::Hid(HidDevice {
+                        id: "046d:c094@usb-mouse-1".to_string(),
+                        vendor_id: 0x046d,
+                        product_id: 0xc094,
+                        manufacturer: "Logitech".to_string(),
+                        model: "G PRO X SUPERLIGHT".to_string(),
+                        protocol: DeviceProtocol::Vendor {
+                            name: "HID++".to_string(),
+                            version: Some("4.5".to_string()),
+                        },
+                        device_type: Some(DeviceType::Mouse),
+                        path: "/dev/hidraw0".to_string(),
+                        slot: Some(1),
+                        warning: None,
+                        configurable: false,
+                    }),
+                    capabilities: vec![],
+                    telemetry: DeviceTelemetry {
+                        dpi: dpi_telemetry.clone(),
+                        profile: Some(ProfileSummary {
+                            active_slot,
+                            mode: profile_mode,
+                            name: Some("Default".to_string()),
+                        }),
+                        ..DeviceTelemetry::default()
+                    },
+                    warnings: vec![],
+                })
+            })
+            .with_save_to_onboard(move |target, slot, dpi_stages| {
+                save_log.lock().unwrap().push(target.to_string());
+                dpi_log.lock().unwrap().push(dpi_stages.cloned());
+                Ok(hidra_ipc::OnboardSavedOutcome {
+                    device_id: "046d:c094@usb-mouse-1".to_string(),
+                    slot: slot.or(active_slot).unwrap_or(1),
+                    notes: notes.clone(),
+                })
+            });
+
         Self {
-            active_slot,
-            profile_mode,
-            dpi_telemetry: None,
-            notes,
-            save_calls: Mutex::new(Vec::new()),
-            saved_slots: Mutex::new(Vec::new()),
-            saved_dpi_stages: Mutex::new(Vec::new()),
-            inspect_calls: Mutex::new(Vec::new()),
+            service,
+            save_calls,
+            saved_dpi_stages,
+            inspect_calls,
         }
+    }
+
+    fn new(active_slot: Option<u8>, profile_mode: Option<ProfileMode>, notes: Vec<String>) -> Self {
+        Self::build(active_slot, profile_mode, None, notes)
     }
 
     fn with_dpi_stages(
@@ -1373,118 +1330,16 @@ impl MockSaveService {
         profile_mode: Option<ProfileMode>,
         stages: hidra_core::DpiStageConfig,
     ) -> Self {
-        Self {
+        Self::build(
             active_slot,
             profile_mode,
-            dpi_telemetry: Some(hidra_core::capabilities::DpiTelemetry {
+            Some(hidra_core::capabilities::DpiTelemetry {
                 current: 400,
                 default: Some(400),
                 stages: Some(stages),
             }),
-            notes: vec![],
-            save_calls: Mutex::new(Vec::new()),
-            saved_slots: Mutex::new(Vec::new()),
-            saved_dpi_stages: Mutex::new(Vec::new()),
-            inspect_calls: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl HidraService for MockSaveService {
-    fn ping(&self) -> Result<hidra_ipc::PongInfo, IpcError> {
-        unimplemented!()
-    }
-
-    fn discover(
-        &self,
-        _device_config: Option<hidra_core::DeviceConfigFile>,
-    ) -> Result<hidra_ipc::DiscoverOutcome, IpcError> {
-        unimplemented!()
-    }
-
-    fn inspect(&self, target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
-        use hidra_core::capabilities::{
-            DeviceInspection, DeviceTelemetry, InspectedDevice, ProfileSummary,
-        };
-        use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
-
-        self.inspect_calls.lock().unwrap().push(target.to_string());
-        Ok(DeviceInspection {
-            device: InspectedDevice::Hid(HidDevice {
-                id: "046d:c094@usb-mouse-1".to_string(),
-                vendor_id: 0x046d,
-                product_id: 0xc094,
-                manufacturer: "Logitech".to_string(),
-                model: "G PRO X SUPERLIGHT".to_string(),
-                protocol: DeviceProtocol::Vendor {
-                    name: "HID++".to_string(),
-                    version: Some("4.5".to_string()),
-                },
-                device_type: Some(DeviceType::Mouse),
-                path: "/dev/hidraw0".to_string(),
-                slot: Some(1),
-                warning: None,
-                configurable: false,
-            }),
-            capabilities: vec![],
-            telemetry: DeviceTelemetry {
-                dpi: self.dpi_telemetry.clone(),
-                profile: Some(ProfileSummary {
-                    active_slot: self.active_slot,
-                    mode: self.profile_mode,
-                    name: Some("Default".to_string()),
-                }),
-                ..DeviceTelemetry::default()
-            },
-            warnings: vec![],
-        })
-    }
-
-    fn list_buttons(&self, _target: &str) -> Result<hidra_core::ButtonListReport, IpcError> {
-        unimplemented!()
-    }
-
-    fn capture_snapshot(
-        &self,
-        _target: &str,
-        _validate_changes: Option<&[ConfigChange]>,
-    ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
-        unimplemented!()
-    }
-
-    fn apply_changes(
-        &self,
-        _target: &str,
-        _changes: &[ConfigChange],
-    ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
-        unimplemented!()
-    }
-
-    fn restore_snapshot(
-        &self,
-        _target: &str,
-        _snapshot: &hidra_core::DeviceSnapshot,
-    ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
-        unimplemented!()
-    }
-
-    fn save_to_onboard(
-        &self,
-        target: &str,
-        slot: Option<u8>,
-        dpi_stages: Option<&hidra_core::DpiStageConfig>,
-    ) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
-        self.save_calls.lock().unwrap().push(target.to_string());
-        self.saved_slots.lock().unwrap().push(slot);
-        self.saved_dpi_stages
-            .lock()
-            .unwrap()
-            .push(dpi_stages.cloned());
-        Ok(hidra_ipc::OnboardSavedOutcome {
-            device_id: "046d:c094@usb-mouse-1".to_string(),
-            slot: slot.or(self.active_slot).unwrap_or(1),
-            notes: self.notes.clone(),
-        })
+            vec![],
+        )
     }
 }
 
@@ -1496,7 +1351,7 @@ fn test_profile_save_with_yes_succeeds_text_and_json() {
 
     let text_out = run_with_service(
         Cli::try_parse_from(["hidra", "profile", "save", dev_id, "--yes"]).unwrap(),
-        &service,
+        &service.service,
         None,
         None,
     )
@@ -1510,7 +1365,7 @@ fn test_profile_save_with_yes_succeeds_text_and_json() {
 
     let json_out = run_with_service(
         Cli::try_parse_from(["hidra", "profile", "save", dev_id, "-y", "--json"]).unwrap(),
-        &service,
+        &service.service,
         None,
         None,
     )
@@ -1533,7 +1388,7 @@ fn test_profile_save_json_without_yes_fails_without_writing() {
 
     let err = run_with_service(
         Cli::try_parse_from(["hidra", "profile", "save", dev_id, "--json"]).unwrap(),
-        &service,
+        &service.service,
         None,
         None,
     )
@@ -1571,7 +1426,7 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
             yes: false,
             json: false,
         },
-        &service_yes,
+        &service_yes.service,
         true,
         &mut Cursor::new(b"y\n"),
         &mut out_yes,
@@ -1602,7 +1457,7 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
             yes: false,
             json: false,
         },
-        &service_yes_word,
+        &service_yes_word.service,
         true,
         &mut Cursor::new(b"YES\n"),
         &mut out_yes_word,
@@ -1629,7 +1484,7 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
             yes: false,
             json: false,
         },
-        &service_no,
+        &service_no.service,
         true,
         &mut Cursor::new(b"n\n"),
         &mut out_no,
@@ -1651,7 +1506,7 @@ fn test_profile_save_interactive_confirm_yes_writes_and_no_cancels() {
             yes: false,
             json: false,
         },
-        &service_empty,
+        &service_empty.service,
         true,
         &mut Cursor::new(b"\n"),
         &mut out_empty,
@@ -1679,7 +1534,7 @@ fn test_profile_save_non_interactive_without_yes_fails_without_writing() {
             yes: false,
             json: false,
         },
-        &service,
+        &service.service,
         false,
         &mut Cursor::new(b"y\n"),
         &mut out,
@@ -1783,7 +1638,7 @@ fn test_profile_save_parses_dpi_slots_default_and_switched_1_based() {
             "--yes",
         ])
         .unwrap(),
-        &service,
+        &service.service,
         None,
         None,
     )
@@ -1825,7 +1680,7 @@ fn test_profile_save_index_only_update_uses_active_slot_stages() {
             "--yes",
         ])
         .unwrap(),
-        &service,
+        &service.service,
         None,
         None,
     )
@@ -1871,7 +1726,7 @@ fn test_profile_save_rejects_index_only_update_on_non_active_slot() {
             "--yes",
         ])
         .unwrap(),
-        &service,
+        &service.service,
         None,
         None,
     )
@@ -1911,7 +1766,7 @@ fn test_profile_save_rejects_invalid_dpi_slots_list() {
             "--yes",
         ])
         .unwrap(),
-        &service,
+        &service.service,
         None,
         None,
     )
@@ -1924,22 +1779,100 @@ fn test_profile_save_rejects_invalid_dpi_slots_list() {
 }
 
 struct MockLightingService {
+    service: hidra_ipc::test_support::FakeHidraService,
     device_id: String,
-    capabilities: Vec<hidra_core::capabilities::DeviceCapability>,
-    lighting: Option<hidra_core::capabilities::LightingTelemetry>,
-    applied_changes: Mutex<Vec<Vec<ConfigChange>>>,
+    applied_changes: std::sync::Arc<Mutex<Vec<Vec<ConfigChange>>>>,
 }
 
 impl MockLightingService {
+    fn build(
+        device_id: String,
+        capabilities: Vec<hidra_core::capabilities::DeviceCapability>,
+        lighting: Option<hidra_core::capabilities::LightingTelemetry>,
+    ) -> Self {
+        use hidra_core::CapturedDeviceSnapshot;
+        use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
+        use hidra_core::capabilities::{DeviceInspection, DeviceTelemetry, InspectedDevice};
+        use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
+        use std::sync::Arc;
+
+        let applied_changes = Arc::new(Mutex::new(Vec::new()));
+        let applied_log = Arc::clone(&applied_changes);
+
+        let inspect_id = device_id.clone();
+        let inspect_lighting = lighting.clone();
+        let capture_id = device_id.clone();
+        let capture_lighting = lighting;
+        let apply_id = device_id.clone();
+
+        let service = hidra_ipc::test_support::FakeHidraService::default()
+            .with_inspect(move |_| {
+                Ok(DeviceInspection {
+                    device: InspectedDevice::Hid(HidDevice {
+                        id: inspect_id.clone(),
+                        vendor_id: 0x1234,
+                        product_id: 0x5678,
+                        manufacturer: "Acme".to_string(),
+                        model: "Pro Mouse".to_string(),
+                        protocol: DeviceProtocol::UsbHid,
+                        device_type: Some(DeviceType::Mouse),
+                        path: "/dev/hidraw0".to_string(),
+                        slot: None,
+                        warning: None,
+                        configurable: false,
+                    }),
+                    capabilities: capabilities.clone(),
+                    telemetry: DeviceTelemetry {
+                        lighting: inspect_lighting.clone(),
+                        ..DeviceTelemetry::default()
+                    },
+                    warnings: vec![],
+                })
+            })
+            .with_capture_snapshot(move |_, _| {
+                Ok(CapturedDeviceSnapshot {
+                    device_id: capture_id.clone(),
+                    snapshot: DeviceSnapshot {
+                        schema_version: SNAPSHOT_SCHEMA_VERSION,
+                        device_id: capture_id.clone(),
+                        vendor_id: 0x1234,
+                        product_id: 0x5678,
+                        manufacturer: "Acme".to_string(),
+                        model: "Pro Mouse".to_string(),
+                        captured_at: "2026-12-30T20:00:00.000Z".to_string(),
+                        structured: StructuredSnapshot {
+                            lighting: capture_lighting.clone(),
+                            ..StructuredSnapshot::default()
+                        },
+                        vendor_blob: None,
+                    },
+                })
+            })
+            .with_apply_changes(move |_, changes| {
+                applied_log.lock().unwrap().push(changes.to_vec());
+                Ok(hidra_ipc::ApplyChangesOutcome {
+                    device_id: apply_id.clone(),
+                    applied_changes: changes.to_vec(),
+                    notes: vec![],
+                })
+            });
+
+        Self {
+            service,
+            device_id,
+            applied_changes,
+        }
+    }
+
     fn with_lighting() -> Self {
         use hidra_core::capabilities::{
             DeviceCapability, LightingEffect, LightingTelemetry, LightingZoneInfo,
             LightingZoneState, RgbColor,
         };
-        Self {
-            device_id: "1234:5678@usb-mouse-1".to_string(),
-            capabilities: vec![DeviceCapability::Lighting],
-            lighting: Some(LightingTelemetry {
+        Self::build(
+            "1234:5678@usb-mouse-1".to_string(),
+            vec![DeviceCapability::Lighting],
+            Some(LightingTelemetry {
                 enabled: true,
                 zones: vec![LightingZoneInfo {
                     index: 0,
@@ -1971,125 +1904,21 @@ impl MockLightingService {
                 sleep_on_idle_enabled: Some(false),
                 onboard_supported: true,
             }),
-            applied_changes: Mutex::new(Vec::new()),
-        }
+        )
     }
 
     fn without_lighting() -> Self {
-        Self {
-            device_id: "1234:5678@usb-mouse-2".to_string(),
-            capabilities: vec![],
-            lighting: None,
-            applied_changes: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl HidraService for MockLightingService {
-    fn ping(&self) -> Result<hidra_ipc::PongInfo, IpcError> {
-        unimplemented!()
-    }
-
-    fn discover(
-        &self,
-        _initial_config: Option<hidra_core::DeviceConfigFile>,
-    ) -> Result<hidra_ipc::DiscoverOutcome, IpcError> {
-        unimplemented!()
-    }
-
-    fn inspect(&self, _target: &str) -> Result<hidra_core::DeviceInspection, IpcError> {
-        use hidra_core::capabilities::{DeviceInspection, DeviceTelemetry, InspectedDevice};
-        use hidra_core::model::{DeviceProtocol, DeviceType, HidDevice};
-
-        Ok(DeviceInspection {
-            device: InspectedDevice::Hid(HidDevice {
-                id: self.device_id.clone(),
-                vendor_id: 0x1234,
-                product_id: 0x5678,
-                manufacturer: "Acme".to_string(),
-                model: "Pro Mouse".to_string(),
-                protocol: DeviceProtocol::UsbHid,
-                device_type: Some(DeviceType::Mouse),
-                path: "/dev/hidraw0".to_string(),
-                slot: None,
-                warning: None,
-                configurable: false,
-            }),
-            capabilities: self.capabilities.clone(),
-            telemetry: DeviceTelemetry {
-                lighting: self.lighting.clone(),
-                ..DeviceTelemetry::default()
-            },
-            warnings: vec![],
-        })
-    }
-
-    fn list_buttons(&self, _target: &str) -> Result<hidra_core::ButtonListReport, IpcError> {
-        unimplemented!()
-    }
-
-    fn capture_snapshot(
-        &self,
-        _target: &str,
-        _validate_changes: Option<&[ConfigChange]>,
-    ) -> Result<hidra_core::CapturedDeviceSnapshot, IpcError> {
-        use hidra_core::CapturedDeviceSnapshot;
-        use hidra_core::backup::{DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot};
-
-        Ok(CapturedDeviceSnapshot {
-            device_id: self.device_id.clone(),
-            snapshot: DeviceSnapshot {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                device_id: self.device_id.clone(),
-                vendor_id: 0x1234,
-                product_id: 0x5678,
-                manufacturer: "Acme".to_string(),
-                model: "Pro Mouse".to_string(),
-                captured_at: "2026-12-30T20:00:00.000Z".to_string(),
-                structured: StructuredSnapshot {
-                    lighting: self.lighting.clone(),
-                    ..StructuredSnapshot::default()
-                },
-                vendor_blob: None,
-            },
-        })
-    }
-
-    fn apply_changes(
-        &self,
-        _target: &str,
-        changes: &[ConfigChange],
-    ) -> Result<hidra_ipc::ApplyChangesOutcome, IpcError> {
-        self.applied_changes.lock().unwrap().push(changes.to_vec());
-        Ok(hidra_ipc::ApplyChangesOutcome {
-            device_id: self.device_id.clone(),
-            applied_changes: changes.to_vec(),
-            notes: vec![],
-        })
-    }
-
-    fn restore_snapshot(
-        &self,
-        _target: &str,
-        _snapshot: &hidra_core::DeviceSnapshot,
-    ) -> Result<hidra_ipc::RestoreSnapshotOutcome, IpcError> {
-        unimplemented!()
-    }
-
-    fn save_to_onboard(
-        &self,
-        _target: &str,
-        _slot: Option<u8>,
-        _dpi_stages: Option<&hidra_core::DpiStageConfig>,
-    ) -> Result<hidra_ipc::OnboardSavedOutcome, IpcError> {
-        unimplemented!()
+        Self::build("1234:5678@usb-mouse-2".to_string(), vec![], None)
     }
 }
 
 #[test]
 fn test_format_inspection_renders_and_omits_lighting_summary() {
     let with_lighting = MockLightingService::with_lighting();
-    let inspection = with_lighting.inspect(&with_lighting.device_id).unwrap();
+    let inspection = with_lighting
+        .service
+        .inspect(&with_lighting.device_id)
+        .unwrap();
     let text = format::format_inspection(&inspection);
     assert!(
         text.contains("Lighting:"),
@@ -2117,6 +1946,7 @@ fn test_format_inspection_renders_and_omits_lighting_summary() {
 
     let without_lighting = MockLightingService::without_lighting();
     let empty_inspection = without_lighting
+        .service
         .inspect(&without_lighting.device_id)
         .unwrap();
     let empty_text = format::format_inspection(&empty_inspection);
@@ -2154,7 +1984,7 @@ fn test_lighting_set_parses_hex_rejects_invalid_and_submits_exact_change() {
             "50",
         ])
         .unwrap(),
-        &service,
+        &service.service,
         Some(&store),
         None,
     )
@@ -2198,7 +2028,7 @@ fn test_lighting_set_parses_hex_rejects_invalid_and_submits_exact_change() {
             "not-a-color",
         ])
         .unwrap(),
-        &service,
+        &service.service,
         Some(&store),
         None,
     )
@@ -2237,7 +2067,7 @@ fn test_lighting_sleep_on_idle_submits_exact_change() {
             "on",
         ])
         .unwrap(),
-        &service,
+        &service.service,
         Some(&store),
         None,
     )
@@ -2279,7 +2109,7 @@ fn test_lighting_commands_fail_cleanly_without_lighting_capability() {
     ] {
         let err = run_with_service(
             Cli::try_parse_from(args.clone()).unwrap(),
-            &service,
+            &service.service,
             Some(&store),
             None,
         )

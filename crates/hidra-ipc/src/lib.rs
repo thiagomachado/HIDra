@@ -4,6 +4,8 @@ pub mod client;
 pub mod commit;
 pub mod protocol;
 pub mod service;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 
 #[cfg(unix)]
 pub use client::{DEFAULT_SOCKET_TIMEOUT, UnixEventStream, UnixSocketClient};

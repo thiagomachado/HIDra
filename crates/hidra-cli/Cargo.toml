@@ -15,4 +15,5 @@ clap = { version = "4", features = ["derive"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+hidra-ipc = { path = "../hidra-ipc", features = ["test-util"] }
 rstest = { workspace = true }
