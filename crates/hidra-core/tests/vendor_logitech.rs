@@ -20,28 +20,29 @@ use common::{MockTransport, StubHidBackend, StubTransport, hidpp_reply, hidpp2_e
 const SW_ID: u8 = 0x0A;
 const MAX_SKIPPED_PACKETS: usize = 32;
 
-#[allow(clippy::too_many_arguments)]
-fn make_iface(
-    path: &str,
+struct IfaceSpec<'a> {
+    path: &'a str,
     vid: u16,
     pid: u16,
-    serial: Option<&str>,
-    mfg: Option<&str>,
-    prod: Option<&str>,
+    serial: Option<&'a str>,
+    mfg: Option<&'a str>,
+    prod: Option<&'a str>,
     usage_page: u16,
     usage: u16,
     interface_number: i32,
-) -> HidInterfaceInfo {
+}
+
+fn make_iface(spec: IfaceSpec<'_>) -> HidInterfaceInfo {
     HidInterfaceInfo {
-        path: path.to_string(),
-        vendor_id: vid,
-        product_id: pid,
-        serial_number: serial.map(str::to_string),
-        manufacturer: mfg.map(str::to_string),
-        product: prod.map(str::to_string),
-        usage_page,
-        usage,
-        interface_number,
+        path: spec.path.to_string(),
+        vendor_id: spec.vid,
+        product_id: spec.pid,
+        serial_number: spec.serial.map(str::to_string),
+        manufacturer: spec.mfg.map(str::to_string),
+        product: spec.prod.map(str::to_string),
+        usage_page: spec.usage_page,
+        usage: spec.usage,
+        interface_number: spec.interface_number,
     }
 }
 
@@ -88,49 +89,49 @@ impl HidBackend for RecordingBackend {
 #[case::prefers_long_over_short(
     0x046d,
     vec![
-        make_iface("/dev/hidraw2", 0x046d, 0xc547, None, None, None, 0x0001, 0x0002, 0),
-        make_iface("/dev/hidraw3", 0x046d, 0xc547, None, None, None, 0xff00, 0x0001, 2),
-        make_iface("/dev/hidraw4", 0x046d, 0xc547, None, None, None, 0xff00, 0x0002, 2),
+        make_iface(IfaceSpec { path: "/dev/hidraw2", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0x0001, usage: 0x0002, interface_number: 0 }),
+        make_iface(IfaceSpec { path: "/dev/hidraw3", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0xff00, usage: 0x0001, interface_number: 2 }),
+        make_iface(IfaceSpec { path: "/dev/hidraw4", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0xff00, usage: 0x0002, interface_number: 2 }),
     ],
     Some(("/dev/hidraw4", 0x0002))
 )]
 #[case::rejects_non_logitech_vendor(
     0x9886,
     vec![
-        make_iface(
-            "/dev/hidraw1",
-            0x9886,
-            0x004f,
-            None,
-            Some("ASTRO Gaming"),
-            Some("ASTRO A30"),
-            0xff00,
-            0x0002,
-            0,
-        ),
+        make_iface(IfaceSpec {
+            path: "/dev/hidraw1",
+            vid: 0x9886,
+            pid: 0x004f,
+            serial: None,
+            mfg: Some("ASTRO Gaming"),
+            prod: Some("ASTRO A30"),
+            usage_page: 0xff00,
+            usage: 0x0002,
+            interface_number: 0,
+        }),
     ],
     None
 )]
 #[case::falls_back_to_short_over_other_ff00(
     0x046d,
     vec![
-        make_iface("/dev/hidraw2", 0x046d, 0xc547, None, None, None, 0x0001, 0x0002, 0),
-        make_iface("/dev/hidraw3", 0x046d, 0xc547, None, None, None, 0xff00, 0x0001, 2),
-        make_iface("/dev/hidraw4", 0x046d, 0xc547, None, None, None, 0xff00, 0x0004, 2),
+        make_iface(IfaceSpec { path: "/dev/hidraw2", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0x0001, usage: 0x0002, interface_number: 0 }),
+        make_iface(IfaceSpec { path: "/dev/hidraw3", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0xff00, usage: 0x0001, interface_number: 2 }),
+        make_iface(IfaceSpec { path: "/dev/hidraw4", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0xff00, usage: 0x0004, interface_number: 2 }),
     ],
     Some(("/dev/hidraw3", 0x0001))
 )]
 #[case::falls_back_to_other_ff00_when_only_option(
     0x046d,
     vec![
-        make_iface("/dev/hidraw4", 0x046d, 0xc547, None, None, None, 0xff00, 0x0004, 2),
+        make_iface(IfaceSpec { path: "/dev/hidraw4", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0xff00, usage: 0x0004, interface_number: 2 }),
     ],
     Some(("/dev/hidraw4", 0x0004))
 )]
 #[case::returns_none_without_ff00_interface(
     0x046d,
     vec![
-        make_iface("/dev/hidraw2", 0x046d, 0xc547, None, None, None, 0x0001, 0x0002, 0),
+        make_iface(IfaceSpec { path: "/dev/hidraw2", vid: 0x046d, pid: 0xc547, serial: None, mfg: None, prod: None, usage_page: 0x0001, usage: 0x0002, interface_number: 0 }),
     ],
     None
 )]
@@ -196,17 +197,17 @@ fn inspect_maps_open_permission_denied_to_warning_without_failing() {
         product_id: 0xc547,
         manufacturer: Some("Logitech".into()),
         product: Some("PRO X SUPERLIGHT 2".into()),
-        interfaces: vec![make_iface(
-            "/dev/hidraw2",
-            LOGITECH_VENDOR_ID,
-            0xc547,
-            None,
-            None,
-            None,
-            0xff00,
-            0x0002,
-            2,
-        )],
+        interfaces: vec![make_iface(IfaceSpec {
+            path: "/dev/hidraw2",
+            vid: LOGITECH_VENDOR_ID,
+            pid: 0xc547,
+            serial: None,
+            mfg: None,
+            prod: None,
+            usage_page: 0xff00,
+            usage: 0x0002,
+            interface_number: 2,
+        })],
     };
     let device = HidDevice {
         id: "046d:c547@usb-1:1".into(),
