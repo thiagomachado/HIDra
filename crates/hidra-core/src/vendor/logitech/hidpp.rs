@@ -1,5 +1,6 @@
 use crate::backend::{HidTransport, TransportError};
 use crate::model::DeviceType;
+use crate::session::SessionError;
 
 const REPORT_SHORT: u8 = 0x10;
 pub(crate) const REPORT_LONG: u8 = 0x11;
@@ -68,6 +69,40 @@ pub(crate) fn format_hidpp2_error(code: u8) -> &'static str {
         0x09 => "unsupported",
         _ => "protocol error",
     }
+}
+
+/// Maps a typed HID++ call error into a `SessionError` with a contextual action phrase.
+pub(crate) fn map_call_error(err: HidppCallError, action: &str) -> SessionError {
+    match err {
+        HidppCallError::Transport(transport_err) => SessionError::Transport(transport_err),
+        HidppCallError::Hidpp2 { code } => SessionError::Protocol(format!(
+            "HID++ 2.0 error 0x{code:02X} ({}) while {action}",
+            format_hidpp2_error(code)
+        )),
+        HidppCallError::Hidpp1 { code } => {
+            SessionError::Protocol(format!("HID++ 1.0 error 0x{code:02X} while {action}"))
+        }
+    }
+}
+
+/// Queries `IRoot` (`0x0000`) to resolve the runtime feature table index for `feature_id`.
+///
+/// Returns `Ok(None)` when the device reports index `0` (feature not supported).
+pub(crate) fn resolve_feature_index(
+    transport: &mut dyn HidTransport,
+    device_index: u8,
+    feature_id: u16,
+) -> Result<Option<u8>, SessionError> {
+    let reply = send_and_receive_checked(
+        transport,
+        device_index,
+        FEATURE_IROOT,
+        0x00,
+        &feature_id.to_be_bytes(),
+    )
+    .map_err(|err| map_call_error(err, &format!("resolving feature 0x{feature_id:04X}")))?;
+    let idx = reply[4];
+    Ok((idx != 0).then_some(idx))
 }
 
 fn build_long_frame(
