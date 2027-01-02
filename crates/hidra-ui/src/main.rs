@@ -1,5 +1,6 @@
 mod app;
 mod assets;
+mod components;
 mod desktop;
 mod model;
 mod mouse_detail_model;

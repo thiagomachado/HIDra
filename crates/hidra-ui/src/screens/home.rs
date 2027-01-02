@@ -8,13 +8,15 @@ use iced::{Alignment, Border, ContentFit, Element, Length, Padding};
 
 use crate::app::{AppState, DiscoveryState, Message};
 use crate::assets::{brand_mark_color, brand_mark_mono, hardware_image};
+use crate::components::banner::permission_banner;
+use crate::components::section::{centered_status_block, section_empty_state, section_header};
 use crate::model::{
     DeviceCardModel, DeviceMediaKind, columns_for_width, connected_devices_label, partition_cards,
 };
 use crate::screens::chrome::{header_bar, horizontal_rule};
 use crate::theme::{
     Palette, card_button_style, font_display, font_mono, font_ui, media_slot_style,
-    permission_banner_style, primary_button_style, secondary_button_style, section_card_style,
+    secondary_button_style,
 };
 
 const CONTENT_MAX_WIDTH: f32 = 1040.0;
@@ -53,11 +55,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             }
 
             if devices.is_empty() {
+                let on_action = (!state.is_refreshing).then_some(Message::RefreshRequested);
                 body = body.push(centered_status_block(
                     "No HID devices detected",
                     "Connect a USB, 2.4 GHz, or Bluetooth peripheral and scan again.",
                     "Scan Connections",
-                    state.is_refreshing,
+                    on_action,
                     palette,
                 ));
             } else {
@@ -90,11 +93,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             }
         }
         DiscoveryState::Error(msg) => {
+            let on_action = (!state.is_refreshing).then_some(Message::RefreshRequested);
             body = body.push(centered_status_block(
                 "Unable to scan devices",
                 msg,
                 "Retry",
-                state.is_refreshing,
+                on_action,
                 palette,
             ));
         }
@@ -175,73 +179,6 @@ fn brand_hero(state: &AppState, palette: Palette) -> Element<'_, Message> {
     ]
     .spacing(8)
     .align_x(Alignment::Center)
-    .into()
-}
-
-fn permission_banner<'a>(palette: Palette) -> Element<'a, Message> {
-    let content = rich_text![
-        span("Limited device access: ")
-            .font(font_ui(Weight::Semibold))
-            .color(palette.status_warn),
-        span("some HID devices could not be probed. Install and enable the ")
-            .font(font_ui(Weight::Normal))
-            .color(palette.text_secondary),
-        span("hidrad")
-            .font(font_mono(Weight::Normal))
-            .color(palette.text_primary),
-        span(" daemon with ")
-            .font(font_ui(Weight::Normal))
-            .color(palette.text_secondary),
-        span("sudo make install-daemon")
-            .font(font_mono(Weight::Normal))
-            .color(palette.text_primary),
-        span(" and reload udev rules with ")
-            .font(font_ui(Weight::Normal))
-            .color(palette.text_secondary),
-        span("sudo udevadm trigger --subsystem-match=hidraw")
-            .font(font_mono(Weight::Normal))
-            .color(palette.text_primary),
-        span(".")
-            .font(font_ui(Weight::Normal))
-            .color(palette.text_secondary),
-    ]
-    .on_link_click(iced::never)
-    .size(13);
-
-    container(content)
-        .width(Length::Fill)
-        .padding(Padding::from([12, 16]))
-        .style(permission_banner_style(palette))
-        .into()
-}
-
-fn section_header<'a>(title: &'a str, count: usize, palette: Palette) -> Element<'a, Message> {
-    row![
-        text(title)
-            .font(font_display(Weight::Semibold))
-            .size(16)
-            .color(palette.text_primary),
-        text(format!("({count})"))
-            .font(font_mono(Weight::Medium))
-            .size(13)
-            .color(palette.text_secondary),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn section_empty_state<'a>(message: &'a str, palette: Palette) -> Element<'a, Message> {
-    container(
-        text(message)
-            .font(font_ui(Weight::Normal))
-            .size(13)
-            .color(palette.text_secondary),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([20, 20]))
-    .center_x(Length::Fill)
-    .style(section_card_style(palette, false))
     .into()
 }
 
@@ -424,47 +361,6 @@ fn device_card(card: &DeviceCardModel, dark: bool, palette: Palette) -> Element<
         .clip(true)
         .style(card_button_style(palette))
         .on_press(Message::SelectDevice(card.id.clone()))
-        .into()
-}
-
-fn centered_status_block<'a>(
-    title: &'a str,
-    body: &'a str,
-    action_label: &'a str,
-    is_refreshing: bool,
-    palette: Palette,
-) -> Element<'a, Message> {
-    let action_msg = if is_refreshing {
-        None
-    } else {
-        Some(Message::RefreshRequested)
-    };
-
-    let block = column![
-        text(title)
-            .font(font_display(Weight::Semibold))
-            .size(18)
-            .color(palette.text_primary)
-            .align_x(Alignment::Center),
-        text(body)
-            .font(font_ui(Weight::Normal))
-            .size(14)
-            .color(palette.text_secondary)
-            .align_x(Alignment::Center),
-        Space::new().height(8),
-        button(text(action_label).font(font_ui(Weight::Medium)).size(13))
-            .padding(Padding::from([10, 20]))
-            .style(primary_button_style(palette))
-            .on_press_maybe(action_msg),
-    ]
-    .spacing(8)
-    .align_x(Alignment::Center);
-
-    container(block)
-        .max_width(420)
-        .width(Length::Fill)
-        .padding(Padding::from([24, 0]))
-        .center_x(Length::Fill)
         .into()
 }
 
