@@ -3,15 +3,23 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hidra_core::backend::{
     DiscoveryError, HidBackend, HidTransport, NonHidBackend, TransportError,
 };
 use hidra_core::backup::{
-    ButtonMappingState, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
+    BackupEntry, BackupError, BackupKind, BackupStore, ButtonMappingState, DeviceSnapshot,
+    SNAPSHOT_SCHEMA_VERSION, StructuredSnapshot,
 };
-use hidra_core::capabilities::ProfileMode;
-use hidra_core::model::{HidInterfaceInfo, UsbNonHidInfo};
+use hidra_core::capabilities::{
+    DeviceCapability, DeviceTelemetry, DpiStageConfig, InspectionDetails, ProfileMode,
+};
+use hidra_core::model::{
+    DeviceProtocol, DeviceType, HidDevice, HidInterfaceInfo, PhysicalDeviceGroup, UsbNonHidInfo,
+};
+use hidra_core::session::{ButtonInfo, ConfigChange, SessionError};
+use hidra_core::vendor::{VendorDriver, VendorOnboardSave, VendorSessionSnapshot};
 
 const LONG_REPORT_LEN: usize = 20;
 
@@ -232,5 +240,373 @@ pub fn sample_snapshot(device_id: &str, captured_at: &str) -> DeviceSnapshot {
             lighting: None,
         },
         vendor_blob: None,
+    }
+}
+
+/// Shared vendor ID for synthetic session orchestration tests.
+pub const SESSION_VENDOR_ID: u16 = 0x1234;
+/// Shared product ID for synthetic session orchestration tests.
+pub const SESSION_PRODUCT_ID: u16 = 0x5678;
+/// Shared canonical device ID for synthetic session orchestration tests.
+pub const SESSION_DEVICE_ID: &str = "1234:5678@usb-1";
+
+/// In-memory [`BackupStore`] that records every `backup.save` call into an event log.
+#[derive(Clone)]
+pub struct RecordingBackupStore {
+    pub events: Arc<Mutex<Vec<String>>>,
+    pub saved: Arc<Mutex<Vec<(PathBuf, DeviceSnapshot)>>>,
+    save_error: Option<BackupError>,
+}
+
+impl RecordingBackupStore {
+    pub fn new(events: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            events,
+            saved: Arc::new(Mutex::new(Vec::new())),
+            save_error: None,
+        }
+    }
+
+    pub fn with_save_error(events: Arc<Mutex<Vec<String>>>, err: BackupError) -> Self {
+        Self {
+            events,
+            saved: Arc::new(Mutex::new(Vec::new())),
+            save_error: Some(err),
+        }
+    }
+
+    pub fn seed(&self, path: PathBuf, snapshot: DeviceSnapshot) {
+        self.saved.lock().unwrap().push((path, snapshot));
+    }
+}
+
+impl BackupStore for RecordingBackupStore {
+    fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError> {
+        self.events.lock().unwrap().push("backup.save".to_string());
+        if let Some(err) = &self.save_error {
+            return Err(err.clone());
+        }
+        let mut saved = self.saved.lock().unwrap();
+        let path = PathBuf::from(format!("/backups/snap-{}.json", saved.len() + 1));
+        saved.push((path.clone(), snapshot.clone()));
+        Ok(path)
+    }
+
+    fn load(&self, path: &Path) -> Result<DeviceSnapshot, BackupError> {
+        self.saved
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, s)| s.clone())
+            .ok_or_else(|| BackupError::Io {
+                path: path.to_path_buf(),
+                message: "not found".to_string(),
+            })
+    }
+
+    fn latest(&self, device_id: &str) -> Result<BackupEntry, BackupError> {
+        self.list(device_id)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| BackupError::NotFound {
+                device_id: device_id.to_string(),
+            })
+    }
+
+    fn list(&self, device_id: &str) -> Result<Vec<BackupEntry>, BackupError> {
+        let saved = self.saved.lock().unwrap();
+        let matching: Vec<_> = saved
+            .iter()
+            .rev()
+            .filter(|(_, s)| s.device_id == device_id)
+            .collect();
+        let count = matching.len();
+        Ok(matching
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (p, s))| BackupEntry {
+                kind: if idx == 0 {
+                    BackupKind::Latest
+                } else if idx + 1 == count {
+                    BackupKind::Baseline
+                } else {
+                    BackupKind::Custom
+                },
+                path: p.clone(),
+                device_id: s.device_id.clone(),
+                captured_at: s.captured_at.clone(),
+                schema_version: s.schema_version,
+            })
+            .collect())
+    }
+}
+
+/// Configurable fake [`VendorDriver`] recording lifecycle events for session tests.
+pub struct FakeWriteDriver {
+    pub events: Arc<Mutex<Vec<String>>>,
+    pub capabilities: Vec<DeviceCapability>,
+    pub buttons: Vec<ButtonInfo>,
+    pub profile_mode: Option<ProfileMode>,
+    pub apply_error: Option<SessionError>,
+    pub restore_error: Arc<Mutex<Option<SessionError>>>,
+    pub restored_snapshots: Arc<Mutex<Vec<DeviceSnapshot>>>,
+    pub applied_batches: Arc<Mutex<Vec<Vec<ConfigChange>>>>,
+    pub onboard_save_notes: Vec<String>,
+    pub onboard_save_error: Option<SessionError>,
+    pub supports_onboard_save: bool,
+}
+
+impl FakeWriteDriver {
+    pub fn new(events: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            events,
+            capabilities: vec![
+                DeviceCapability::Dpi {
+                    min: Some(100),
+                    max: Some(32000),
+                    step: Some(50),
+                    presets: vec![],
+                },
+                DeviceCapability::PollingRate {
+                    supported_hz: vec![125, 250, 500, 1000],
+                },
+                DeviceCapability::OnboardProfiles {
+                    slot_count: Some(5),
+                },
+                DeviceCapability::ButtonMapping,
+            ],
+            buttons: vec![
+                ButtonInfo {
+                    cid: 0x0050,
+                    name: Some("left-click".to_string()),
+                    task_id: None,
+                    remappable: false,
+                    group: 1,
+                    group_mask: 0x01,
+                    reporting_flags: 0,
+                    remapped_to: None,
+                },
+                ButtonInfo {
+                    cid: 0x0053,
+                    name: Some("back".to_string()),
+                    task_id: None,
+                    remappable: true,
+                    group: 2,
+                    group_mask: 0x03, // groups 1 and 2
+                    reporting_flags: 0x10,
+                    remapped_to: None,
+                },
+                ButtonInfo {
+                    cid: 0x0056,
+                    name: Some("forward".to_string()),
+                    task_id: None,
+                    remappable: true,
+                    group: 2,
+                    group_mask: 0x02, // group 2 only
+                    reporting_flags: 0x20,
+                    remapped_to: None,
+                },
+                ButtonInfo {
+                    cid: 0x0099,
+                    name: Some("dpi-switch".to_string()),
+                    task_id: None,
+                    remappable: true,
+                    group: 3,
+                    group_mask: 0x04,
+                    reporting_flags: 0,
+                    remapped_to: None,
+                },
+                ButtonInfo {
+                    cid: 0x00aa,
+                    name: Some("ungrouped".to_string()),
+                    task_id: None,
+                    remappable: true,
+                    group: 0,
+                    group_mask: 0,
+                    reporting_flags: 0,
+                    remapped_to: None,
+                },
+            ],
+            profile_mode: Some(ProfileMode::Host),
+            apply_error: None,
+            restore_error: Arc::new(Mutex::new(None)),
+            restored_snapshots: Arc::new(Mutex::new(Vec::new())),
+            applied_batches: Arc::new(Mutex::new(Vec::new())),
+            onboard_save_notes: vec![],
+            onboard_save_error: None,
+            supports_onboard_save: true,
+        }
+    }
+}
+
+impl VendorDriver for FakeWriteDriver {
+    fn supports(&self, group: &PhysicalDeviceGroup) -> bool {
+        group.vendor_id == SESSION_VENDOR_ID && group.product_id == SESSION_PRODUCT_ID
+    }
+
+    fn probe(
+        &self,
+        _group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Option<Vec<HidDevice>> {
+        Some(vec![HidDevice {
+            id: String::new(),
+            manufacturer: "Acme".to_string(),
+            model: "Pro Mouse".to_string(),
+            vendor_id: SESSION_VENDOR_ID,
+            product_id: SESSION_PRODUCT_ID,
+            protocol: DeviceProtocol::Vendor {
+                name: "FakeProto".to_string(),
+                version: Some("1.0".to_string()),
+            },
+            device_type: Some(DeviceType::Mouse),
+            slot: None,
+            path: "/dev/hidraw0".to_string(),
+            warning: None,
+            configurable: false,
+        }])
+    }
+
+    fn list_buttons(
+        &self,
+        _device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Result<Vec<ButtonInfo>, SessionError> {
+        self.events.lock().unwrap().push("list_buttons".to_string());
+        Ok(self.buttons.clone())
+    }
+
+    fn capture_snapshot(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _backend: &dyn HidBackend,
+    ) -> Result<VendorSessionSnapshot, SessionError> {
+        self.events.lock().unwrap().push("capture".to_string());
+        Ok(VendorSessionSnapshot {
+            details: InspectionDetails {
+                capabilities: self.capabilities.clone(),
+                telemetry: DeviceTelemetry::default(),
+                warnings: vec![],
+            },
+            snapshot: DeviceSnapshot {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                device_id: device.id.clone(),
+                vendor_id: device.vendor_id,
+                product_id: device.product_id,
+                manufacturer: device.manufacturer.clone(),
+                model: device.model.clone(),
+                captured_at: "2026-12-19T14:00:00.000Z".to_string(),
+                structured: StructuredSnapshot {
+                    dpi: Some(800),
+                    polling_rate_hz: Some(1000),
+                    active_profile_slot: Some(1),
+                    profile_mode: self.profile_mode,
+                    buttons: vec![ButtonMappingState {
+                        cid: 0x0056,
+                        reporting_flags: 0x20,
+                        remapped_to: None,
+                    }],
+                    lighting: None,
+                },
+                vendor_blob: None,
+            },
+            buttons: self.buttons.clone(),
+        })
+    }
+
+    fn apply_changes(
+        &self,
+        _device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        changes: &[ConfigChange],
+        _backend: &dyn HidBackend,
+    ) -> Result<Vec<String>, SessionError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push("apply_changes".to_string());
+        self.applied_batches.lock().unwrap().push(changes.to_vec());
+        if let Some(err) = &self.apply_error {
+            return Err(err.clone());
+        }
+        Ok(vec![])
+    }
+
+    fn restore_snapshot(
+        &self,
+        _device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        snapshot: &DeviceSnapshot,
+        _backend: &dyn HidBackend,
+    ) -> Result<Vec<String>, SessionError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push("restore_snapshot".to_string());
+        self.restored_snapshots
+            .lock()
+            .unwrap()
+            .push(snapshot.clone());
+        if let Some(err) = self.restore_error.lock().unwrap().as_ref() {
+            return Err(err.clone());
+        }
+        Ok(vec![])
+    }
+
+    fn save_onboard_profile(
+        &self,
+        device: &HidDevice,
+        _group: &PhysicalDeviceGroup,
+        _slot: Option<u8>,
+        _dpi_stages: Option<&DpiStageConfig>,
+        _backend: &dyn HidBackend,
+    ) -> Result<VendorOnboardSave, SessionError> {
+        if !self.supports_onboard_save {
+            return Err(SessionError::UnsupportedDevice {
+                id: device.id.clone(),
+            });
+        }
+        self.events
+            .lock()
+            .unwrap()
+            .push("save_onboard_profile".to_string());
+        if let Some(err) = &self.onboard_save_error {
+            return Err(err.clone());
+        }
+        Ok(VendorOnboardSave {
+            slot: 1,
+            notes: self.onboard_save_notes.clone(),
+        })
+    }
+}
+
+/// Returns a [`StubHidBackend`] exposing a single synthetic vendor HID device.
+pub fn single_vendor_hid_backend() -> StubHidBackend {
+    StubHidBackend {
+        interfaces: vec![HidInterfaceInfo {
+            path: "/dev/hidraw0".to_string(),
+            vendor_id: SESSION_VENDOR_ID,
+            product_id: SESSION_PRODUCT_ID,
+            serial_number: None,
+            manufacturer: Some("Acme".to_string()),
+            product: Some("Pro Mouse".to_string()),
+            usage_page: 0xff00,
+            usage: 0x0001,
+            interface_number: 0,
+        }],
+        keys: HashMap::from([("/dev/hidraw0".to_string(), "usb-1".to_string())]),
+        opens: HashMap::new(),
+    }
+}
+
+/// Returns an empty [`StubHidBackend`] with no HID interfaces.
+pub fn empty_hid_backend() -> StubHidBackend {
+    StubHidBackend {
+        interfaces: vec![],
+        keys: HashMap::new(),
+        opens: HashMap::new(),
     }
 }
