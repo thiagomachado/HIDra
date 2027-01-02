@@ -25,7 +25,7 @@ pub struct IpcRequest {
 }
 
 /// Operation payload inside an [`IpcRequest`].
-#[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)] // Public wire-protocol enum; boxing `RestoreSnapshot` breaks the IPC API for no steady-state gain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestPayload {
     Ping,

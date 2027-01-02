@@ -99,7 +99,7 @@ pub(super) enum PendingTask {
     },
 }
 
-#[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)] // Single-instance root UI state enum; boxing adds indirection with no collection overhead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveScreen {
     Home,
@@ -259,7 +259,6 @@ impl AppState {
         })
     }
 
-    /// Applies a pure state transition for `message`, returning `true` if accepted/applied.
     /// Updates application state and returns any asynchronous task to execute.
     pub fn update(&mut self, message: Message) -> iced::Task<Message> {
         if let Message::CopyFeedback(text) = message {
