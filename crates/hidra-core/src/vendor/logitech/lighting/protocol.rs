@@ -36,7 +36,7 @@ pub(super) const EFFECT_ID_SPECTRUM: u8 = 0x03;
 pub(super) const EFFECT_ID_WAVE: u8 = 0x04;
 pub(super) const EFFECT_ID_REACTIVE: u8 = 0x05;
 
-/// Normalized lighting mutation passed from `write.rs` to the lighting protocol driver.
+/// Normalized lighting mutation passed from `write/mod.rs` to the lighting protocol driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LightingApplyRequest {
     pub zone_index: Option<u8>,
