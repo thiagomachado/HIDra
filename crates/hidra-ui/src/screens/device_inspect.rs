@@ -9,11 +9,10 @@ use hidra_core::capabilities::{
 use hidra_core::model::{DeviceProtocol, DeviceType, ProbeWarning};
 
 use crate::app::{AppState, InspectionState, Message};
+use crate::components::banner::warnings_card;
+use crate::components::kv_row::detail_row;
 use crate::screens::chrome::{DeviceRailFooter, device_rail, header_bar, vertical_rule};
-use crate::theme::{
-    Palette, font_display, font_mono, font_ui, permission_banner_style, primary_button_style,
-    section_card_style,
-};
+use crate::theme::{Palette, font_display, font_ui, primary_button_style, section_card_style};
 
 const CONTENT_MAX_WIDTH: f32 = 880.0;
 
@@ -146,7 +145,11 @@ fn loaded_body<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'a, 
     }
 
     if !data.warnings.is_empty() {
-        stack = stack.push(warnings_card(&data.warnings, palette));
+        stack = stack.push(warnings_card(
+            "Warnings",
+            data.warnings.iter().map(format_warning),
+            palette,
+        ));
     }
 
     stack.into()
@@ -350,60 +353,6 @@ fn telemetry_card<'a>(data: &'a DeviceInspection, palette: Palette) -> Element<'
         .padding(Padding::from([20, 20]))
         .style(section_card_style(palette, false))
         .into()
-}
-
-fn warnings_card<'a>(warnings: &'a [ProbeWarning], palette: Palette) -> Element<'a, Message> {
-    let mut rows = column![
-        text("Warnings")
-            .font(font_display(Weight::Semibold))
-            .size(16)
-            .color(palette.status_warn),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
-
-    for warning in warnings {
-        rows = rows.push(
-            text(format_warning(warning))
-                .font(font_ui(Weight::Normal))
-                .size(13)
-                .color(palette.text_primary),
-        );
-    }
-
-    container(rows)
-        .width(Length::Fill)
-        .padding(Padding::from([16, 20]))
-        .style(permission_banner_style(palette))
-        .into()
-}
-
-fn detail_row<'a>(
-    label: &'a str,
-    value: String,
-    mono: bool,
-    palette: Palette,
-) -> Element<'a, Message> {
-    let value_font = if mono {
-        font_mono(Weight::Normal)
-    } else {
-        font_ui(Weight::Normal)
-    };
-    row![
-        text(label)
-            .font(font_ui(Weight::Medium))
-            .size(13)
-            .color(palette.text_secondary)
-            .width(Length::Fixed(140.0)),
-        text(value)
-            .font(value_font)
-            .size(13)
-            .color(palette.text_primary)
-            .width(Length::Fill),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .into()
 }
 
 fn device_display_name(device: &InspectedDevice) -> String {

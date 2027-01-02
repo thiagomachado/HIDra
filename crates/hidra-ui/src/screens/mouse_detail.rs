@@ -7,13 +7,22 @@ use iced::widget::{
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
 
+#[cfg(test)]
+use crate::app::ActionFeedback;
 use crate::app::{
-    ActionFeedback, ActionFeedbackKind, AppState, ButtonsLoadState, DetailEditState,
-    InspectionState, Message,
+    ActionFeedbackKind, AppState, ButtonsLoadState, DetailEditState, InspectionState, Message,
 };
 use crate::assets::{HardwarePhoto, hardware_image};
+use crate::components::banner::{feedback_banner, warnings_banner};
+use crate::components::color::{
+    battery_color, color_to_hex, hex_to_rgb, hsv_to_rgb, rgb_to_hsv, rgb_to_iced_color,
+};
+use crate::components::kv_row::inspector_kv;
+use crate::components::section::inspector_section_title;
+use crate::components::svg::{hue_gradient_svg, saturation_gradient_svg};
+use crate::components::tile::{mixed_badge, option_tile, read_only_tile};
 use crate::mouse_detail_model::{
-    BatterySeverity, DetailTab, DpiSectionView, DpiStagesView, LightingPreset, LightingSectionView,
+    DetailTab, DpiSectionView, DpiStagesView, LightingPreset, LightingSectionView,
     LightingZoneView, MixedLightingFields, MouseDetailModel, MouseHotspot, PollingSectionView,
     ProfileView, button_display_label, button_target_summary, classify_buttons,
     compatible_remap_targets, has_mixed_fields,
@@ -22,11 +31,11 @@ use crate::screens::chrome::{
     DeviceRailFooter, device_rail, header_bar, horizontal_rule, vertical_rule,
 };
 use crate::theme::{
-    Palette, dpi_fill_style, dpi_slider_style, dpi_track_style, error_banner_style, font_display,
-    font_mono, font_ui, inspector_container_style, lighting_preview_container_style,
-    lighting_zone_badge_style, media_slot_style, option_tile_button_style, permission_banner_style,
-    primary_button_style, read_only_tile_style, secondary_button_style, section_card_style,
-    segmented_bar_style, segmented_tab_style, swatch_button_style,
+    Palette, dpi_fill_style, dpi_slider_style, dpi_track_style, font_display, font_mono, font_ui,
+    inspector_container_style, lighting_preview_container_style, lighting_zone_badge_style,
+    media_slot_style, option_tile_button_style, permission_banner_style, primary_button_style,
+    read_only_tile_style, secondary_button_style, section_card_style, segmented_bar_style,
+    segmented_tab_style, swatch_button_style,
 };
 
 const INSPECTOR_WIDTH: f32 = 300.0;
@@ -170,14 +179,6 @@ fn fallback_unknown_model(device_id: &str) -> MouseDetailModel {
     }
 }
 
-fn battery_color(severity: BatterySeverity, palette: Palette) -> Color {
-    match severity {
-        BatterySeverity::Ok => palette.status_ok,
-        BatterySeverity::Warn => palette.status_warn,
-        BatterySeverity::Err => palette.status_err,
-    }
-}
-
 fn center_stage<'a>(
     model: &MouseDetailModel,
     inspection: &'a InspectionState,
@@ -236,11 +237,23 @@ fn center_stage<'a>(
             let mut stage_col = column![].spacing(24).width(Length::Fill);
 
             if let Some(feedback) = &edit.feedback {
-                stage_col = stage_col.push(feedback_banner(feedback, palette));
+                let (title, is_error) = match feedback.kind {
+                    ActionFeedbackKind::Info => ("Notice", false),
+                    ActionFeedbackKind::Error => ("Action failed", true),
+                };
+                stage_col = stage_col.push(feedback_banner(
+                    title,
+                    &feedback.messages,
+                    is_error,
+                    Message::CopyFeedback(feedback.messages.join("\n")),
+                    Message::DismissFeedback,
+                    palette,
+                ));
             }
 
             if !model.warnings.is_empty() {
-                stage_col = stage_col.push(warnings_banner(&model.warnings, palette));
+                stage_col =
+                    stage_col.push(warnings_banner("Device Warnings", &model.warnings, palette));
             }
 
             if edit.active_tab == DetailTab::Mapping && model.has_button_mapping {
@@ -445,86 +458,6 @@ fn stage_header<'a>(
     .width(Length::Fill)
     .padding(Padding::from([18, 28]))
     .into()
-}
-
-fn feedback_banner<'a>(feedback: &ActionFeedback, palette: Palette) -> Element<'a, Message> {
-    let (title, title_color, is_error) = match feedback.kind {
-        ActionFeedbackKind::Info => ("Notice", palette.status_warn, false),
-        ActionFeedbackKind::Error => ("Action failed", palette.status_err, true),
-    };
-
-    let mut msg_col = column![
-        text(title)
-            .font(font_ui(Weight::Semibold))
-            .size(12)
-            .color(title_color),
-    ]
-    .spacing(4)
-    .width(Length::Fill);
-
-    for message in &feedback.messages {
-        msg_col = msg_col.push(
-            text(message.clone())
-                .font(font_ui(Weight::Normal))
-                .size(12)
-                .color(palette.text_secondary),
-        );
-    }
-
-    let copy_text = feedback.messages.join("\n");
-    let copy_btn = button(text("Copy").font(font_ui(Weight::Medium)).size(11))
-        .padding(Padding::from([5, 10]))
-        .style(secondary_button_style(palette))
-        .on_press(Message::CopyFeedback(copy_text));
-
-    let dismiss_btn = button(text("Dismiss").font(font_ui(Weight::Medium)).size(11))
-        .padding(Padding::from([5, 10]))
-        .style(secondary_button_style(palette))
-        .on_press(Message::DismissFeedback);
-
-    let actions = row![copy_btn, dismiss_btn]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-    let body = row![msg_col, actions]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-
-    let banner = container(body)
-        .width(Length::Fill)
-        .padding(Padding::from([10, 14]));
-
-    if is_error {
-        banner.style(error_banner_style(palette)).into()
-    } else {
-        banner.style(permission_banner_style(palette)).into()
-    }
-}
-
-fn warnings_banner<'a>(warnings: &[String], palette: Palette) -> Element<'a, Message> {
-    let mut col = column![
-        text("Device Warnings")
-            .font(font_ui(Weight::Semibold))
-            .size(12)
-            .color(palette.status_warn),
-    ]
-    .spacing(4);
-
-    for warning in warnings {
-        col = col.push(
-            text(warning.clone())
-                .font(font_ui(Weight::Normal))
-                .size(12)
-                .color(palette.text_secondary),
-        );
-    }
-
-    container(col)
-        .width(Length::Fill)
-        .padding(Padding::from([10, 14]))
-        .style(permission_banner_style(palette))
-        .into()
 }
 
 fn dpi_section<'a>(
@@ -952,23 +885,6 @@ fn lighting_effect_label(effect: LightingEffect) -> &'static str {
     }
 }
 
-fn rgb_to_iced_color(rgb: RgbColor, brightness_pct: u8) -> Color {
-    let scale = (f32::from(brightness_pct.clamp(5, 100)) / 100.0).clamp(0.25, 1.0);
-    Color::from_rgb(
-        (f32::from(rgb.r) / 255.0) * scale,
-        (f32::from(rgb.g) / 255.0) * scale,
-        (f32::from(rgb.b) / 255.0) * scale,
-    )
-}
-
-fn hex_to_rgb(hex: &str) -> RgbColor {
-    RgbColor::from_hex(hex.trim()).unwrap_or(RgbColor {
-        r: 0x10,
-        g: 0xB9,
-        b: 0x81,
-    })
-}
-
 fn target_lighting_zone(
     lighting: &LightingSectionView,
     selected_zone: Option<u8>,
@@ -980,18 +896,6 @@ fn target_lighting_zone(
             .iter()
             .find(|z| z.enabled)
             .or_else(|| lighting.zones.first()),
-    }
-}
-
-fn mixed_badge<'a>(show: bool, palette: Palette) -> Element<'a, Message> {
-    if show {
-        text("Mixed")
-            .font(font_ui(Weight::Medium))
-            .size(11)
-            .color(palette.status_warn)
-            .into()
-    } else {
-        Space::new().width(0).height(0).into()
     }
 }
 
@@ -1683,87 +1587,6 @@ fn dimmed_bar<'a>(ratio: f32, palette: Palette) -> Element<'a, Message> {
         .into()
 }
 
-fn rgb_to_hsv(rgb: RgbColor) -> (u16, u8, u8) {
-    let r = f32::from(rgb.r) / 255.0;
-    let g = f32::from(rgb.g) / 255.0;
-    let b = f32::from(rgb.b) / 255.0;
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let delta = max - min;
-
-    let h = if delta <= f32::EPSILON {
-        0.0
-    } else if (max - r).abs() <= f32::EPSILON {
-        60.0 * (((g - b) / delta).rem_euclid(6.0))
-    } else if (max - g).abs() <= f32::EPSILON {
-        60.0 * ((b - r) / delta + 2.0)
-    } else {
-        60.0 * ((r - g) / delta + 4.0)
-    };
-    let s = if max <= f32::EPSILON {
-        0.0
-    } else {
-        (delta / max) * 100.0
-    };
-    let v = max * 100.0;
-    (h.round() as u16 % 360, s.round() as u8, v.round() as u8)
-}
-
-fn hsv_to_rgb(h: u16, s: u8, v: u8) -> RgbColor {
-    let h = f32::from(h % 360);
-    let s = f32::from(s.min(100)) / 100.0;
-    let v = f32::from(v.min(100)) / 100.0;
-    let c = v * s;
-    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
-    let m = v - c;
-    let (r1, g1, b1) = match (h / 60.0).floor() as u8 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    RgbColor {
-        r: ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-        g: ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-        b: ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-    }
-}
-
-fn hue_gradient_svg() -> Vec<u8> {
-    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 12" preserveAspectRatio="none">
-  <defs>
-    <linearGradient id="hue" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#FF0000"/>
-      <stop offset="16.6%" stop-color="#FFFF00"/>
-      <stop offset="33.3%" stop-color="#00FF00"/>
-      <stop offset="50%" stop-color="#00FFFF"/>
-      <stop offset="66.6%" stop-color="#0000FF"/>
-      <stop offset="83.3%" stop-color="#FF00FF"/>
-      <stop offset="100%" stop-color="#FF0000"/>
-    </linearGradient>
-  </defs>
-  <rect width="360" height="12" rx="6" fill="url(#hue)"/>
-</svg>"##
-        .to_vec()
-}
-
-fn saturation_gradient_svg(pure_hue_hex: &str) -> Vec<u8> {
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 12" preserveAspectRatio="none">
-  <defs>
-    <linearGradient id="sat" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#F0F5F3"/>
-      <stop offset="100%" stop-color="{pure_hue_hex}"/>
-    </linearGradient>
-  </defs>
-  <rect width="200" height="12" rx="6" fill="url(#sat)"/>
-</svg>"##
-    )
-    .into_bytes()
-}
-
 fn zone_svg_color_and_opacity(
     lighting: &LightingSectionView,
     zone_index: usize,
@@ -2032,51 +1855,6 @@ fn polling_section<'a>(
     };
 
     column![header, body].spacing(12).width(Length::Fill).into()
-}
-
-fn option_tile<'a>(
-    label: String,
-    active: bool,
-    on_press: Option<Message>,
-    palette: Palette,
-) -> Element<'a, Message> {
-    button(
-        container(
-            text(label)
-                .font(font_mono(if active {
-                    Weight::Semibold
-                } else {
-                    Weight::Normal
-                }))
-                .size(13)
-                .wrapping(Wrapping::None),
-        )
-        .width(Length::Fill)
-        .center_x(Length::Fill),
-    )
-    .width(Length::FillPortion(1))
-    .padding(Padding::from([10, 12]))
-    .style(option_tile_button_style(palette, active))
-    .on_press_maybe(on_press)
-    .into()
-}
-
-fn read_only_tile<'a>(label: String, active: bool, palette: Palette) -> Element<'a, Message> {
-    container(
-        text(label)
-            .font(font_mono(if active {
-                Weight::Semibold
-            } else {
-                Weight::Normal
-            }))
-            .size(13)
-            .wrapping(Wrapping::None),
-    )
-    .width(Length::FillPortion(1))
-    .padding(Padding::from([10, 12]))
-    .center_x(Length::FillPortion(1))
-    .style(read_only_tile_style(palette, active))
-    .into()
 }
 
 fn right_inspector<'a>(
@@ -2551,47 +2329,6 @@ fn lighting_inspector_section<'a>(
     }
 
     section.into()
-}
-
-fn inspector_section_title<'a>(title: &'a str, palette: Palette) -> Element<'a, Message> {
-    text(title)
-        .font(font_ui(Weight::Semibold))
-        .size(11)
-        .color(palette.text_muted)
-        .into()
-}
-
-fn inspector_kv<'a>(
-    label: &str,
-    value: String,
-    palette: Palette,
-    mono: bool,
-) -> Element<'a, Message> {
-    row![
-        text(label.to_owned())
-            .font(font_ui(Weight::Normal))
-            .size(12)
-            .color(palette.text_secondary),
-        Space::new().width(Length::Fill),
-        text(value)
-            .font(if mono {
-                font_mono(Weight::Normal)
-            } else {
-                font_ui(Weight::Medium)
-            })
-            .size(12)
-            .color(palette.text_primary),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn color_to_hex(color: Color) -> String {
-    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 fn build_mouse_mapping_svg(palette: Palette) -> Vec<u8> {
