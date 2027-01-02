@@ -1,16 +1,14 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+
+use crate::fs_util::{resolve_state_dir, write_atomic, write_temp_file};
 
 use super::{
     BackupEntry, BackupError, BackupKind, BackupStore, DeviceSnapshot, SNAPSHOT_SCHEMA_VERSION,
     format_utc_iso_timestamp,
 };
-
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const BASELINE_FILENAME: &str = "baseline.json";
 const LATEST_FILENAME: &str = "latest.json";
@@ -54,31 +52,6 @@ fn snapshots_state_eq(a: &DeviceSnapshot, b: &DeviceSnapshot) -> bool {
         && a.vendor_blob == b.vendor_blob
 }
 
-fn write_temp_file(device_dir: &Path, payload: &[u8]) -> Result<PathBuf, BackupError> {
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = device_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(BackupError::Io {
-            path: tmp_path,
-            message: err.to_string(),
-        });
-    }
-
-    Ok(tmp_path)
-}
-
 impl BackupStore for FsBackupStore {
     fn save(&self, snapshot: &DeviceSnapshot) -> Result<PathBuf, BackupError> {
         let device_dir = self.root.join(sanitize_device_id(&snapshot.device_id));
@@ -114,7 +87,12 @@ impl BackupStore for FsBackupStore {
 
         // Write baseline on an independent inode so in-place corruption cannot affect both slots.
         if !baseline_path.exists() {
-            let baseline_tmp = write_temp_file(&device_dir, &payload)?;
+            let baseline_tmp = write_temp_file(&device_dir, &payload, "backup").map_err(|err| {
+                BackupError::Io {
+                    path: device_dir.clone(),
+                    message: err.to_string(),
+                }
+            })?;
             let link_res = std::fs::hard_link(&baseline_tmp, &baseline_path);
             let _ = std::fs::remove_file(&baseline_tmp);
             if let Err(err) = link_res
@@ -127,14 +105,10 @@ impl BackupStore for FsBackupStore {
             }
         }
 
-        let latest_tmp = write_temp_file(&device_dir, &payload)?;
-        if let Err(err) = std::fs::rename(&latest_tmp, &latest_path) {
-            let _ = std::fs::remove_file(&latest_tmp);
-            return Err(BackupError::Io {
-                path: latest_path,
-                message: err.to_string(),
-            });
-        }
+        write_atomic(&latest_path, &payload, "backup").map_err(|err| BackupError::Io {
+            path: latest_path.clone(),
+            message: err.to_string(),
+        })?;
 
         Ok(latest_path)
     }
@@ -225,21 +199,6 @@ fn sanitize_device_id(id: &str) -> String {
     } else {
         sanitized
     }
-}
-
-pub(crate) fn resolve_state_dir(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("hidra"));
-    }
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        return Some(
-            PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("hidra"),
-        );
-    }
-    None
 }
 
 fn resolve_backup_root(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, BackupError> {
