@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::ConfigChange;
 use crate::test_support::{MockTransport, hidpp_reply};
 use crate::vendor::logitech::hidpp::FEATURE_IROOT;
 
